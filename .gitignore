@@ -7,6 +7,9 @@ Cargo.lock.bak
 # AI 团队运行时产物（任务工作区）
 /workspace/
 
+# 服务日志（restart-*.bat 写入）
+/logs/
+
 # Node / Vite (web)
 node_modules/
 dist/
