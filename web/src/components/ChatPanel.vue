@@ -1,0 +1,101 @@
+<script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
+import type { ChatMessage, Task } from '../api'
+
+const props = defineProps<{
+  task: Task | null
+  messages: ChatMessage[]
+  sending: boolean
+}>()
+
+const emit = defineEmits<{ send: [text: string] }>()
+const draft = ref('')
+const scroller = ref<HTMLElement | null>(null)
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = scroller.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+watch(
+  () => props.messages.length,
+  () => scrollToBottom(),
+)
+watch(
+  () => props.task?.id,
+  () => scrollToBottom(),
+)
+
+function send() {
+  const text = draft.value.trim()
+  if (!text || props.sending || props.task?.busy) return
+  emit('send', text)
+  draft.value = ''
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    send()
+  }
+}
+</script>
+
+<template>
+  <section class="chat">
+    <div ref="scroller" class="messages">
+      <div v-if="!task" class="placeholder">
+        <h2>选择一个会话，或新建一个</h2>
+        <p>左边是会话，中间和 PM 聊需求，右边看进度和文件。</p>
+      </div>
+
+      <div v-else-if="!messages.length" class="placeholder">
+        <h2>和项目经理聊聊你的需求</h2>
+        <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
+        <p class="hint">聊清楚后，点上方「生成文档」。</p>
+      </div>
+
+      <div
+        v-for="(message, index) in messages"
+        :key="`${message.at}-${index}`"
+        class="msg"
+        :class="message.role"
+      >
+        <div class="bubble">
+          <p class="text">{{ message.text }}</p>
+          <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
+        </div>
+      </div>
+
+      <div v-if="sending" class="msg pm">
+        <div class="bubble typing"><span></span><span></span><span></span> PM 正在思考…</div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <textarea
+        v-model="draft"
+        rows="2"
+        :disabled="!task || task.busy || sending"
+        :placeholder="
+          !task
+            ? '先选择或新建会话'
+            : task.busy
+              ? '执行中，PM / 开发正在干活，结束后可继续聊'
+              : '描述你的需求，Enter 发送，Shift+Enter 换行'
+        "
+        @keydown="onKeydown"
+      ></textarea>
+      <button
+        type="button"
+        class="send"
+        :disabled="!draft.trim() || !task || task.busy || sending"
+        @click="send"
+      >
+        发送
+      </button>
+    </div>
+  </section>
+</template>

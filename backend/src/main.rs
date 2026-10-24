@@ -1,12 +1,14 @@
 //! ai-team：AI 团队调度器（第一期，纯命令行）。
 
 mod agent;
+mod chat;
 mod cli;
 mod config;
 mod doctor;
 mod orchestrator;
 mod prompts;
 mod protocol;
+mod server;
 mod state;
 mod timeline;
 mod workspace;
@@ -63,6 +65,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Command::Show(args) => {
             show_task(&workspace_root, args.task.as_deref(), args.tail)?;
+            Ok(0)
+        }
+        Command::Serve(args) => {
+            server::serve(loaded, workspace_root, args.port, args.static_dir).await?;
             Ok(0)
         }
     }

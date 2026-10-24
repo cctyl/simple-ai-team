@@ -171,6 +171,62 @@ impl TaskWorkspace {
         self.root.display().to_string()
     }
 
+    pub fn chat_path(&self) -> PathBuf {
+        self.root.join("chat.jsonl")
+    }
+
+    /// 列出任务内可预览的文件（docs / report / code / logs / input）。
+    pub fn file_entries(&self) -> Vec<FileEntry> {
+        let mut entries = Vec::new();
+        for sub in ["input", "docs", "report", "code", "logs"] {
+            collect_entries(&self.root.join(sub), &self.root, 0, &mut entries);
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries
+    }
+
+    /// 读取任务内的文本文件；拒绝越界路径。返回（内容，是否被截断）。
+    pub fn read_text_file(&self, relative: &str, max_bytes: usize) -> Result<(String, bool)> {
+        let path = self.resolve_inside(relative)?;
+        if !path.is_file() {
+            bail!("文件不存在：{relative}");
+        }
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+        let mut truncated = false;
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("读取文件失败：{}", path.display()))?;
+        let slice = if bytes.len() > max_bytes {
+            truncated = true;
+            &bytes[..max_bytes]
+        } else {
+            &bytes[..]
+        };
+        let text = String::from_utf8_lossy(slice).to_string();
+        let _ = meta;
+        Ok((text, truncated))
+    }
+
+    /// 把任务内相对路径解析成绝对路径，并确保没有跳出任务目录。
+    pub fn resolve_inside(&self, relative: &str) -> Result<PathBuf> {
+        let rel = Path::new(relative);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            bail!("非法的文件路径：{relative}");
+        }
+        let root = std::fs::canonicalize(&self.root)
+            .with_context(|| format!("任务目录不存在：{}", self.root.display()))?;
+        let target = std::fs::canonicalize(self.root.join(rel))
+            .with_context(|| format!("文件不存在：{relative}"))?;
+        if !target.starts_with(&root) {
+            bail!("非法的文件路径：{relative}");
+        }
+        Ok(target)
+    }
+
     /// 写入用户原始需求。
     pub fn write_input(&self, title: &str, requirement: &str) -> Result<PathBuf> {
         let path = self.input_path();
@@ -222,6 +278,55 @@ pub struct CodeSummary {
     pub files: usize,
     pub bytes: u64,
     pub sample: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntry>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            "node_modules" | ".git" | "target" | ".venv" | "__pycache__" | "dist"
+        ) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            collect_entries(&path, root, depth + 1, out);
+        } else if ft.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            // 调度器内部数据不展示：state.json、聊天原文、事件流、提示词存档、stderr。
+            let rel_text = rel.display().to_string().replace('\\', "/");
+            if rel_text == "state.json"
+                || rel_text == "chat.jsonl"
+                || name.ends_with(".jsonl")
+                || name.ends_with(".prompt.md")
+                || name.ends_with(".stderr.log")
+            {
+                continue;
+            }
+            out.push(FileEntry {
+                path: rel_text,
+                size,
+            });
+        }
+    }
 }
 
 fn collect_files(dir: &Path, root: &Path, depth: usize, summary: &mut CodeSummary) {

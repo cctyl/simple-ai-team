@@ -1,5 +1,6 @@
 //! 提示词模板：编译期内嵌，运行时只做占位符替换。
 
+pub const PM_CHAT: &str = include_str!("../prompts/pm_chat.md");
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");

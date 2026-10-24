@@ -1,0 +1,129 @@
+export type Status =
+  | 'inputReady'
+  | 'chatting'
+  | 'docsGenerating'
+  | 'docsReady'
+  | 'awaitingDocConfirm'
+  | 'devRunning'
+  | 'reviewing'
+  | 'devFixing'
+  | 'delivered'
+  | 'awaitingAcceptance'
+  | 'accepted'
+  | 'paused'
+
+export interface Artifacts {
+  inputRequirement?: string | null
+  requirementDoc?: string | null
+  acceptanceDoc?: string | null
+  handoffDoc?: string | null
+  codeDir?: string | null
+  devReport?: string | null
+  reviews: string[]
+  delivery?: string | null
+}
+
+export interface HistoryItem {
+  at: string
+  from: Status
+  to: Status
+  reason: string
+}
+
+export interface Task {
+  id: string
+  title: string
+  status: Status
+  statusLabel: string
+  actor: string
+  busy: boolean
+  rejectCount: number
+  maxRejectCount: number
+  pmSessionId: string
+  devSessionId?: string | null
+  createdAt: string
+  updatedAt: string
+  lastError?: string | null
+  artifacts: Artifacts
+  history: HistoryItem[]
+  hasChat: boolean
+}
+
+export interface ChatMessage {
+  role: 'user' | 'pm'
+  text: string
+  at: string
+}
+
+export interface ActivityEvent {
+  taskId: string
+  at: string
+  kind: 'stage' | 'info' | 'warn' | 'error' | 'action'
+  agent?: string | null
+  text: string
+}
+
+export interface FileEntry {
+  path: string
+  size: number
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  })
+  if (!res.ok) {
+    let message = `请求失败（${res.status}）`
+    try {
+      const body = await res.json()
+      if (body?.error) message = body.error
+    } catch {
+      /* ignore */
+    }
+    throw new Error(message)
+  }
+  if (res.status === 202 || res.status === 204) {
+    return undefined as T
+  }
+  return (await res.json()) as T
+}
+
+export const api = {
+  listTasks: () => request<Task[]>('/tasks'),
+  createTask: (title?: string) =>
+    request<Task>('/tasks', { method: 'POST', body: JSON.stringify({ title }) }),
+  getTask: (id: string) => request<Task>(`/tasks/${id}`),
+  renameTask: (id: string, title: string) =>
+    request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
+  sendChat: (id: string, message: string) =>
+    request<{ reply: string }>(`/tasks/${id}/chat`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
+  activity: (id: string, limit = 300) =>
+    request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
+  files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
+  file: (id: string, path: string) =>
+    request<{ path: string; content: string; truncated: boolean }>(
+      `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
+    ),
+  generateDocs: (id: string, feedback?: string) =>
+    request<void>(`/tasks/${id}/docs`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback: feedback ?? null }),
+    }),
+  confirmDocs: (id: string) => request<void>(`/tasks/${id}/docs/confirm`, { method: 'POST' }),
+  rejectDocs: (id: string, feedback: string) =>
+    request<void>(`/tasks/${id}/docs/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback }),
+    }),
+  accept: (id: string) => request<Task>(`/tasks/${id}/accept`, { method: 'POST' }),
+  reject: (id: string, feedback: string) =>
+    request<void>(`/tasks/${id}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback }),
+    }),
+}

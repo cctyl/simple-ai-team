@@ -2,39 +2,126 @@
 
 use anyhow::{Context, Result};
 use chrono::Local;
+use serde::Serialize;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+/// 推给 Web 前端的结构化时间线事件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEvent {
+    pub task_id: String,
+    pub at: String,
+    /// stage / info / warn / error / action
+    pub kind: String,
+    pub agent: Option<String>,
+    pub text: String,
+}
+
+/// 进程内事件总线：SSE 实时推送 + 最近事件回放。
+pub struct EventBus {
+    tx: broadcast::Sender<TimelineEvent>,
+    ring: Mutex<VecDeque<TimelineEvent>>,
+}
+
+impl EventBus {
+    pub fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            tx,
+            ring: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn publish(&self, event: TimelineEvent) {
+        if let Ok(mut ring) = self.ring.lock() {
+            ring.push_back(event.clone());
+            while ring.len() > 800 {
+                ring.pop_front();
+            }
+        }
+        let _ = self.tx.send(event);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TimelineEvent> {
+        self.tx.subscribe()
+    }
+
+    /// 取某个任务最近的若干条事件，用于新连接的初始回放。
+    pub fn recent(&self, task_id: &str, limit: usize) -> Vec<TimelineEvent> {
+        let Ok(ring) = self.ring.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<TimelineEvent> = ring
+            .iter()
+            .filter(|event| event.task_id == task_id)
+            .cloned()
+            .collect();
+        if items.len() > limit {
+            items = items.split_off(items.len() - limit);
+        }
+        items
+    }
+}
 
 pub struct Reporter {
     timeline: Mutex<Option<BufWriter<File>>>,
     scheduler: Mutex<Option<BufWriter<File>>>,
     console: bool,
+    bus: Option<Arc<EventBus>>,
+    task_id: Option<String>,
 }
 
 impl Reporter {
     /// 在任务日志目录下建立时间线文件。
     pub fn new(logs_dir: &Path) -> Result<Arc<Self>> {
+        Self::build(logs_dir, None, None)
+    }
+
+    /// 带事件总线的 reporter：时间线同时推给 Web。
+    pub fn with_bus(
+        logs_dir: &Path,
+        task_id: &str,
+        bus: Arc<EventBus>,
+    ) -> Result<Arc<Self>> {
+        Self::build(logs_dir, Some(task_id.to_string()), Some(bus))
+    }
+
+    fn build(
+        logs_dir: &Path,
+        task_id: Option<String>,
+        bus: Option<Arc<EventBus>>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(logs_dir)
             .with_context(|| format!("创建日志目录失败：{}", logs_dir.display()))?;
+        let timeline_path = logs_dir.join("timeline.md");
+        let scheduler_path = logs_dir.join("scheduler.log");
+        let fresh = !timeline_path.exists();
         let timeline = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs_dir.join("timeline.md"))
+            .open(&timeline_path)
             .with_context(|| "打开 timeline.md 失败")?;
         let scheduler = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs_dir.join("scheduler.log"))
+            .open(&scheduler_path)
             .with_context(|| "打开 scheduler.log 失败")?;
 
         let reporter = Reporter {
             timeline: Mutex::new(Some(BufWriter::new(timeline))),
             scheduler: Mutex::new(Some(BufWriter::new(scheduler))),
             console: true,
+            bus,
+            task_id,
         };
-        reporter.write_files("# 任务时间线\n\n", "=== 调度器日志 ===\n");
+        if fresh {
+            reporter.write_files("# 任务时间线\n\n", "=== 调度器日志 ===\n");
+        }
         Ok(Arc::new(reporter))
     }
 
@@ -44,7 +131,22 @@ impl Reporter {
             timeline: Mutex::new(None),
             scheduler: Mutex::new(None),
             console: true,
+            bus: None,
+            task_id: None,
         })
+    }
+
+    fn emit(&self, kind: &str, agent: Option<&str>, text: &str) {
+        let (Some(bus), Some(task_id)) = (&self.bus, &self.task_id) else {
+            return;
+        };
+        bus.publish(TimelineEvent {
+            task_id: task_id.clone(),
+            at: Local::now().format("%H:%M:%S").to_string(),
+            kind: kind.to_string(),
+            agent: agent.map(str::to_string),
+            text: text.to_string(),
+        });
     }
 
     fn write_files(&self, markdown: &str, plain: &str) {
@@ -79,6 +181,7 @@ impl Reporter {
         self.console_line(&line);
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.record(&format!("\n## {title}\n\n"), &format!("\n[{now}] {title}\n"));
+        self.emit("stage", None, title);
     }
 
     /// 调度器的一般信息。
@@ -86,18 +189,21 @@ impl Reporter {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[调度器] {msg}"));
         self.record(&format!("- {now} [调度器] {msg}\n"), &format!("[{now}] [调度器] {msg}\n"));
+        self.emit("info", None, msg);
     }
 
     pub fn warn(&self, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[警告] {msg}"));
         self.record(&format!("- {now} [警告] {msg}\n"), &format!("[{now}] [警告] {msg}\n"));
+        self.emit("warn", None, msg);
     }
 
     pub fn error(&self, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[错误] {msg}"));
         self.record(&format!("- {now} [错误] {msg}\n"), &format!("[{now}] [错误] {msg}\n"));
+        self.emit("error", None, msg);
     }
 
     /// agent 的动作流水（读取文件、写代码、跑命令……）。
@@ -105,6 +211,7 @@ impl Reporter {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[{agent}] {detail}"));
         self.record(&format!("- {now} [{agent}] {detail}\n"), &format!("[{now}] [{agent}] {detail}\n"));
+        self.emit("action", Some(agent), detail);
     }
 }
 

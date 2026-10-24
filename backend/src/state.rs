@@ -11,18 +11,26 @@ use std::path::Path;
 pub enum StageStatus {
     /// 需求已落盘，等待 PM 产出文档
     InputReady,
+    /// 需求讨论中（Web 会话创建后的初始状态）
+    Chatting,
     /// PM 正在产出三份文档
     DocsGenerating,
-    /// 三份文档已就绪（第一期自动确认）
+    /// 三份文档已就绪（CLI 自动确认）
     DocsReady,
+    /// 文档待用户确认（Web）
+    AwaitingDocConfirm,
     /// 开发正在实现
     DevRunning,
     /// PM 正在检查
     Reviewing,
     /// 开发正在按检查报告修复
     DevFixing,
-    /// 检查通过，已交付
+    /// 检查通过，已交付（CLI 终态）
     Delivered,
+    /// 检查通过，等待用户验收（Web）
+    AwaitingAcceptance,
+    /// 用户验收通过（Web 终态）
+    Accepted,
     /// 异常挂起，等待人工介入
     Paused,
 }
@@ -31,16 +39,44 @@ impl StageStatus {
     pub fn label(self) -> &'static str {
         match self {
             StageStatus::InputReady => "需求已接收",
+            StageStatus::Chatting => "需求讨论中",
             StageStatus::DocsGenerating => "文档产出中",
             StageStatus::DocsReady => "文档已就绪",
+            StageStatus::AwaitingDocConfirm => "待确认文档",
             StageStatus::DevRunning => "开发中",
             StageStatus::Reviewing => "检查中",
             StageStatus::DevFixing => "打回修复中",
             StageStatus::Delivered => "已交付",
+            StageStatus::AwaitingAcceptance => "待验收",
+            StageStatus::Accepted => "已完成",
             StageStatus::Paused => "已暂停",
         }
     }
 
+    /// 当前是否由某个 agent 在执行（用于前端锁定输入与防重复触发）。
+    pub fn is_busy(self) -> bool {
+        matches!(
+            self,
+            StageStatus::DocsGenerating
+                | StageStatus::DevRunning
+                | StageStatus::Reviewing
+                | StageStatus::DevFixing
+        )
+    }
+
+    /// 当前谁在干活，用于状态条。
+    pub fn actor(self) -> &'static str {
+        match self {
+            StageStatus::Chatting => "你 + PM",
+            StageStatus::DocsGenerating => "PM",
+            StageStatus::AwaitingDocConfirm => "你",
+            StageStatus::DevRunning | StageStatus::DevFixing => "开发",
+            StageStatus::Reviewing => "PM",
+            StageStatus::AwaitingAcceptance | StageStatus::Paused => "你",
+            StageStatus::Accepted | StageStatus::Delivered => "无",
+            StageStatus::InputReady | StageStatus::DocsReady => "无",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

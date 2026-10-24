@@ -8,8 +8,9 @@ use std::path::PathBuf;
     name = "ai-team",
     version,
     about = "AI 团队调度器（第一期）：PM(Pi) 与开发(CodeBuddy) 的自动闭环",
-    long_about = "一条命令跑完：需求 -> PM 产出文档 -> 开发实现 -> PM 检查 -> 打回修复 -> 交付。\n\
-                  第一期不做 Web 界面、不做原型环节，所有产物落在 workspace/<task-id>/。"
+    long_about = "命令行一条命令跑完：需求 -> PM 产出文档 -> 开发实现 -> PM 检查 -> 打回修复 -> 交付。\n\
+                  也可以 ai-team serve 启动 Web 界面，在浏览器里聊天、确认文档、查看进度与验收。\n\
+                  所有产物落在 workspace/<task-id>/。"
 )]
 pub struct Cli {
     /// 配置文件路径（默认为当前目录下的 config.json）
@@ -34,6 +35,19 @@ pub enum Command {
     List,
     /// 查看某个任务的状态与产物
     Show(ShowArgs),
+    /// 启动 Web 服务（REST + SSE + 静态页面）
+    Serve(ServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// 监听端口（只绑 127.0.0.1）
+    #[arg(long, default_value_t = 8787)]
+    pub port: u16,
+
+    /// 前端构建产物目录（默认为 config 同级的 ../web/dist）
+    #[arg(long)]
+    pub static_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

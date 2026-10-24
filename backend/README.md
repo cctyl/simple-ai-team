@@ -116,6 +116,65 @@ cargo run -- show task-20261024-104336 --tail 60
 cargo run -- run --requirement-file ..\workspace\simple-requirement.md --simulate-reject 1 --max-reject 2
 ```
 
+## 5.1 Web 界面（第二期）
+
+不再只有命令行，可以在浏览器里完成：**新建会话 → 和 PM 聊需求 → 生成文档 → 确认/退回 → 自动开发 + 复审 → 待验收 → 通过或打回**。
+
+### 启动
+
+```powershell
+# 1) 构建前端（只需一次，改动前端后重新构建）
+cd web
+npm install
+npm run build
+
+# 2) 启动服务（只监听 127.0.0.1）
+cd ../backend
+cargo run -- serve --port 8787
+```
+
+浏览器打开 `http://127.0.0.1:8787`。
+
+前端开发模式（热更新）：
+
+```powershell
+cd web
+npm run dev
+# 打开 http://127.0.0.1:5173，/api 已代理到 8787
+```
+
+### 界面
+
+- **左侧**：会话列表（每个会话 = 一个任务），可新建、切换、重命名；状态点表示进行中/待你操作/已暂停/已完成。
+- **中间**：状态条（当前谁在干活、处于讨论/文档/开发/复审/验收哪一步、打回次数）+ 与 PM 的聊天窗口 + 操作按钮。
+- **右侧**：动态流水（读文件、写文件、跑命令）、文件面板（文档、代码、报告、时间线）实时预览。
+
+### 操作约定
+
+- 聊天记录存在任务目录的 `chat.jsonl`，刷新/重启后仍可翻阅。
+- 文档产出后进入「待确认文档」，你可以看三份文档再决定「确认并开始开发」或「退回修改」。
+- 开发、复审期间输入框锁定；拆成两步是因为 PM 与开发串行执行，避免执行中聊天造成误解。
+- 复审 PASS 后进入「待验收」：点「验收通过」写交付摘要并结束；点「打回修改」会把你的意见当作新一轮 FAIL，开发在原会话上下文里修复后重新复审。
+- 旧任务（命令行创建的）也能在列表里看到，只是没有聊天记录。
+
+### 接口一览（便于排查）
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/tasks` | 会话列表 |
+| POST | `/api/tasks` | 新建会话 |
+| PATCH | `/api/tasks/{id}` | 重命名 |
+| GET | `/api/tasks/{id}/chat` | 聊天记录 |
+| POST | `/api/tasks/{id}/chat` | 给 PM 发消息（同步返回回复） |
+| GET | `/api/tasks/{id}/events` | SSE 实时事件 |
+| GET | `/api/tasks/{id}/activity` | 从时间线回放历史动作 |
+| GET | `/api/tasks/{id}/files`、`/file?path=` | 文件列表 / 文本预览 |
+| POST | `/api/tasks/{id}/docs` | 生成文档（202，后台执行） |
+| POST | `/api/tasks/{id}/docs/confirm` | 确认文档并开始开发（202） |
+| POST | `/api/tasks/{id}/docs/reject` | 退回文档重写（202） |
+| POST | `/api/tasks/{id}/accept` | 验收通过 |
+| POST | `/api/tasks/{id}/reject` | 验收打回（202） |
+
 ## 6. 配置（`backend/config.json`）
 
 ```json
