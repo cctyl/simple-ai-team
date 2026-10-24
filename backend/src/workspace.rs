@@ -1,5 +1,6 @@
 //! 任务工作区：目录约定 + 产物校验（文件即事实）。
 
+use crate::state::TaskState;
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,13 @@ impl TaskWorkspace {
             std::fs::create_dir_all(root.join(dir))
                 .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
         }
+        // 新任务按项目/迭代布局存放当前 REQ；旧任务仍然走 docs/ 兼容分支。
+        std::fs::create_dir_all(root.join("docs/iterations/REQ-001")).with_context(|| {
+            format!(
+                "创建迭代文档目录失败：{}",
+                root.join("docs/iterations/REQ-001").display()
+            )
+        })?;
 
         let ws = Self { task_id, root };
         if let Some(title) = title_hint {
@@ -131,16 +139,47 @@ impl TaskWorkspace {
         self.root.join("input/REQUIREMENT.md")
     }
 
+    /// 当前活动迭代 ID。旧任务没有 project 字段时回退为 REQ-001。
+    pub fn active_iteration_id(&self) -> String {
+        TaskState::load(&self.state_path())
+            .ok()
+            .and_then(|state| state.project.active_iteration_id)
+            .unwrap_or_else(|| "REQ-001".to_string())
+    }
+
+    /// 当前迭代的文档目录。新任务在 `docs/iterations/REQ-00x/`，
+    /// 旧任务没有该目录时退回 `docs/`，保证旧任务不需要搬迁。
+    pub fn docs_dir(&self) -> PathBuf {
+        self.root.join(self.docs_relative())
+    }
+
+    pub fn docs_relative(&self) -> String {
+        let relative = format!("docs/iterations/{}", self.active_iteration_id());
+        if self.root.join(&relative).is_dir() {
+            relative
+        } else {
+            "docs".to_string()
+        }
+    }
+
+    /// 为下一轮需求创建独立文档目录，旧迭代目录不覆盖。
+    pub fn create_iteration_dir(&self, iteration_id: &str) -> Result<PathBuf> {
+        let dir = self.root.join("docs/iterations").join(iteration_id);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建迭代文档目录失败：{}", dir.display()))?;
+        Ok(dir)
+    }
+
     pub fn requirement_doc(&self) -> PathBuf {
-        self.root.join("docs/REQUIREMENT.md")
+        self.docs_dir().join("REQUIREMENT.md")
     }
 
     pub fn acceptance_doc(&self) -> PathBuf {
-        self.root.join("docs/ACCEPTANCE.md")
+        self.docs_dir().join("ACCEPTANCE.md")
     }
 
     pub fn handoff_doc(&self) -> PathBuf {
-        self.root.join("docs/HANDOFF.md")
+        self.docs_dir().join("HANDOFF.md")
     }
 
     pub fn code_dir(&self) -> PathBuf {
@@ -270,10 +309,11 @@ impl TaskWorkspace {
     /// 校验三份文档是否齐备、是否达标。
     pub fn validate_docs(&self) -> DocsValidation {
         let mut report = DocsValidation::default();
+        let dir = self.docs_relative();
         let checks = [
-            ("docs/REQUIREMENT.md", self.requirement_doc(), 80usize),
-            ("docs/ACCEPTANCE.md", self.acceptance_doc(), 80usize),
-            ("docs/HANDOFF.md", self.handoff_doc(), 80usize),
+            (format!("{dir}/REQUIREMENT.md"), self.requirement_doc(), 80usize),
+            (format!("{dir}/ACCEPTANCE.md"), self.acceptance_doc(), 80usize),
+            (format!("{dir}/HANDOFF.md"), self.handoff_doc(), 80usize),
         ];
         for (name, path, min_bytes) in checks {
             match std::fs::metadata(&path) {
@@ -483,6 +523,16 @@ mod tests {
         .unwrap();
         assert_eq!(count_ac_items(&file), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_task_uses_iteration_docs_dir() {
+        let base = std::env::temp_dir().join(format!("ai-team-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        assert_eq!(ws.docs_relative(), "docs/iterations/REQ-001");
+        assert!(ws.docs_dir().is_dir());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -15,12 +15,17 @@ import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
 
 interface RejectModal {
-  mode: 'docs' | 'accept'
   text: string
   target: 'dev' | 'docs'
   items: AcceptanceItem[]
   selected: string[]
   loading: boolean
+}
+
+interface NewRequirementModal {
+  title: string
+  requirement: string
+  saving: boolean
 }
 
 const tasks = ref<Task[]>([])
@@ -39,6 +44,7 @@ const sending = ref(false)
 const toast = ref('')
 const showPanel = ref(true)
 const modal = ref<RejectModal | null>(null)
+const newRequirementModal = ref<NewRequirementModal | null>(null)
 
 let source: EventSource | null = null
 let pollTimer: number | undefined
@@ -142,8 +148,11 @@ async function loadFiles(id: string, autoOpen = false) {
   try {
     files.value = await api.files(id)
     if (autoOpen && !selectedPath.value) {
+      const activeId = current.value?.iterationId
+      const docsDir = current.value?.iterations.find((item) => item.id === activeId)?.docsDir
       const target =
-        files.value.find((file) => file.path === 'docs/REQUIREMENT.md') ??
+        files.value.find((file) => docsDir && file.path === `${docsDir}/REQUIREMENT.md`) ??
+        files.value.find((file) => file.path.endsWith('/REQUIREMENT.md')) ??
         files.value.find((file) => file.path.startsWith('docs/')) ??
         files.value[0]
       if (target) await openFile(target.path)
@@ -207,15 +216,23 @@ async function renameTask(id: string, title: string) {
   }
 }
 
+async function refreshDocView(id: string) {
+  await loadFiles(id)
+  if (selectedPath.value) await openFile(selectedPath.value)
+}
+
 async function sendMessage(text: string) {
   if (!currentId.value) return
+  const id = currentId.value
   sending.value = true
   try {
-    await api.sendChat(currentId.value, text)
-    await loadChat(currentId.value)
+    await api.sendChat(id, text)
+    await loadChat(id)
+    if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
   } catch (error) {
     notify((error as Error).message)
     if (currentId.value) await loadChat(currentId.value)
+    if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
   } finally {
     sending.value = false
   }
@@ -255,28 +272,68 @@ async function acceptTask() {
   }
 }
 
-async function askReject(mode: 'docs' | 'accept') {
+function askNewRequirement() {
+  if (!current.value) return
+  newRequirementModal.value = {
+    title: '',
+    requirement: '',
+    saving: false,
+  }
+}
+
+async function submitNewRequirement() {
+  if (!currentId.value || !newRequirementModal.value) return
+  const state = newRequirementModal.value
+  const title = state.title.trim()
+  if (!title) {
+    notify('请填写需求标题')
+    return
+  }
+  const requirement = state.requirement.trim() || title
+  state.saving = true
+  try {
+    const task = await api.createIteration(currentId.value, {
+      title,
+      requirement,
+      kind: 'feature',
+    })
+    current.value = task
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) tasks.value[index] = task
+    newRequirementModal.value = null
+    selectedPath.value = null
+    fileContent.value = ''
+    tab.value = 'activity'
+    await Promise.all([loadChat(task.id), loadFiles(task.id), loadActivity(task.id)])
+    notify(`已创建 ${task.iterationId}，请确认需求后生成文档`)
+  } catch (error) {
+    notify((error as Error).message)
+  } finally {
+    if (newRequirementModal.value) newRequirementModal.value.saving = false
+  }
+}
+
+async function askReject() {
   modal.value = {
-    mode,
     text: '',
     target: 'dev',
     items: [],
     selected: [],
     loading: false,
   }
-  if (mode !== 'accept' || !currentId.value) return
+  if (!currentId.value) return
 
   const id = currentId.value
   modal.value.loading = true
   try {
     const items = await api.acceptance(id)
-    if (modal.value?.mode === 'accept' && currentId.value === id) {
+    if (currentId.value === id && modal.value) {
       modal.value.items = items
     }
   } catch {
     notify('验收标准读取失败，可以直接填写问题')
   } finally {
-    if (modal.value?.mode === 'accept') modal.value.loading = false
+    if (modal.value) modal.value.loading = false
   }
 }
 
@@ -289,43 +346,32 @@ function toggleAcceptance(id: string) {
 
 async function submitReject() {
   if (!currentId.value || !modal.value) return
-  const { mode, target } = modal.value
+  const { target } = modal.value
   const text = modal.value.text.trim()
-  let feedback = text
 
-  if (mode === 'accept') {
-    if (!modal.value.selected.length && !text) {
-      notify('请选择不通过的验收项，或填写补充说明')
-      return
-    }
-    const parts: string[] = []
-    if (modal.value.selected.length) {
-      parts.push('用户验收打回，以下验收项不通过：')
-      for (const id of modal.value.selected) {
-        const item = modal.value.items.find((entry) => entry.id === id)
-        parts.push(`- ${id}${item?.text ? `：${item.text}` : ''}`)
-      }
-    }
-    if (text) parts.push(`补充说明：\n${text}`)
-    feedback = parts.join('\n')
-  } else if (!text) {
-    notify('请填写意见')
+  if (!modal.value.selected.length && !text) {
+    notify('请选择不通过的验收项，或填写补充说明')
     return
   }
+  const parts: string[] = []
+  if (modal.value.selected.length) {
+    parts.push('用户验收打回，以下验收项不通过：')
+    for (const id of modal.value.selected) {
+      const item = modal.value.items.find((entry) => entry.id === id)
+      parts.push(`- ${id}${item?.text ? `：${item.text}` : ''}`)
+    }
+  }
+  if (text) parts.push(`补充说明：\n${text}`)
+  const feedback = parts.join('\n')
 
   modal.value = null
   try {
-    if (mode === 'docs') {
-      await api.rejectDocs(currentId.value, feedback)
-      notify('已退回 PM 重新生成文档')
-    } else {
-      await api.reject(currentId.value, feedback, target)
-      notify(
-        target === 'docs'
-          ? '已退回 PM 调整文档，完成后会在聊天里回复'
-          : '已打回开发修复',
-      )
-    }
+    await api.reject(currentId.value, feedback, target)
+    notify(
+      target === 'docs'
+        ? '已退回 PM 调整文档，完成后会在聊天里回复'
+        : '已打回开发修复',
+    )
     await loadTask(currentId.value)
   } catch (error) {
     notify((error as Error).message)
@@ -391,9 +437,9 @@ onUnmounted(() => {
         :task="current"
         @docs="generateDocs"
         @confirm="confirmDocs"
-        @reject-docs="askReject('docs')"
         @accept="acceptTask"
-        @reject-accept="askReject('accept')"
+        @reject-accept="askReject"
+        @new-requirement="askNewRequirement"
       />
 
       <ChatPanel
@@ -419,12 +465,9 @@ onUnmounted(() => {
 
     <div v-if="modal" class="modal-mask" @click.self="modal = null">
       <div class="modal">
-        <h3>
-          {{ modal.mode === 'docs' ? '退回文档，说明要改什么' : '验收打回：选择问题并说明' }}
-        </h3>
+        <h3>验收打回：选择问题并说明</h3>
 
-        <template v-if="modal.mode === 'accept'">
-          <div class="reject-target">
+        <div class="reject-target">
             <label class="target-option" :class="{ active: modal.target === 'dev' }">
               <input v-model="modal.target" type="radio" value="dev" />
               <span>
@@ -457,21 +500,53 @@ onUnmounted(() => {
             </label>
           </div>
           <p v-else class="modal-hint">没有读取到验收标准，可以直接在下面填写问题。</p>
-        </template>
 
         <textarea
           v-model="modal.text"
           rows="4"
-          :placeholder="
-            modal.mode === 'docs'
-              ? '说明文档要改什么，例如：HANDOFF 里的技术栈和验收标准不一致。'
-              : '补充说明（可选），例如：AC-3 在手机宽度下按钮溢出。'
-          "
+          placeholder="补充说明（可选），例如：AC-3 在手机宽度下按钮溢出。"
         ></textarea>
 
         <div class="modal-actions">
           <button type="button" class="btn ghost" @click="modal = null">取消</button>
           <button type="button" class="btn danger" @click="submitReject">提交</button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="newRequirementModal"
+      class="modal-mask"
+      @click.self="newRequirementModal = null"
+    >
+      <div class="modal">
+        <h3>开始下一个需求</h3>
+        <p class="modal-hint">
+          旧需求文档和验收标准会保留；新需求会建立新的 REQ 目录，并使用新的开发会话。
+        </p>
+        <input
+          v-model="newRequirementModal.title"
+          type="text"
+          class="modal-input"
+          placeholder="需求标题，例如：增加运行时长统计"
+        />
+        <textarea
+          v-model="newRequirementModal.requirement"
+          rows="5"
+          placeholder="这次要做什么？写清楚新增功能、边界和验收要求。"
+        ></textarea>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" @click="newRequirementModal = null">
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn primary"
+            :disabled="newRequirementModal.saving"
+            @click="submitNewRequirement"
+          >
+            {{ newRequirementModal.saving ? '创建中…' : '创建需求' }}
+          </button>
         </div>
       </div>
     </div>

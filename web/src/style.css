@@ -904,13 +904,18 @@ button {
   font-size: 15px;
 }
 
-.modal textarea {
+.modal textarea,
+.modal .modal-input {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   resize: vertical;
   font-size: 13px;
+}
+
+.modal .modal-input {
+  margin-bottom: 10px;
 }
 
 .reject-target {

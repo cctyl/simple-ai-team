@@ -9,7 +9,7 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig};
 use crate::protocol::{self, CheckVerdict};
 use crate::prompts;
-use crate::state::{StageStatus, TaskState, timestamp};
+use crate::state::{IterationKind, StageStatus, TaskState, timestamp};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
@@ -172,10 +172,46 @@ impl Runner {
             None => Reporter::new(&ws.logs_dir())?,
         };
         let mut state = TaskState::new(&ws.task_id, title, cfg.config.max_reject_count);
+        state.set_docs_dir(ws.docs_relative());
         state.transition(StageStatus::Chatting, "创建会话");
         state.save(&ws.state_path())?;
         reporter.info("会话已创建，进入需求讨论");
         Ok(Self::from_parts(cfg.clone(), ws, state, reporter))
+    }
+
+    /// 已交付后开启下一轮需求。旧 REQ 的文档保持不动，新 REQ 使用新目录和新开发会话。
+    pub fn start_iteration(
+        &mut self,
+        title: &str,
+        requirement: &str,
+        kind: IterationKind,
+    ) -> Result<String> {
+        let iteration_id = self.state.next_iteration_id();
+        let docs_dir = format!("docs/iterations/{iteration_id}");
+        self.ws.create_iteration_dir(&iteration_id)?;
+        let iteration_id =
+            self.state
+                .begin_iteration(title, kind, docs_dir);
+        self.save()?;
+        self.ws.write_input(title, requirement)?;
+
+        let chat_text = format!("【新需求】{title}\n\n{requirement}");
+        if let Err(err) = chat::append(
+            &self.ws.chat_path(),
+            &ChatMessage::new("user", &chat_text),
+        ) {
+            self.reporter
+                .warn(&format!("写入新需求到聊天记录失败：{err}"));
+        }
+        let reply = format!(
+            "已建立 {iteration_id}，旧需求文档保持不变。请先确认需求，然后点「生成文档」。"
+        );
+        let _ = chat::append(
+            &self.ws.chat_path(),
+            &ChatMessage::new("pm", &reply),
+        );
+        self.reporter.info(&format!("已创建新需求 {iteration_id}"));
+        Ok(iteration_id)
     }
 
     fn from_parts(
@@ -266,15 +302,27 @@ impl Runner {
         let path = self.ws.chat_path();
         chat::append(&path, &ChatMessage::new("user", message))?;
         let messages = chat::load(&path);
+        let docs_dir = self.ws.docs_relative();
+        let doc_edit_rule = if self.state.status == StageStatus::AwaitingDocConfirm {
+            format!(
+                "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要修改 `code/`。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
+            )
+        } else {
+            "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。".to_string()
+        };
         let prompt = prompts::render(
             prompts::PM_CHAT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("STATUS", self.state.status.label()),
+                ("DOCS_DIR", &docs_dir),
+                ("DOC_EDIT_RULE", &doc_edit_rule),
                 ("HISTORY", &chat::transcript(&messages, 24)),
                 ("MESSAGE", message),
             ],
         );
 
+        let docs_before = self.docs_fingerprint();
         let result = self.run_pm("chat", prompt).await?;
         if let Some(err) = &result.error {
             bail!("PM 调用失败：{err}");
@@ -284,9 +332,45 @@ impl Runner {
             bail!("PM 没有返回内容");
         }
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
+
+        if self.state.status == StageStatus::AwaitingDocConfirm
+            && docs_before != self.docs_fingerprint()
+        {
+            let validation = self.ws.validate_docs();
+            if validation.ok {
+                self.state.artifacts.requirement_doc =
+                    Some(self.ws.requirement_doc().display().to_string());
+                self.state.artifacts.acceptance_doc =
+                    Some(self.ws.acceptance_doc().display().to_string());
+                self.state.artifacts.handoff_doc =
+                    Some(self.ws.handoff_doc().display().to_string());
+                self.state.last_error = None;
+                self.reporter.info("PM 已通过聊天更新文档");
+            } else {
+                let reason = validation.describe();
+                self.reporter
+                    .warn(&format!("PM 更新了文档，但校验未通过：{reason}"));
+                self.state.last_error = Some(format!("文档校验未通过：{reason}"));
+                self.state.updated_at = timestamp();
+                self.save()?;
+                bail!("PM 更新了文档，但校验未通过：{reason}");
+            }
+        }
+
         self.state.updated_at = timestamp();
         self.save()?;
         Ok(reply)
+    }
+
+    fn docs_fingerprint(&self) -> Vec<Vec<u8>> {
+        [
+            self.ws.requirement_doc(),
+            self.ws.acceptance_doc(),
+            self.ws.handoff_doc(),
+        ]
+        .into_iter()
+        .map(|path| std::fs::read(path).unwrap_or_default())
+        .collect()
     }
 
     /// 把聊天记录里的用户需求同步到 input/REQUIREMENT.md（生成文档前调用）。
@@ -348,7 +432,10 @@ impl Runner {
                 .stage(&format!("阶段 1/4：PM 产出文档（第 {attempt} 次）"));
             let mut prompt = prompts::render(
                 prompts::PM_DOCS,
-                &[("TASK_DIR", &self.ws.display_root())],
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("DOCS_DIR", &self.ws.docs_relative()),
+                ],
             );
             if has_feedback {
                 let messages = chat::load(&self.ws.chat_path());
@@ -444,7 +531,10 @@ impl Runner {
 
         let prompt = prompts::render(
             prompts::DEV_IMPLEMENT,
-            &[("TASK_DIR", &self.ws.display_root())],
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("DOCS_DIR", &self.ws.docs_relative()),
+            ],
         );
         let result = match self.run_dev("dev-1", prompt, DevSession::New).await {
             Ok(result) => result,
@@ -455,9 +545,9 @@ impl Runner {
         };
 
         if let Some(id) = &result.session_id {
-            self.state.dev_session_id = Some(id.clone());
+            self.state.set_dev_session(Some(id.clone()));
             self.reporter
-                .info(&format!("开发会话 ID 已记录：{id}"));
+                .info(&format!("开发会话 ID 已记录（当前迭代）：{id}"));
         } else {
             self.reporter
                 .warn("未解析到开发会话 ID，打回修复将退回 --continue 续聊");
@@ -541,6 +631,7 @@ impl Runner {
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("DOCS_DIR", &self.ws.docs_relative()),
                 ("REVIEW_NO", &round.to_string()),
             ],
         );
@@ -653,6 +744,7 @@ impl Runner {
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("DOCS_DIR", &self.ws.docs_relative()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &format!("report/REVIEW-{review_round}.md")),
             ],
@@ -674,7 +766,7 @@ impl Runner {
         };
 
         if let Some(id) = &fix_result.session_id {
-            self.state.dev_session_id = Some(id.clone());
+            self.state.set_dev_session(Some(id.clone()));
         }
         if let Some(err) = &fix_result.error {
             self.pause(format!(
@@ -797,6 +889,7 @@ impl Runner {
                 .join("、")
         };
 
+        let docs_dir = self.ws.docs_relative();
         let content = format!(
             "# 交付摘要\n\n\
              - 任务：{}（{}）\n\
@@ -805,16 +898,16 @@ impl Runner {
              - 打回次数：{}\n\
              - 完成时间：{}\n\n\
              ## 产物\n\n\
-             - 需求文档：`docs/REQUIREMENT.md`\n\
-             - 验收标准：`docs/ACCEPTANCE.md`\n\
-             - 交接说明：`docs/HANDOFF.md`\n\
+             - 需求文档：`{docs_dir}/REQUIREMENT.md`\n\
+             - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
+             - 交接说明：`{docs_dir}/HANDOFF.md`\n\
              - 代码目录：`code/`（{} 个文件，{:.1} KB）\n\
              - 开发报告：`report/REPORT.md`\n\
              - 检查报告：{}\n\
              - 时间线：`logs/timeline.md`\n\
              - 原始事件流：`logs/*.jsonl`\n\n\
              ## 如何验收\n\n\
-             1. 打开 `docs/ACCEPTANCE.md`，逐条对照。\n\
+             1. 打开 `{docs_dir}/ACCEPTANCE.md`，逐条对照。\n\
              2. 在 `code/` 目录按 `report/REPORT.md` 的「如何运行」启动，实际点一遍。\n\n\
              ## 代码文件示例\n\n{}\n",
             self.state.title,

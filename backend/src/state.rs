@@ -109,6 +109,54 @@ pub struct Transition {
     pub reason: String,
 }
 
+/// 需求迭代的类型。当前只做单迭代，字段先留给后续分类使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IterationKind {
+    Feature,
+    Module,
+    Refactor,
+}
+
+impl Default for IterationKind {
+    fn default() -> Self {
+        Self::Feature
+    }
+}
+
+/// 一个需求迭代（REQ-001、REQ-002...）。
+///
+/// 兼容期把 `docs_dir` 放在迭代上；旧任务仍然使用 `docs/`，新任务使用
+/// `docs/iterations/REQ-001/`。状态和开发会话先与 TaskState 同步，后续
+/// 多 REQ 时再把这些字段完全下沉。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Iteration {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: IterationKind,
+    pub status: StageStatus,
+    #[serde(default)]
+    pub dev_session_id: Option<String>,
+    pub docs_dir: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
+}
+
+/// 项目级元数据。当前一个任务就是一个项目，只有一个活动迭代。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Project {
+    pub id: String,
+    pub title: String,
+    pub pm_session_id: String,
+    pub active_iteration_id: Option<String>,
+    pub iterations: Vec<Iteration>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskState {
@@ -130,6 +178,8 @@ pub struct TaskState {
     /// 调试用：剩余多少次检查要被强制判为 FAIL（见 `run --simulate-reject`）。
     #[serde(default)]
     pub simulate_reject_left: u32,
+    #[serde(default)]
+    pub project: Project,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -137,11 +187,23 @@ pub struct TaskState {
 impl TaskState {
     pub fn new(task_id: &str, title: &str, max_reject_count: u32) -> Self {
         let now = timestamp();
+        let pm_session_id = format!("{task_id}-pm");
+        let iteration = Iteration {
+            id: "REQ-001".to_string(),
+            project_id: task_id.to_string(),
+            title: title.to_string(),
+            kind: IterationKind::Feature,
+            status: StageStatus::InputReady,
+            dev_session_id: None,
+            docs_dir: "docs/iterations/REQ-001".to_string(),
+            created_at: now.clone(),
+            accepted_at: None,
+        };
         Self {
             task_id: task_id.to_string(),
             title: title.to_string(),
             status: StageStatus::InputReady,
-            pm_session_id: format!("{task_id}-pm"),
+            pm_session_id: pm_session_id.clone(),
             dev_session_id: None,
             reject_count: 0,
             max_reject_count,
@@ -149,6 +211,13 @@ impl TaskState {
             history: Vec::new(),
             last_error: None,
             simulate_reject_left: 0,
+            project: Project {
+                id: task_id.to_string(),
+                title: title.to_string(),
+                pm_session_id,
+                active_iteration_id: Some(iteration.id.clone()),
+                iterations: vec![iteration],
+            },
             created_at: now.clone(),
             updated_at: now,
         }
@@ -171,6 +240,7 @@ impl TaskState {
         if to != StageStatus::Paused {
             self.last_error = None;
         }
+        self.sync_project();
     }
 
     pub fn pause(&mut self, reason: impl Into<String>) {
@@ -180,8 +250,135 @@ impl TaskState {
         self.updated_at = timestamp();
     }
 
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+        self.sync_project();
+    }
+
+    pub fn set_dev_session(&mut self, session_id: Option<String>) {
+        self.dev_session_id = session_id;
+        self.sync_project();
+    }
+
+    /// 由工作区在创建新任务后设置实际文档目录；旧任务保持 `docs/`。
+    pub fn set_docs_dir(&mut self, docs_dir: impl Into<String>) {
+        let docs_dir = docs_dir.into();
+        if let Some(iter) = self.active_iteration_mut() {
+            iter.docs_dir = docs_dir;
+        }
+    }
+
+    pub fn next_iteration_id(&self) -> String {
+        let next = self
+            .project
+            .iterations
+            .iter()
+            .filter_map(|iter| iter.id.strip_prefix("REQ-"))
+            .filter_map(|number| number.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        format!("REQ-{next:03}")
+    }
+
+    /// 开启下一个需求迭代：保留旧文档，重置当前执行状态。
+    pub fn begin_iteration(
+        &mut self,
+        title: &str,
+        kind: IterationKind,
+        docs_dir: impl Into<String>,
+    ) -> String {
+        let id = self.next_iteration_id();
+        let now = timestamp();
+        let iteration = Iteration {
+            id: id.clone(),
+            project_id: self.project.id.clone(),
+            title: title.to_string(),
+            kind,
+            status: StageStatus::Chatting,
+            dev_session_id: None,
+            docs_dir: docs_dir.into(),
+            created_at: now.clone(),
+            accepted_at: None,
+        };
+        self.project.iterations.push(iteration);
+        self.project.active_iteration_id = Some(id.clone());
+        self.title = title.to_string();
+        self.dev_session_id = None;
+        self.reject_count = 0;
+        self.simulate_reject_left = 0;
+        self.artifacts = Artifacts::default();
+        self.last_error = None;
+        self.transition(StageStatus::Chatting, format!("新建需求 {id}"));
+        id
+    }
+
+    pub fn active_iteration(&self) -> Option<&Iteration> {
+        let id = self.project.active_iteration_id.as_deref()?;
+        self.project.iterations.iter().find(|iter| iter.id == id)
+    }
+
+    pub fn active_iteration_mut(&mut self) -> Option<&mut Iteration> {
+        let id = self.project.active_iteration_id.clone()?;
+        self.project.iterations.iter_mut().find(|iter| iter.id == id)
+    }
+
+    /// 把当前任务字段同步到活动迭代，兼容旧的单任务 state.json。
+    pub fn sync_project(&mut self) {
+        self.normalize_project();
+        self.project.title = self.title.clone();
+        self.project.pm_session_id = self.pm_session_id.clone();
+        let active_id = self.project.active_iteration_id.clone();
+        if let Some(iter) = self.project.iterations.iter_mut().find(|iter| {
+            Some(&iter.id) == active_id.as_ref()
+        }) {
+            iter.title = self.title.clone();
+            iter.status = self.status;
+            iter.dev_session_id = self.dev_session_id.clone();
+            if self.status == StageStatus::Accepted && iter.accepted_at.is_none() {
+                iter.accepted_at = Some(timestamp());
+            }
+        }
+    }
+
+    fn normalize_project(&mut self) {
+        if self.project.id.is_empty() {
+            self.project.id = self.task_id.clone();
+        }
+        if self.project.title.is_empty() {
+            self.project.title = self.title.clone();
+        }
+        if self.project.pm_session_id.is_empty() {
+            self.project.pm_session_id = self.pm_session_id.clone();
+        }
+        if self.project.iterations.is_empty() {
+            self.project.iterations.push(Iteration {
+                id: "REQ-001".to_string(),
+                project_id: self.project.id.clone(),
+                title: self.title.clone(),
+                kind: IterationKind::Feature,
+                status: self.status,
+                dev_session_id: self.dev_session_id.clone(),
+                docs_dir: "docs".to_string(),
+                created_at: self.created_at.clone(),
+                accepted_at: (self.status == StageStatus::Accepted).then(timestamp),
+            });
+        }
+        if self.project.active_iteration_id.as_ref().is_none_or(|id| {
+            !self.project.iterations.iter().any(|iter| &iter.id == id)
+        }) {
+            self.project.active_iteration_id = self.project.iterations.first().map(|iter| iter.id.clone());
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        self.sync_project();
+        self
+    }
+
     pub fn save(&self, state_path: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self).context("序列化 state.json 失败")?;
+        let state = self.clone().normalized();
+        let text = serde_json::to_string_pretty(&state).context("序列化 state.json 失败")?;
         let tmp = state_path.with_extension("json.tmp");
         std::fs::write(&tmp, text)
             .with_context(|| format!("写入临时状态文件失败：{}", tmp.display()))?;
@@ -197,11 +394,78 @@ impl TaskState {
     pub fn load(state_path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(state_path)
             .with_context(|| format!("读取状态文件失败：{}", state_path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("解析状态文件失败：{}", state_path.display()))
+        let state: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("解析状态文件失败：{}", state_path.display()))?;
+        Ok(state.normalized())
     }
 }
 
 pub fn timestamp() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_legacy_state_as_req_001() {
+        let dir = std::env::temp_dir().join(format!("ai-team-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "taskId": "task-old",
+                "title": "旧任务",
+                "status": "awaitingAcceptance",
+                "pmSessionId": "task-old-pm",
+                "devSessionId": "task-old-dev",
+                "rejectCount": 1,
+                "maxRejectCount": 5,
+                "createdAt": "2026-10-24 10:00:00",
+                "updatedAt": "2026-10-24 10:01:00"
+            }"#,
+        )
+        .unwrap();
+        let state = TaskState::load(&path).unwrap();
+        assert_eq!(state.project.id, "task-old");
+        assert_eq!(state.project.active_iteration_id.as_deref(), Some("REQ-001"));
+        assert_eq!(state.project.iterations.len(), 1);
+        let iteration = state.active_iteration().unwrap();
+        assert_eq!(iteration.docs_dir, "docs");
+        assert_eq!(iteration.dev_session_id.as_deref(), Some("task-old-dev"));
+        assert_eq!(iteration.status, StageStatus::AwaitingAcceptance);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_state_starts_with_iteration() {
+        let state = TaskState::new("task-new", "新任务", 5);
+        let iteration = state.active_iteration().unwrap();
+        assert_eq!(iteration.id, "REQ-001");
+        assert_eq!(iteration.docs_dir, "docs/iterations/REQ-001");
+        assert_eq!(iteration.status, StageStatus::InputReady);
+    }
+
+    #[test]
+    fn begin_iteration_keeps_previous_requirement() {
+        let mut state = TaskState::new("task-new", "新任务", 5);
+        state.transition(StageStatus::Accepted, "验收通过");
+        let id = state.begin_iteration(
+            "第二个需求",
+            IterationKind::Feature,
+            "docs/iterations/REQ-002",
+        );
+        assert_eq!(id, "REQ-002");
+        assert_eq!(state.project.active_iteration_id.as_deref(), Some("REQ-002"));
+        assert_eq!(state.status, StageStatus::Chatting);
+        assert_eq!(state.project.iterations.len(), 2);
+        assert_eq!(state.project.iterations[0].status, StageStatus::Accepted);
+        assert_eq!(state.project.iterations[1].title, "第二个需求");
+        assert_eq!(
+            state.project.iterations[1].docs_dir,
+            "docs/iterations/REQ-002"
+        );
+    }
 }

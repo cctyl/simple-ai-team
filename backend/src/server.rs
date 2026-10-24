@@ -3,7 +3,7 @@
 use crate::chat::{self, ChatMessage};
 use crate::config::{normalize, LoadedConfig};
 use crate::orchestrator::{RejectTarget, Runner};
-use crate::state::{Artifacts, StageStatus, TaskState, Transition};
+use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
 use crate::timeline::EventBus;
 use crate::workspace::{AcceptanceItem, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
@@ -114,6 +114,9 @@ struct TaskDto {
     max_reject_count: u32,
     pm_session_id: String,
     dev_session_id: Option<String>,
+    project_id: String,
+    iteration_id: Option<String>,
+    iterations: Vec<crate::state::Iteration>,
     created_at: String,
     updated_at: String,
     last_error: Option<String>,
@@ -141,6 +144,11 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         max_reject_count: state.max_reject_count,
         pm_session_id: state.pm_session_id.clone(),
         dev_session_id: state.dev_session_id.clone(),
+        project_id: state.project.id.clone(),
+        iteration_id: state
+            .active_iteration()
+            .map(|iteration| iteration.id.clone()),
+        iterations: state.project.iterations.clone(),
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         last_error: state.last_error.clone(),
@@ -206,6 +214,51 @@ async fn create_task(
     Ok(Json(task_dto(&runner.state, &ws)))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateIteration {
+    title: String,
+    #[serde(default)]
+    requirement: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn create_iteration(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateIteration>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    ensure_status(
+        &state,
+        &[StageStatus::Accepted, StageStatus::Delivered],
+    )?;
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("需求标题不能为空"));
+    }
+    let requirement = if req.requirement.trim().is_empty() {
+        title.clone()
+    } else {
+        req.requirement.trim().to_string()
+    };
+    let kind = match req.kind.as_deref() {
+        Some("module") => IterationKind::Module,
+        Some("refactor") => IterationKind::Refactor,
+        _ => IterationKind::Feature,
+    };
+    let _guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+    let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner
+        .start_iteration(&title, &requirement, kind)
+        .map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&runner.state, &runner.ws)))
+}
+
 async fn get_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -231,7 +284,7 @@ async fn rename_task(
         return Err(ApiError::bad_request("标题不能为空"));
     }
     let mut state = load_state(&ws)?;
-    state.title = title.clone();
+    state.set_title(title.clone());
     state.updated_at = crate::state::timestamp();
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
     let _ = std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"));
@@ -471,6 +524,13 @@ async fn confirm_docs(
         &state,
         &[StageStatus::AwaitingDocConfirm, StageStatus::DocsReady],
     )?;
+    let validation = ws.validate_docs();
+    if !validation.ok {
+        return Err(ApiError::bad_request(format!(
+            "文档校验未通过：{}",
+            validation.describe()
+        )));
+    }
     let guard = app
         .locks
         .try_acquire(&id)
@@ -599,6 +659,7 @@ pub async fn serve(
         .route("/health", get(health))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(rename_task))
+        .route("/tasks/{id}/iterations", post(create_iteration))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))

@@ -6,9 +6,9 @@ const props = defineProps<{ task: Task | null }>()
 const emit = defineEmits<{
   docs: []
   confirm: []
-  rejectDocs: []
   accept: []
   rejectAccept: []
+  newRequirement: []
 }>()
 
 const status = computed(() => props.task?.status ?? null)
@@ -27,8 +27,7 @@ const canDocs = computed(() =>
 
     <template v-else-if="status === 'awaitingDocConfirm'">
       <button type="button" class="btn primary" @click="emit('confirm')">确认并开始开发</button>
-      <button type="button" class="btn ghost" @click="emit('rejectDocs')">退回修改</button>
-      <span class="hint">建议先看右侧「文件」里的三份文档。</span>
+      <span class="hint">要改文档直接在左侧聊天里告诉 PM，PM 会改完并说明；确认前会自动校验文档。</span>
     </template>
 
     <template v-else-if="status === 'docsReady'">
@@ -43,7 +42,10 @@ const canDocs = computed(() =>
 
     <template v-else-if="status === 'accepted' || status === 'delivered'">
       <span class="done-badge">已交付</span>
-      <span class="hint">产物在右侧文件面板，或直接查看 code/ 目录。</span>
+      <button type="button" class="btn primary" @click="emit('newRequirement')">
+        开始下一个需求
+      </button>
+      <span class="hint">旧需求文档会保留，新需求会创建新的 REQ 和开发会话。</span>
     </template>
 
     <template v-else-if="status === 'paused'">

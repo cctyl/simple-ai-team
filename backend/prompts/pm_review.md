@@ -8,16 +8,16 @@
 
 # 输入（全部自己读，不要凭记忆）
 
-- 需求：`docs/REQUIREMENT.md`
-- 验收标准：`docs/ACCEPTANCE.md`
-- 交接说明：`docs/HANDOFF.md`
+- 需求：`{{DOCS_DIR}}/REQUIREMENT.md`
+- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
+- 交接说明：`{{DOCS_DIR}}/HANDOFF.md`
 - 开发完成报告：`report/REPORT.md`
 - 代码目录：`code/`
 
 # 你要做的事
 
 1. **亲自审查真实代码**（不能只看 REPORT.md）：抽查 `code/` 下的实现，必要时运行构建/测试命令。
-2. 对照 `docs/ACCEPTANCE.md` 的每一条 AC，判定「通过 / 不通过」。
+2. 对照 `{{DOCS_DIR}}/ACCEPTANCE.md` 的每一条 AC，判定「通过 / 不通过」。
 3. 把检查报告写入 `report/REVIEW-{{REVIEW_NO}}.md`，格式固定：
 
 ```
@@ -46,7 +46,7 @@ CHECK: {{VERDICT}}
 
 # 规则
 
-- 只按 `docs/ACCEPTANCE.md` 的 AC 判定通过/不通过，「其他建议」不影响结论。
+- 只按 `{{DOCS_DIR}}/ACCEPTANCE.md` 的 AC 判定通过/不通过，「其他建议」不影响结论。
 - 判定必须引用 AC 编号，禁止模糊评价。
 - 你只能写 `report/REVIEW-{{REVIEW_NO}}.md` 这一个文件，**不要编辑 `code/` 里的源码**；可以运行构建/测试命令（允许产生构建产物与缓存）。
 - 如果 REPORT.md 声称完成但代码里找不到对应实现，判「不通过」。

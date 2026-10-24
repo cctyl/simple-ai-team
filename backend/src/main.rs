@@ -77,8 +77,23 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 fn report_outcome(state: &TaskState, workspace_root: &Path) -> Result<i32> {
     match state.status {
         StageStatus::Delivered => {
-            println!("\n[完成] 任务 {} 已交付，请按 docs/ACCEPTANCE.md 验收。", state.task_id);
-            println!("       任务目录：{}", workspace_root.join(&state.task_id).display());
+            let docs_dir = if workspace_root
+                .join(&state.task_id)
+                .join("docs/iterations/REQ-001")
+                .is_dir()
+            {
+                "docs/iterations/REQ-001"
+            } else {
+                "docs"
+            };
+            println!(
+                "\n[完成] 任务 {} 已交付，请按 {docs_dir}/ACCEPTANCE.md 验收。",
+                state.task_id
+            );
+            println!(
+                "       任务目录：{}",
+                workspace_root.join(&state.task_id).display()
+            );
             Ok(0)
         }
         StageStatus::Paused => {

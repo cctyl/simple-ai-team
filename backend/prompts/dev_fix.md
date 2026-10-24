@@ -11,7 +11,7 @@
 # 输入
 
 - 检查报告（必读）：`{{REVIEW_FILE}}`
-- 验收标准：`docs/ACCEPTANCE.md`
+- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
 - 现有代码：`code/`
 - 你上一版的报告：`report/REPORT.md`
 
@@ -32,7 +32,7 @@
 
 # 规则
 
-- 只允许修改 `code/` 与 `report/REPORT.md`，不要改 `docs/`；不要新建 `test/`、`tmp/` 等目录。
+- 只允许修改 `code/` 与 `report/REPORT.md`，不要改 `{{DOCS_DIR}}/`；不要新建 `test/`、`tmp/` 等目录。
 - 报告必须与真实代码一致，禁止编造测试结果。
 - **修复预算**：单轮最多 10 分钟；同类失败最多重试 2 次；浏览器自动化只允许做一次冒烟。跑不通就记录现象，转入更新报告。
 - **严禁按进程名批量杀进程**（`taskkill /IM`、`Stop-Process -Name`、`pkill`、`killall`）；只能结束自己启动且记录过 PID 的进程。

@@ -71,7 +71,7 @@ cargo run -- run
 ```
 workspace/task-20261024-104336/
 ├── input/REQUIREMENT.md      # 你给的原始需求（调度器写）
-├── docs/
+├── docs/iterations/REQ-001/
 │   ├── REQUIREMENT.md        # 需求文档（PM 写）
 │   ├── ACCEPTANCE.md         # 验收标准，AC-1 起编号（PM 写）
 │   └── HANDOFF.md            # 技术建议与边界（PM 写）
@@ -93,7 +93,9 @@ workspace/task-20261024-104336/
 └── state.json                # 状态台账（含会话 ID、打回次数、迁移历史）
 ```
 
-验收就看三样：`docs/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/REVIEW-*.md`（PM 的逐条判定）。
+新任务使用 `docs/iterations/REQ-001/`；旧任务仍然使用 `docs/`，打开时自动包装成 `REQ-001`，不搬迁原文件。下文为了简洁仍写 `docs/`，实际指向当前迭代目录。
+
+验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/REVIEW-*.md`（PM 的逐条判定）。
 
 ## 5. 常用命令
 
@@ -157,9 +159,10 @@ npm run dev
 ### 操作约定
 
 - 聊天记录存在任务目录的 `chat.jsonl`，刷新/重启后仍可翻阅；退回文档时，你的意见和 PM 的修改说明也会写进这里。
-- 文档产出后进入「待确认文档」，你可以看三份文档再决定「确认并开始开发」或「退回修改」。
+- 文档产出后进入「待确认文档」，你可以看三份文档；要改直接在聊天里告诉 PM，PM 会修改文档并说明，确认前会自动校验。
 - 开发、复审期间输入框锁定；拆成两步是因为 PM 与开发串行执行，避免执行中聊天造成误解。
 - 复审 PASS 后进入「待验收」：点「验收通过」写交付摘要并结束；点「打回修改」会列出 AC 供勾选，并让你选择「打回开发修复」或「退回 PM 调整文档」。前者开发在原会话里修复后重新复审，后者重写文档后需要重新确认与开发；退回意见会进入聊天，PM 完成后会在聊天里说明改了什么。
+- 已交付后可以点「开始下一个需求」，系统会新建 `REQ-002`：旧文档保留，新需求使用独立目录和新的开发会话；目前需要你手动创建，PM 自动判断补丁/新需求还没做。
 - 旧任务（命令行创建的）也能在列表里看到，只是没有聊天记录。
 
 ### 接口一览（便于排查）
@@ -169,6 +172,7 @@ npm run dev
 | GET | `/api/tasks` | 会话列表 |
 | POST | `/api/tasks` | 新建会话 |
 | PATCH | `/api/tasks/{id}` | 重命名 |
+| POST | `/api/tasks/{id}/iterations` | 已交付后开启下一需求，新建 `REQ-002` |
 | GET | `/api/tasks/{id}/chat` | 聊天记录 |
 | POST | `/api/tasks/{id}/chat` | 给 PM 发消息（同步返回回复） |
 | GET | `/api/tasks/{id}/events` | SSE 实时事件 |
@@ -177,7 +181,7 @@ npm run dev
 | GET | `/api/tasks/{id}/acceptance` | 验收打回弹窗用的 AC 清单 |
 | POST | `/api/tasks/{id}/docs` | 生成文档（202，后台执行） |
 | POST | `/api/tasks/{id}/docs/confirm` | 确认文档并开始开发（202） |
-| POST | `/api/tasks/{id}/docs/reject` | 退回文档重写（202） |
+| POST | `/api/tasks/{id}/docs/reject` | 兼容接口：退回文档重写（202；前端已改用聊天） |
 | POST | `/api/tasks/{id}/accept` | 验收通过 |
 | POST | `/api/tasks/{id}/reject` | 验收打回（202，body 可带 `target=dev/docs`） |
 

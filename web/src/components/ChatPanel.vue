@@ -84,7 +84,9 @@ function onKeydown(event: KeyboardEvent) {
             ? '先选择或新建会话'
             : task.busy
               ? '执行中，PM / 开发正在干活，结束后可继续聊'
-              : '描述你的需求，Enter 发送，Shift+Enter 换行'
+              : task.status === 'awaitingDocConfirm'
+                ? '告诉 PM 要改哪里，例如：AC-3 写得不清楚，标题改成 V2'
+                : '描述你的需求，Enter 发送，Shift+Enter 换行'
         "
         @keydown="onKeydown"
       ></textarea>

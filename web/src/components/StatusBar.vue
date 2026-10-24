@@ -40,6 +40,7 @@ const tone = computed(() => {
         <template v-if="task.busy"> 正在干活…</template>
       </span>
       <span class="spacer"></span>
+      <span v-if="task.iterationId" class="meta">需求 {{ task.iterationId }}</span>
       <span class="meta">打回 {{ task.rejectCount }}/{{ task.maxRejectCount }}</span>
       <span class="meta">更新 {{ task.updatedAt.slice(5, 16) }}</span>
     </div>

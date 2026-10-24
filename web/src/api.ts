@@ -30,6 +30,18 @@ export interface HistoryItem {
   reason: string
 }
 
+export interface Iteration {
+  id: string
+  projectId: string
+  title: string
+  kind: 'feature' | 'module' | 'refactor'
+  status: Status
+  devSessionId?: string | null
+  docsDir: string
+  createdAt: string
+  acceptedAt?: string | null
+}
+
 export interface Task {
   id: string
   title: string
@@ -41,6 +53,9 @@ export interface Task {
   maxRejectCount: number
   pmSessionId: string
   devSessionId?: string | null
+  projectId: string
+  iterationId?: string | null
+  iterations: Iteration[]
   createdAt: string
   updatedAt: string
   lastError?: string | null
@@ -101,6 +116,14 @@ export const api = {
   getTask: (id: string) => request<Task>(`/tasks/${id}`),
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  createIteration: (
+    id: string,
+    input: { title: string; requirement: string; kind?: 'feature' | 'module' | 'refactor' },
+  ) =>
+    request<Task>(`/tasks/${id}/iterations`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
   sendChat: (id: string, message: string) =>
     request<{ reply: string }>(`/tasks/${id}/chat`, {
