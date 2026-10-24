@@ -312,13 +312,26 @@ pub fn build_command(resolved: &ResolvedCommand, args: &[String]) -> tokio::proc
         }
         let mut cmd = tokio::process::Command::new("cmd.exe");
         cmd.arg("/C").arg(line);
+        hide_console_window(&mut cmd);
         return cmd;
     }
 
     let mut cmd = tokio::process::Command::new(&resolved.program);
     cmd.args(&resolved.prefix_args).args(args);
+    hide_console_window(&mut cmd);
     cmd
 }
+
+/// 后端自身以隐藏窗口方式启动时，子进程仍可能弹出新的控制台窗口。
+/// `CREATE_NO_WINDOW` 让 node/cmd 子进程完全无窗口运行，不影响 stdin/stdout 管道。
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut tokio::process::Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut tokio::process::Command) {}
 
 #[cfg(windows)]
 fn quote_windows(value: &str) -> String {
