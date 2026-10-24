@@ -170,6 +170,20 @@ impl TaskWorkspace {
         Ok(dir)
     }
 
+    /// 读取最近的动作时间线，给“开发中在线问答”提供当前进度。
+    pub fn recent_timeline(&self, max_lines: usize) -> String {
+        let path = self.logs_dir().join("timeline.md");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return "暂无进度记录。".to_string();
+        };
+        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return "暂无进度记录。".to_string();
+        }
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].join("\n")
+    }
+
     pub fn requirement_doc(&self) -> PathBuf {
         self.docs_dir().join("REQUIREMENT.md")
     }

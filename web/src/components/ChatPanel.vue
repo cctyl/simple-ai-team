@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { ChatMessage, Task } from '../api'
 
 const props = defineProps<{
@@ -11,6 +11,10 @@ const props = defineProps<{
 const emit = defineEmits<{ send: [text: string] }>()
 const draft = ref('')
 const scroller = ref<HTMLElement | null>(null)
+const readonlyBusy = computed(
+  () => Boolean(props.task?.busy) && ['devRunning', 'devFixing'].includes(props.task?.status ?? ''),
+)
+const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
 
 function scrollToBottom() {
   nextTick(() => {
@@ -30,7 +34,7 @@ watch(
 
 function send() {
   const text = draft.value.trim()
-  if (!text || props.sending || props.task?.busy) return
+  if (!text || props.sending || !canChat.value) return
   emit('send', text)
   draft.value = ''
 }
@@ -78,22 +82,24 @@ function onKeydown(event: KeyboardEvent) {
       <textarea
         v-model="draft"
         rows="2"
-        :disabled="!task || task.busy || sending"
+        :disabled="!canChat || sending"
         :placeholder="
           !task
             ? '先选择或新建会话'
-            : task.busy
-              ? '执行中，PM / 开发正在干活，结束后可继续聊'
-              : task.status === 'awaitingDocConfirm'
-                ? '告诉 PM 要改哪里，例如：AC-3 写得不清楚，标题改成 V2'
-                : '描述你的需求，Enter 发送，Shift+Enter 换行'
+            : readonlyBusy
+              ? '开发执行中，可以问 PM 进度；PM 只读回答，不会改文件'
+              : task.busy
+                ? 'PM 正在执行，结束后可继续聊'
+                : task.status === 'awaitingDocConfirm'
+                  ? '告诉 PM 要改哪里，例如：AC-3 写得不清楚，标题改成 V2'
+                  : '描述你的需求，Enter 发送，Shift+Enter 换行'
         "
         @keydown="onKeydown"
       ></textarea>
       <button
         type="button"
         class="send"
-        :disabled="!draft.trim() || !task || task.busy || sending"
+        :disabled="!draft.trim() || !canChat || sending"
         @click="send"
       >
         发送

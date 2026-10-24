@@ -34,6 +34,7 @@ pub struct AppState {
     root: PathBuf,
     bus: Arc<EventBus>,
     locks: Locks,
+    chat_locks: Locks,
 }
 
 #[derive(Clone, Default)]
@@ -314,16 +315,39 @@ async fn send_chat(
     }
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    if state.status.is_busy() {
-        return Err(ApiError::conflict("当前任务正在执行，暂不能聊天"));
+    let readonly = matches!(
+        state.status,
+        StageStatus::DevRunning | StageStatus::DevFixing
+    );
+    if state.status.is_busy() && !readonly {
+        return Err(ApiError::conflict("PM 正在执行，暂不能聊天"));
     }
-    let _guard = app
-        .locks
+    let _chat_guard = app
+        .chat_locks
         .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能聊天"))?;
+        .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
+    let _task_guard = if readonly {
+        None
+    } else {
+        Some(
+            app.locks
+                .try_acquire(&id)
+                .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能聊天"))?,
+        )
+    };
 
     let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    let reply = runner.chat(&req.message).await.map_err(ApiError::internal)?;
+    let reply = if readonly {
+        runner
+            .chat_readonly(&req.message)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        runner
+            .chat(&req.message)
+            .await
+            .map_err(ApiError::internal)?
+    };
     Ok(Json(json!({ "reply": reply })))
 }
 
@@ -653,6 +677,7 @@ pub async fn serve(
         root: root.clone(),
         bus: EventBus::new(),
         locks: Locks::default(),
+        chat_locks: Locks::default(),
     });
 
     let api = Router::new()

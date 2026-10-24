@@ -291,11 +291,20 @@ impl Runner {
 
     /// 与 PM 聊一轮：落盘用户消息、调用 PM、落盘回复，返回回复文本。
     pub async fn chat(&mut self, message: &str) -> Result<String> {
+        self.chat_inner(message, false).await
+    }
+
+    /// 开发执行中的只读聊天：不修改任务状态，也不写工作区文件。
+    pub async fn chat_readonly(&mut self, message: &str) -> Result<String> {
+        self.chat_inner(message, true).await
+    }
+
+    async fn chat_inner(&mut self, message: &str, readonly: bool) -> Result<String> {
         let message = message.trim();
         if message.is_empty() {
             bail!("消息内容为空");
         }
-        if self.state.status.is_busy() {
+        if self.state.status.is_busy() && !readonly {
             bail!("当前任务正在执行，暂不能聊天");
         }
 
@@ -303,13 +312,19 @@ impl Runner {
         chat::append(&path, &ChatMessage::new("user", message))?;
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();
-        let doc_edit_rule = if self.state.status == StageStatus::AwaitingDocConfirm {
+        let doc_edit_rule = if readonly {
+            format!(
+                "当前是「{}」阶段，PM/开发正在执行。你只能只读回答用户问题，不要写任何文件、不要运行修改命令、不要启动新任务。用最近的进度回答；不确定就说明会在当前阶段结束后继续。",
+                self.state.status.label()
+            )
+        } else if self.state.status == StageStatus::AwaitingDocConfirm {
             format!(
                 "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要修改 `code/`。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
             )
         } else {
             "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。".to_string()
         };
+        let recent = self.ws.recent_timeline(12);
         let prompt = prompts::render(
             prompts::PM_CHAT,
             &[
@@ -317,12 +332,17 @@ impl Runner {
                 ("STATUS", self.state.status.label()),
                 ("DOCS_DIR", &docs_dir),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
+                ("RECENT", &recent),
                 ("HISTORY", &chat::transcript(&messages, 24)),
                 ("MESSAGE", message),
             ],
         );
 
-        let docs_before = self.docs_fingerprint();
+        let docs_before = if readonly {
+            None
+        } else {
+            Some(self.docs_fingerprint())
+        };
         let result = self.run_pm("chat", prompt).await?;
         if let Some(err) = &result.error {
             bail!("PM 调用失败：{err}");
@@ -333,8 +353,9 @@ impl Runner {
         }
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
 
-        if self.state.status == StageStatus::AwaitingDocConfirm
-            && docs_before != self.docs_fingerprint()
+        if !readonly
+            && self.state.status == StageStatus::AwaitingDocConfirm
+            && docs_before.as_ref() != Some(&self.docs_fingerprint())
         {
             let validation = self.ws.validate_docs();
             if validation.ok {
@@ -357,8 +378,10 @@ impl Runner {
             }
         }
 
-        self.state.updated_at = timestamp();
-        self.save()?;
+        if !readonly {
+            self.state.updated_at = timestamp();
+            self.save()?;
+        }
         Ok(reply)
     }
 
