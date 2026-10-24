@@ -616,8 +616,8 @@ pub async fn serve(
     // 只允许 Vite 开发服务器跨域访问；生产由本服务同源托管，不需要放开 *。
     let cors = CorsLayer::new()
         .allow_origin([
-            "http://127.0.0.1:5173".parse().expect("合法 origin"),
-            "http://localhost:5173".parse().expect("合法 origin"),
+            "http://127.0.0.1:8788".parse().expect("合法 origin"),
+            "http://localhost:8788".parse().expect("合法 origin"),
         ])
         .allow_methods([
             axum::http::Method::GET,

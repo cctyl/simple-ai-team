@@ -138,14 +138,14 @@ cargo run -- serve --port 8787
 Windows 下也可以直接双击项目根目录的两个脚本（后台启动，不留黑窗口）：
 
 - `restart-backend.bat`：结束 8787 旧进程 → `cargo build` → 隐藏启动服务，日志写 `logs/backend.log`
-- `restart-frontend.bat`：结束 5173 旧进程 → 隐藏启动 Vite，日志写 `logs/frontend.log`
+- `restart-frontend.bat`：结束 8788 旧进程 → 隐藏启动 Vite，日志写 `logs/frontend.log`
 
 前端开发模式（热更新）：
 
 ```powershell
 cd web
 npm run dev
-# 打开 http://127.0.0.1:5173，/api 已代理到 8787
+# 打开 http://127.0.0.1:8788，/api 已代理到 8787
 ```
 
 ### 界面

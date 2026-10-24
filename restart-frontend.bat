@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0web"
-set "PORT=5173"
+set "PORT=8788"
 if not exist "..\logs" mkdir "..\logs"
 
 echo [frontend] stopping old process on port %PORT%
