@@ -1,0 +1,308 @@
+//! 任务工作区：目录约定 + 产物校验（文件即事实）。
+
+use anyhow::{Context, Result, bail};
+use chrono::Local;
+use std::path::{Path, PathBuf};
+
+pub const DIRS: [&str; 5] = ["input", "docs", "code", "report", "logs"];
+
+#[derive(Debug, Clone)]
+pub struct TaskWorkspace {
+    pub task_id: String,
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DocsValidation {
+    pub missing: Vec<String>,
+    pub too_short: Vec<String>,
+    pub ac_count: usize,
+    pub ok: bool,
+}
+
+impl DocsValidation {
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.missing.is_empty() {
+            parts.push(format!("缺失：{}", self.missing.join("、")));
+        }
+        if !self.too_short.is_empty() {
+            parts.push(format!("内容过短：{}", self.too_short.join("、")));
+        }
+        if self.ac_count == 0 {
+            parts.push("ACCEPTANCE.md 里没有 AC 编号".to_string());
+        }
+        if parts.is_empty() {
+            format!("三份文档齐备，AC 共 {} 条", self.ac_count)
+        } else {
+            parts.join("；")
+        }
+    }
+}
+
+impl TaskWorkspace {
+    pub fn create(base: &Path, title_hint: Option<&str>) -> Result<Self> {
+        std::fs::create_dir_all(base)
+            .with_context(|| format!("创建工作区根目录失败：{}", base.display()))?;
+
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut task_id = format!("task-{stamp}");
+        let mut seq = 2;
+        while base.join(&task_id).exists() {
+            task_id = format!("task-{stamp}-{seq}");
+            seq += 1;
+        }
+
+        let root = base.join(&task_id);
+        for dir in DIRS {
+            std::fs::create_dir_all(root.join(dir))
+                .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
+        }
+
+        let ws = Self { task_id, root };
+        if let Some(title) = title_hint {
+            std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"))?;
+        }
+        Ok(ws)
+    }
+
+    pub fn open(base: &Path, task_id: &str) -> Result<Self> {
+        // 只允许直接子目录名，防止 ../ 之类的路径穿越读到工作区外。
+        if task_id.is_empty()
+            || task_id.contains('/')
+            || task_id.contains('\\')
+            || task_id.contains("..")
+        {
+            bail!("非法的任务 ID：{task_id}");
+        }
+        let root = base.join(task_id);
+        if !root.join("state.json").is_file() {
+            bail!(
+                "找不到任务 {task_id}（缺少 {}）",
+                root.join("state.json").display()
+            );
+        }
+        Ok(Self {
+            task_id: task_id.to_string(),
+            root,
+        })
+    }
+
+    /// 列出工作区下所有任务（按修改时间倒序）。
+    pub fn list(base: &Path) -> Result<Vec<Self>> {
+        if !base.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut tasks = Vec::new();
+        for entry in std::fs::read_dir(base)
+            .with_context(|| format!("读取工作区失败：{}", base.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let root = entry.path();
+            if !root.join("state.json").is_file() {
+                continue;
+            }
+            let task_id = entry.file_name().to_string_lossy().to_string();
+            tasks.push(Self { task_id, root });
+        }
+        tasks.sort_by(|a, b| {
+            let ta = a.state_path().metadata().and_then(|m| m.modified()).ok();
+            let tb = b.state_path().metadata().and_then(|m| m.modified()).ok();
+            tb.cmp(&ta)
+        });
+        Ok(tasks)
+    }
+
+    pub fn latest(base: &Path) -> Result<Self> {
+        Self::list(base)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("工作区里还没有任何任务：{}", base.display()))
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root.join("state.json")
+    }
+
+    pub fn input_path(&self) -> PathBuf {
+        self.root.join("input/REQUIREMENT.md")
+    }
+
+    pub fn requirement_doc(&self) -> PathBuf {
+        self.root.join("docs/REQUIREMENT.md")
+    }
+
+    pub fn acceptance_doc(&self) -> PathBuf {
+        self.root.join("docs/ACCEPTANCE.md")
+    }
+
+    pub fn handoff_doc(&self) -> PathBuf {
+        self.root.join("docs/HANDOFF.md")
+    }
+
+    pub fn code_dir(&self) -> PathBuf {
+        self.root.join("code")
+    }
+
+    pub fn dev_report(&self) -> PathBuf {
+        self.root.join("report/REPORT.md")
+    }
+
+    pub fn review_path(&self, round: u32) -> PathBuf {
+        self.root.join(format!("report/REVIEW-{round}.md"))
+    }
+
+    pub fn delivery_path(&self) -> PathBuf {
+        self.root.join("report/DELIVERY.md")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn timeline_path(&self) -> PathBuf {
+        self.root.join("logs/timeline.md")
+    }
+
+    pub fn display_root(&self) -> String {
+        self.root.display().to_string()
+    }
+
+    /// 写入用户原始需求。
+    pub fn write_input(&self, title: &str, requirement: &str) -> Result<PathBuf> {
+        let path = self.input_path();
+        let content = format!(
+            "# 用户原始需求\n\n- 任务标题：{title}\n- 接收时间：{}\n\n---\n\n{}\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            requirement.trim()
+        );
+        std::fs::write(&path, content)
+            .with_context(|| format!("写入需求原文失败：{}", path.display()))?;
+        Ok(path)
+    }
+
+    /// 校验三份文档是否齐备、是否达标。
+    pub fn validate_docs(&self) -> DocsValidation {
+        let mut report = DocsValidation::default();
+        let checks = [
+            ("docs/REQUIREMENT.md", self.requirement_doc(), 80usize),
+            ("docs/ACCEPTANCE.md", self.acceptance_doc(), 80usize),
+            ("docs/HANDOFF.md", self.handoff_doc(), 80usize),
+        ];
+        for (name, path, min_bytes) in checks {
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    if meta.len() < min_bytes as u64 {
+                        report.too_short.push(name.to_string());
+                    }
+                }
+                _ => report.missing.push(name.to_string()),
+            }
+        }
+
+        report.ac_count = count_ac_items(&self.acceptance_doc());
+        report.ok = report.missing.is_empty() && report.too_short.is_empty() && report.ac_count > 0;
+        report
+    }
+
+    /// 代码目录概况：文件数与总字节数，用于交付摘要。
+    pub fn code_summary(&self) -> CodeSummary {
+        let mut summary = CodeSummary::default();
+        let root = self.code_dir();
+        collect_files(&root, &root, 0, &mut summary);
+        summary
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CodeSummary {
+    pub files: usize,
+    pub bytes: u64,
+    pub sample: Vec<String>,
+}
+
+fn collect_files(dir: &Path, root: &Path, depth: usize, summary: &mut CodeSummary) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), "node_modules" | ".git" | "dist" | "target" | ".venv" | "__pycache__") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            collect_files(&path, root, depth + 1, summary);
+        } else if ft.is_file() {
+            summary.files += 1;
+            if let Ok(meta) = entry.metadata() {
+                summary.bytes += meta.len();
+            }
+            if summary.sample.len() < 12 {
+                // 相对 code/ 根目录展示，嵌套文件才不会只剩文件名。
+                if let Ok(rel) = path.strip_prefix(root) {
+                    summary.sample.push(rel.display().to_string());
+                }
+            }
+        }
+    }
+}
+
+/// 统计 ACCEPTANCE.md 里的 AC 编号条目（如 `- AC-3：...`）。
+pub fn count_ac_items(path: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut count = 0;
+    let mut seen = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(['-', '*', '|', ' ', '\t']);
+        if !trimmed.to_ascii_uppercase().starts_with("AC-") {
+            continue;
+        }
+        let number: String = trimmed[3..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if number.is_empty() {
+            continue;
+        }
+        if !seen.contains(&number) {
+            seen.push(number);
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn file_is_non_empty(path: &Path, min_bytes: u64) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= min_bytes)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_unique_ac_numbers() {
+        let dir = std::env::temp_dir().join(format!("ai-team-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ACCEPTANCE.md");
+        std::fs::write(
+            &file,
+            "- AC-1：xxx\n- AC-2：yyy\n* AC-2：重复\n| AC-3 | zzz |\n无编号 AC 行\n",
+        )
+        .unwrap();
+        assert_eq!(count_ac_items(&file), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

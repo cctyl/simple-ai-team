@@ -1,0 +1,478 @@
+//! Agent 进程适配层：启动 CLI、通过 stdin 传提示词、并发读事件流、超时杀进程。
+
+pub mod codebuddy;
+pub mod command;
+pub mod pi;
+
+use crate::protocol::one_line;
+use crate::timeline::Reporter;
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    Pm,
+    Dev,
+}
+
+impl AgentKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentKind::Pm => "PM",
+            AgentKind::Dev => "开发",
+        }
+    }
+}
+
+/// 事件流解析过程中累积的信息。
+#[derive(Debug, Default)]
+pub struct RunAccumulator {
+    pub session_id: Option<String>,
+    /// 用于判定结论的最终文本（优先取 CLI 的最终结果字段）。
+    pub final_text: String,
+    /// 最后一条助手消息的文本（最终结果缺失时兜底）。
+    pub last_assistant_text: String,
+    pub error: Option<String>,
+    pub event_count: usize,
+    pub non_json_lines: usize,
+    pub tool_names: HashMap<String, String>,
+}
+
+impl RunAccumulator {
+    pub fn remember_assistant_text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.last_assistant_text = text.to_string();
+        }
+    }
+
+    pub fn finish(mut self) -> Self {
+        if self.final_text.trim().is_empty() {
+            self.final_text = self.last_assistant_text.clone();
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentCommandPlan {
+    pub resolved: command::ResolvedCommand,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct AgentInvocation {
+    pub kind: AgentKind,
+    pub stage: String,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub log_dir: PathBuf,
+    pub timeout_minutes: u64,
+}
+
+#[derive(Debug)]
+pub struct AgentRunResult {
+    pub stage: String,
+    pub kind: AgentKind,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub session_id: Option<String>,
+    pub final_text: String,
+    pub error: Option<String>,
+    pub stdout_log: PathBuf,
+    pub stderr_log: PathBuf,
+    pub duration: Duration,
+    pub event_count: usize,
+}
+
+impl AgentRunResult {
+    /// 失败时的一行诊断：角色、阶段、退出码、超时、错误、日志位置。
+    pub fn describe_failure(&self) -> String {
+        let mut parts = vec![format!("{} 阶段 {}", self.kind.label(), self.stage)];
+        if let Some(code) = self.exit_code {
+            parts.push(format!("退出码 {code}"));
+        }
+        if self.timed_out {
+            parts.push("执行超时".to_string());
+        }
+        if let Some(err) = &self.error {
+            parts.push(err.clone());
+        }
+        parts.push(format!("事件流 {}", self.stdout_log.display()));
+        if self.stderr_log.is_file() {
+            parts.push(format!("stderr {}", self.stderr_log.display()));
+        }
+        parts.join("；")
+    }
+}
+
+enum AgentEvent {
+    Action(String),
+}
+
+/// 执行一次 agent 调用。
+pub async fn run(
+    invocation: AgentInvocation,
+    plan: AgentCommandPlan,
+    reporter: &Reporter,
+) -> Result<AgentRunResult> {
+    let started = Instant::now();
+    std::fs::create_dir_all(&invocation.log_dir).ok();
+
+    let prompt_path = invocation.log_dir.join(format!("{}.prompt.md", invocation.stage));
+    std::fs::write(&prompt_path, &invocation.prompt)
+        .with_context(|| format!("写入提示词存档失败：{}", prompt_path.display()))?;
+
+    let stdout_log = invocation.log_dir.join(format!("{}.jsonl", invocation.stage));
+    let stderr_log = invocation.log_dir.join(format!("{}.stderr.log", invocation.stage));
+
+    reporter.info(&format!(
+        "启动 {}（{}）",
+        invocation.kind.label(),
+        command::describe(&plan.resolved, &plan.args)
+    ));
+
+    let mut cmd = command::build_command(&plan.resolved, &plan.args);
+    cmd.current_dir(&invocation.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动 {} 失败：{}", invocation.kind.label(), plan.resolved.display()))?;
+
+    // 提示词走 stdin，规避命令行长度与引号转义问题。
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = invocation.prompt.clone();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.flush().await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stdout = child.stdout.take().context("获取子进程 stdout 失败")?;
+    let stderr = child.stderr.take().context("获取子进程 stderr 失败")?;
+
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(512);
+    let kind = invocation.kind;
+    let stdout_log_for_task = stdout_log.clone();
+    let tx_for_task = tx.clone();
+    let parse_handle = tokio::spawn(async move {
+        parse_stdout(stdout, stdout_log_for_task, kind, tx_for_task).await
+    });
+
+    let stderr_log_for_task = stderr_log.clone();
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let file = std::fs::File::create(&stderr_log_for_task);
+        let mut file = match file {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = file.write_all(&buf[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = file.flush();
+    });
+
+    drop(tx);
+
+    let pid = child.id();
+    let mut timed_out = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(invocation.timeout_minutes * 60));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                match message {
+                    Some(AgentEvent::Action(line)) => reporter.action(invocation.kind.label(), &line),
+                    None => break,
+                }
+            }
+            _ = &mut deadline => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    let mut abnormal_exit: Option<String> = None;
+    let status = if timed_out {
+        if let Some(pid) = pid {
+            kill_tree(pid).await;
+        }
+        match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+            Ok(result) => result.ok(),
+            Err(_) => None,
+        }
+    } else {
+        // 正常情况下 stdout 关闭即意味着进程已结束；但若 stdout 被提前关闭
+        // （或被子进程持有），不能无限等待，否则整个调度器会卡死。
+        match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+            Ok(result) => result.ok(),
+            Err(_) => {
+                if let Some(pid) = pid {
+                    kill_tree(pid).await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+                abnormal_exit =
+                    Some("输出流已结束但进程未退出，已强制终止（可能是残留子进程）".to_string());
+                None
+            }
+        }
+    };
+
+    // 进程退出后，事件流应在很短时间内收尾；给一个上限避免卡死。
+    let accumulator = match tokio::time::timeout(Duration::from_secs(20), parse_handle).await {
+        Ok(Ok(Ok(acc))) => acc,
+        Ok(Ok(Err(err))) => {
+            return Err(anyhow::anyhow!("读取事件流失败：{err}"));
+        }
+        Ok(Err(join_err)) => return Err(anyhow::anyhow!("事件流解析任务异常：{join_err}")),
+        Err(_) => RunAccumulator::default(),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), stderr_handle).await;
+
+    let exit_code = status.and_then(|s| s.code());
+    let stderr_tail = read_tail(&stderr_log, 15);
+    let mut error = accumulator.error.clone();
+
+    if timed_out {
+        error = Some(format!("执行超时（超过 {} 分钟，已终止）", invocation.timeout_minutes));
+    } else if let Some(reason) = abnormal_exit {
+        error = Some(reason);
+    } else if error.is_none() {
+        match exit_code {
+            Some(0) => {}
+            Some(code) => {
+                let hint = if stderr_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("；stderr：{}", stderr_tail.join(" / "))
+                };
+                error = Some(format!("进程退出码 {code}{hint}"));
+            }
+            None => error = Some("进程被异常终止（无退出码）".to_string()),
+        }
+    }
+
+    let accumulator = accumulator.finish();
+    let duration = started.elapsed();
+
+    Ok(AgentRunResult {
+        stage: invocation.stage,
+        kind: invocation.kind,
+        exit_code,
+        timed_out,
+        session_id: accumulator.session_id,
+        final_text: accumulator.final_text,
+        error,
+        stdout_log,
+        stderr_log,
+        duration,
+        event_count: accumulator.event_count,
+    })
+}
+
+type ParseResult = std::io::Result<RunAccumulator>;
+
+async fn parse_stdout(
+    stdout: tokio::process::ChildStdout,
+    log_path: PathBuf,
+    kind: AgentKind,
+    tx: mpsc::Sender<AgentEvent>,
+) -> ParseResult {
+    let mut reader = BufReader::new(stdout);
+    let mut file = std::fs::File::create(&log_path)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut acc = RunAccumulator::default();
+
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let _ = writeln!(file, "{line}");
+
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => {
+                let actions = match kind {
+                    AgentKind::Pm => pi::parse_event(&value, &mut acc),
+                    AgentKind::Dev => codebuddy::parse_event(&value, &mut acc),
+                };
+                for action in actions {
+                    if tx.send(AgentEvent::Action(action)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                acc.non_json_lines += 1;
+                if acc.non_json_lines <= 5 {
+                    let snippet = one_line(line, 240);
+                    if !snippet.is_empty() {
+                        let _ = tx
+                            .send(AgentEvent::Action(format!("输出：{snippet}")))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = file.flush();
+    Ok(acc.finish())
+}
+
+#[cfg(windows)]
+async fn kill_tree(pid: u32) {
+    let _ = tokio::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+#[cfg(not(windows))]
+async fn kill_tree(pid: u32) {
+    let _ = tokio::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+fn read_tail(path: &std::path::Path, count: usize) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| one_line(line, 200))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].to_vec()
+}
+
+// ---------- 供各 CLI 解析器复用的工具函数 ----------
+
+pub fn json_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(found) = value.get(*key).and_then(|v| v.as_str()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn extract_content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text.clone())
+            }
+        }
+        Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(text);
+                }
+            }
+            if out.trim().is_empty() { None } else { Some(out) }
+        }
+        _ => None,
+    }
+}
+
+/// 把工具参数压成一行人话。
+pub fn summarize_tool_input(input: &Value) -> String {
+    match input {
+        Value::Null => String::new(),
+        Value::String(text) => format!("：{}", one_line(text, 120)),
+        Value::Object(map) => {
+            let priority = [
+                "command",
+                "file_path",
+                "path",
+                "notebook_path",
+                "pattern",
+                "url",
+                "description",
+                "query",
+                "prompt",
+                "glob",
+            ];
+            let mut parts = Vec::new();
+            for key in priority {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+                    let shown = one_line(text, 100);
+                    if !shown.is_empty() {
+                        parts.push(format!("{key}={shown}"));
+                    }
+                    if parts.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if parts.is_empty() {
+                let keys: Vec<&str> = map.keys().take(3).map(|k| k.as_str()).collect();
+                if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", keys.join(","))
+                }
+            } else {
+                format!("（{}）", parts.join("，"))
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_text_blocks() {
+        let content = json!([{"type": "text", "text": "hello"}, {"type": "tool_use", "name": "Read"}]);
+        assert_eq!(extract_content_text(&content).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn summarizes_tool_input() {
+        let input = json!({"file_path": "code/index.html"});
+        let summary = summarize_tool_input(&input);
+        assert!(summary.contains("code/index.html"));
+    }
+}

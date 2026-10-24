@@ -1,7 +1,11 @@
 # Rust (backend)
 /target/
+backend/target/
 **/*.rs.bk
 Cargo.lock.bak
+
+# AI 团队运行时产物（任务工作区）
+/workspace/
 
 # Node / Vite (web)
 node_modules/
@@ -23,6 +27,7 @@ dist-ssr/
 .idea/
 .vscode/*
 !.vscode/extensions.json
+.codebuddy/
 *.swp
 *.swo
 .DS_Store

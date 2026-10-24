@@ -1,0 +1,17 @@
+{
+  "workspaceRoot": "../workspace",
+  "pm": {
+    "command": "pi",
+    "model": "shangtang/glm-5.2",
+    "timeoutMinutes": 20,
+    "extraArgs": []
+  },
+  "dev": {
+    "command": "codebuddy",
+    "model": "deepseek-v4.1-flash",
+    "timeoutMinutes": 60,
+    "extraArgs": []
+  },
+  "maxRejectCount": 5,
+  "artifactRetry": 2
+}
