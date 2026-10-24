@@ -124,6 +124,47 @@ impl Default for IterationKind {
     }
 }
 
+/// 交付后变更建议的类型。Patch/Ops 目前只记录建议，不自动执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeKind {
+    Patch,
+    Feature,
+    Module,
+    Project,
+    Ops,
+}
+
+impl ChangeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangeKind::Patch => "补丁",
+            ChangeKind::Feature => "新需求",
+            ChangeKind::Module => "模块扩展",
+            ChangeKind::Project => "新项目",
+            ChangeKind::Ops => "运维小任务",
+        }
+    }
+
+    /// 当前阶段只有新需求/模块扩展可以直接落成 REQ。
+    pub fn can_create_iteration(self) -> bool {
+        matches!(self, ChangeKind::Feature | ChangeKind::Module)
+    }
+}
+
+/// PM 对用户后续输入给出的变更建议，等待用户确认或改判。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeProposal {
+    pub kind: ChangeKind,
+    pub title: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub requirement: String,
+    pub created_at: String,
+}
+
 /// 一个需求迭代（REQ-001、REQ-002...）。
 ///
 /// 兼容期把 `docs_dir` 放在迭代上；旧任务仍然使用 `docs/`，新任务使用
@@ -180,6 +221,9 @@ pub struct TaskState {
     pub simulate_reject_left: u32,
     #[serde(default)]
     pub project: Project,
+    /// 已交付后，PM 对最近一条用户消息给出的变更建议；确认或忽略后清空。
+    #[serde(default)]
+    pub pending_change: Option<ChangeProposal>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -218,6 +262,7 @@ impl TaskState {
                 active_iteration_id: Some(iteration.id.clone()),
                 iterations: vec![iteration],
             },
+            pending_change: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -309,6 +354,7 @@ impl TaskState {
         self.simulate_reject_left = 0;
         self.artifacts = Artifacts::default();
         self.last_error = None;
+        self.pending_change = None;
         self.transition(StageStatus::Chatting, format!("新建需求 {id}"));
         id
     }

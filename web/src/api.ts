@@ -42,6 +42,16 @@ export interface Iteration {
   acceptedAt?: string | null
 }
 
+export type ChangeKind = 'patch' | 'feature' | 'module' | 'project' | 'ops'
+
+export interface ChangeProposal {
+  kind: ChangeKind
+  title: string
+  reason: string
+  requirement: string
+  createdAt: string
+}
+
 export interface Task {
   id: string
   title: string
@@ -56,6 +66,7 @@ export interface Task {
   projectId: string
   iterationId?: string | null
   iterations: Iteration[]
+  pendingChange?: ChangeProposal | null
   createdAt: string
   updatedAt: string
   lastError?: string | null
@@ -124,6 +135,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  confirmChange: (id: string) =>
+    request<Task>(`/tasks/${id}/change/confirm`, { method: 'POST' }),
+  dismissChange: (id: string) =>
+    request<Task>(`/tasks/${id}/change`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
   sendChat: (id: string, message: string) =>
     request<{ reply: string }>(`/tasks/${id}/chat`, {

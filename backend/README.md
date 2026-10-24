@@ -162,7 +162,7 @@ npm run dev
 - 文档产出后进入「待确认文档」，你可以看三份文档；要改直接在聊天里告诉 PM，PM 会修改文档并说明，确认前会自动校验。
 - 开发/返工期间可以和 PM 聊天，PM 根据最近进度只读回答，不会改文件；文档生成和复审期间 PM 正忙，输入框仍锁定。
 - 复审 PASS 后进入「待验收」：点「验收通过」写交付摘要并结束；点「打回修改」会列出 AC 供勾选，并让你选择「打回开发修复」或「退回 PM 调整文档」。前者开发在原会话里修复后重新复审，后者重写文档后需要重新确认与开发；退回意见会进入聊天，PM 完成后会在聊天里说明改了什么。
-- 已交付后可以点「开始下一个需求」，系统会新建 `REQ-002`：旧文档保留，新需求使用独立目录和新的开发会话；目前需要你手动创建，PM 自动判断补丁/新需求还没做。
+- 已交付后可以直接在聊天里说下一个需求，PM 会判断 Patch / Feature / Module / Project / Ops，并在聊天下方给出变更建议卡片；Feature 和 Module 可以一键创建 `REQ-002`，旧文档保留。Patch/Ops/Project 目前只给建议，尚未自动执行。也可以点「开始下一个需求」手动创建。
 - 旧任务（命令行创建的）也能在列表里看到，只是没有聊天记录。
 
 ### 接口一览（便于排查）
@@ -172,7 +172,9 @@ npm run dev
 | GET | `/api/tasks` | 会话列表 |
 | POST | `/api/tasks` | 新建会话 |
 | PATCH | `/api/tasks/{id}` | 重命名 |
-| POST | `/api/tasks/{id}/iterations` | 已交付后开启下一需求，新建 `REQ-002` |
+| POST | `/api/tasks/{id}/iterations` | 已交付后手动开启下一需求，新建 `REQ-002` |
+| POST | `/api/tasks/{id}/change/confirm` | 按 PM 的变更建议创建新 REQ |
+| DELETE | `/api/tasks/{id}/change` | 忽略当前变更建议 |
 | GET | `/api/tasks/{id}/chat` | 聊天记录 |
 | POST | `/api/tasks/{id}/chat` | 给 PM 发消息（同步返回回复） |
 | GET | `/api/tasks/{id}/events` | SSE 实时事件 |

@@ -4,6 +4,8 @@
 
 {{DOC_EDIT_RULE}}
 
+{{CHANGE_RULE}}
+
 # 工作目录
 
 {{TASK_DIR}}

@@ -9,10 +9,13 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig};
 use crate::protocol::{self, CheckVerdict};
 use crate::prompts;
-use crate::state::{IterationKind, StageStatus, TaskState, timestamp};
+use crate::state::{
+    ChangeKind, ChangeProposal, IterationKind, StageStatus, TaskState, timestamp,
+};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -312,6 +315,14 @@ impl Runner {
         chat::append(&path, &ChatMessage::new("user", message))?;
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();
+        let delivered = matches!(
+            self.state.status,
+            StageStatus::Accepted | StageStatus::Delivered
+        );
+        if !readonly && delivered {
+            // 新消息重新判断，避免上一轮的建议在新问题下继续显示。
+            self.state.pending_change = None;
+        }
         let doc_edit_rule = if readonly {
             format!(
                 "当前是「{}」阶段，PM/开发正在执行。你只能只读回答用户问题，不要写任何文件、不要运行修改命令、不要启动新任务。用最近的进度回答；不确定就说明会在当前阶段结束后继续。",
@@ -321,8 +332,39 @@ impl Runner {
             format!(
                 "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要修改 `code/`。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
             )
+        } else if delivered {
+            "当前已交付。不要修改任何文件、不要运行命令；先回答用户，再判断这是普通问题还是后续变更。".to_string()
         } else {
             "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。".to_string()
+        };
+        let change_rule = if !readonly && delivered {
+            r#"# 变更判断
+
+用户可能继续提出后续需求。你必须先判断变更类型，再在回复末尾追加一个 `change` 代码块：
+
+```change
+{"kind":"feature","title":"增加运行时长统计","reason":"新增用户可见能力，需要新增 AC"}
+```
+
+`kind` 只能取：
+
+- `patch`：不改 AC/API/数据结构，只修 bug、改文案、调样式；
+- `feature`：新增用户能力或修改 AC，仍在同一产品；
+- `module`：新增模块、领域模型、依赖或明显架构边界；
+- `project`：独立产品、独立仓库或独立发布对象；
+- `ops`：改 README、CHANGELOG、文档整理、git 提交。
+
+规则：
+
+- `title` 用一句话写清楚需求，不超过 24 个字；
+- `reason` 说明判断依据和影响面，一句话；
+- 只有用户确实提出变更时才输出 `change` 块；
+- 如果用户只是问问题、聊天、确认或否定，不要输出 `change` 块；
+- 不要修改任何文件，不要声称已经创建需求。
+"#
+            .to_string()
+        } else {
+            String::new()
         };
         let recent = self.ws.recent_timeline(12);
         let prompt = prompts::render(
@@ -332,6 +374,7 @@ impl Runner {
                 ("STATUS", self.state.status.label()),
                 ("DOCS_DIR", &docs_dir),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
+                ("CHANGE_RULE", &change_rule),
                 ("RECENT", &recent),
                 ("HISTORY", &chat::transcript(&messages, 24)),
                 ("MESSAGE", message),
@@ -347,11 +390,34 @@ impl Runner {
         if let Some(err) = &result.error {
             bail!("PM 调用失败：{err}");
         }
-        let reply = result.final_text.trim().to_string();
-        if reply.is_empty() {
+        let raw_reply = result.final_text.trim().to_string();
+        if raw_reply.is_empty() {
             bail!("PM 没有返回内容");
         }
+        let proposal = if !readonly && delivered {
+            parse_change_proposal(&raw_reply, message)
+        } else {
+            None
+        };
+        let reply = if proposal.is_some() {
+            strip_change_block(&raw_reply)
+        } else {
+            raw_reply.clone()
+        };
+        let reply = if reply.is_empty() {
+            "我判断这是后续变更，请在下方确认是否创建新需求。".to_string()
+        } else {
+            reply
+        };
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
+        if let Some(proposal) = proposal {
+            self.reporter.info(&format!(
+                "PM 变更建议：{}「{}」",
+                proposal.kind.label(),
+                proposal.title
+            ));
+            self.state.pending_change = Some(proposal);
+        }
 
         if !readonly
             && self.state.status == StageStatus::AwaitingDocConfirm
@@ -972,5 +1038,86 @@ impl Runner {
         self.reporter.info(&format!("检查报告：{review_list}"));
         self.reporter.info("交付摘要：report/DELIVERY.md");
         Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChange {
+    kind: ChangeKind,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// 只接受明确标记的 `change` 代码块，避免把普通回答里的 JSON 当动作。
+fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposal> {
+    let start = reply.rfind("```change")?;
+    let rest = &reply[start + "```change".len()..];
+    let end = rest.find("```")?;
+    let raw: RawChange = serde_json::from_str(rest[..end].trim()).ok()?;
+    let title = raw.title.trim().to_string();
+    let title = if title.is_empty() {
+        requirement
+            .lines()
+            .next()
+            .unwrap_or("后续需求")
+            .trim()
+            .chars()
+            .take(24)
+            .collect()
+    } else {
+        title
+    };
+    let reason = if raw.reason.trim().is_empty() {
+        "PM 判断这是后续变更".to_string()
+    } else {
+        raw.reason.trim().to_string()
+    };
+    Some(ChangeProposal {
+        kind: raw.kind,
+        title,
+        reason,
+        requirement: requirement.to_string(),
+        created_at: timestamp(),
+    })
+}
+
+fn strip_change_block(reply: &str) -> String {
+    let Some(start) = reply.rfind("```change") else {
+        return reply.trim().to_string();
+    };
+    let rest = &reply[start + "```change".len()..];
+    let Some(end) = rest.find("```") else {
+        return reply.trim().to_string();
+    };
+    let end = start + "```change".len() + end + 3;
+    format!("{}{}", &reply[..start], &reply[end..])
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_change_proposal_from_marker() {
+        let reply = "我建议新建一个需求。\n\n```change\n{\"kind\":\"feature\",\"title\":\"增加导出\",\"reason\":\"新增 AC\"}\n```";
+        let proposal = parse_change_proposal(reply, "再加一个导出功能").unwrap();
+        assert_eq!(proposal.kind, ChangeKind::Feature);
+        assert_eq!(proposal.title, "增加导出");
+        assert_eq!(proposal.requirement, "再加一个导出功能");
+        let text = strip_change_block(reply);
+        assert_eq!(text, "我建议新建一个需求。");
+    }
+
+    #[test]
+    fn ignores_unmarked_json_and_parses_patch() {
+        assert!(parse_change_proposal("普通回答 {\"kind\":\"feature\"}", "问题").is_none());
+        let reply = "```change\n{\"kind\":\"patch\",\"title\":\"改文案\"}\n```";
+        let proposal = parse_change_proposal(reply, "按钮文字改一下").unwrap();
+        assert_eq!(proposal.kind, ChangeKind::Patch);
+        assert!(!proposal.kind.can_create_iteration());
     }
 }

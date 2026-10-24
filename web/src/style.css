@@ -618,6 +618,57 @@ button {
   margin-right: 6px;
 }
 
+.change-card {
+  margin: 4px 0 16px;
+  padding: 12px 14px;
+  border: 1px solid #bae6fd;
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: #f0f9ff;
+}
+
+.change-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted-fg);
+  font-size: 12px;
+}
+
+.change-kind {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-size: 11px;
+}
+
+.change-title {
+  display: block;
+  margin-top: 6px;
+  font-size: 14px;
+}
+
+.change-reason {
+  margin: 5px 0 0;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.change-hint {
+  margin: 6px 0 0;
+  color: #b45309;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.change-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .composer {
   display: flex;
   gap: 10px;

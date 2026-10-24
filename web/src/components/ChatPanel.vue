@@ -8,13 +8,38 @@ const props = defineProps<{
   sending: boolean
 }>()
 
-const emit = defineEmits<{ send: [text: string] }>()
+const emit = defineEmits<{
+  send: [text: string]
+  confirmChange: []
+  dismissChange: []
+}>()
 const draft = ref('')
 const scroller = ref<HTMLElement | null>(null)
 const readonlyBusy = computed(
   () => Boolean(props.task?.busy) && ['devRunning', 'devFixing'].includes(props.task?.status ?? ''),
 )
 const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
+const change = computed(() => props.task?.pendingChange ?? null)
+const changeKindLabel = computed(() => {
+  const labels = {
+    patch: '补丁',
+    feature: '新需求',
+    module: '模块扩展',
+    project: '新项目',
+    ops: '运维小任务',
+  }
+  return change.value ? labels[change.value.kind] : ''
+})
+const canCreateChange = computed(
+  () => change.value?.kind === 'feature' || change.value?.kind === 'module',
+)
+const nextIterationId = computed(() => {
+  const max = (props.task?.iterations ?? []).reduce((value, item) => {
+    const number = Number(item.id.replace('REQ-', ''))
+    return Number.isFinite(number) ? Math.max(value, number) : value
+  }, 0)
+  return `REQ-${String(max + 1).padStart(3, '0')}`
+})
 
 function scrollToBottom() {
   nextTick(() => {
@@ -70,6 +95,31 @@ function onKeydown(event: KeyboardEvent) {
         <div class="bubble">
           <p class="text">{{ message.text }}</p>
           <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
+        </div>
+      </div>
+
+      <div v-if="change" class="change-card">
+        <div class="change-head">
+          PM 变更建议
+          <span class="change-kind">{{ changeKindLabel }}</span>
+        </div>
+        <strong class="change-title">{{ change.title }}</strong>
+        <p class="change-reason">{{ change.reason }}</p>
+        <p v-if="!canCreateChange" class="change-hint">
+          这类变更暂未自动执行。可以先忽略，后续版本会接入补丁和运维任务。
+        </p>
+        <div class="change-actions">
+          <button
+            v-if="canCreateChange"
+            type="button"
+            class="btn primary small"
+            @click="emit('confirmChange')"
+          >
+            创建 {{ nextIterationId }}
+          </button>
+          <button type="button" class="btn ghost small" @click="emit('dismissChange')">
+            {{ canCreateChange ? '暂不处理' : '知道了' }}
+          </button>
         </div>
       </div>
 

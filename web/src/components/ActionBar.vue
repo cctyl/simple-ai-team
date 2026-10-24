@@ -16,6 +16,7 @@ const busy = computed(() => Boolean(props.task?.busy))
 const canDocs = computed(() =>
   ['chatting', 'paused', 'awaitingDocConfirm'].includes(status.value ?? ''),
 )
+const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
 </script>
 
 <template>
@@ -42,10 +43,20 @@ const canDocs = computed(() =>
 
     <template v-else-if="status === 'accepted' || status === 'delivered'">
       <span class="done-badge">已交付</span>
-      <button type="button" class="btn primary" @click="emit('newRequirement')">
+      <button
+        v-if="!hasPendingChange"
+        type="button"
+        class="btn primary"
+        @click="emit('newRequirement')"
+      >
         开始下一个需求
       </button>
-      <span class="hint">旧需求文档会保留，新需求会创建新的 REQ 和开发会话。</span>
+      <span v-if="!hasPendingChange" class="hint">
+        旧需求文档会保留，新需求会创建新的 REQ 和开发会话。
+      </span>
+      <span v-else class="hint">
+        PM 已在聊天里给出变更建议，请先在下方确认或忽略。
+      </span>
     </template>
 
     <template v-else-if="status === 'paused'">

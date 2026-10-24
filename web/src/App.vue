@@ -227,6 +227,7 @@ async function sendMessage(text: string) {
   sending.value = true
   try {
     await api.sendChat(id, text)
+    await loadTask(id)
     await loadChat(id)
     if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
   } catch (error) {
@@ -310,6 +311,36 @@ async function submitNewRequirement() {
     notify((error as Error).message)
   } finally {
     if (newRequirementModal.value) newRequirementModal.value.saving = false
+  }
+}
+
+async function confirmChange() {
+  if (!currentId.value || !current.value?.pendingChange) return
+  try {
+    const task = await api.confirmChange(currentId.value)
+    current.value = task
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) tasks.value[index] = task
+    selectedPath.value = null
+    fileContent.value = ''
+    tab.value = 'activity'
+    await Promise.all([loadChat(task.id), loadFiles(task.id), loadActivity(task.id)])
+    notify(`已按建议创建 ${task.iterationId}`)
+  } catch (error) {
+    notify((error as Error).message)
+  }
+}
+
+async function dismissChange() {
+  if (!currentId.value) return
+  try {
+    const task = await api.dismissChange(currentId.value)
+    current.value = task
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) tasks.value[index] = task
+    notify('已忽略这次变更建议')
+  } catch (error) {
+    notify((error as Error).message)
   }
 }
 
@@ -447,6 +478,8 @@ onUnmounted(() => {
         :messages="messages"
         :sending="sending"
         @send="sendMessage"
+        @confirm-change="confirmChange"
+        @dismiss-change="dismissChange"
       />
     </main>
 

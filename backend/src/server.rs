@@ -15,7 +15,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -118,6 +118,7 @@ struct TaskDto {
     project_id: String,
     iteration_id: Option<String>,
     iterations: Vec<crate::state::Iteration>,
+    pending_change: Option<crate::state::ChangeProposal>,
     created_at: String,
     updated_at: String,
     last_error: Option<String>,
@@ -150,6 +151,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
             .active_iteration()
             .map(|iteration| iteration.id.clone()),
         iterations: state.project.iterations.clone(),
+        pending_change: state.pending_change.clone(),
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         last_error: state.last_error.clone(),
@@ -267,6 +269,54 @@ async fn get_task(
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
     Ok(Json(task_dto(&state, &ws)))
+}
+
+async fn dismiss_change(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let _guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+    let mut state = load_state(&ws)?;
+    state.pending_change = None;
+    state.updated_at = crate::state::timestamp();
+    state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&state, &ws)))
+}
+
+async fn confirm_change(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
+    let proposal = state
+        .pending_change
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("当前没有待确认的变更建议"))?;
+    if !proposal.kind.can_create_iteration() {
+        return Err(ApiError::bad_request(format!(
+            "{}暂不能自动创建 REQ",
+            proposal.kind.label()
+        )));
+    }
+    let kind = match proposal.kind {
+        crate::state::ChangeKind::Module => IterationKind::Module,
+        _ => IterationKind::Feature,
+    };
+    let _guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+    let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner
+        .start_iteration(&proposal.title, &proposal.requirement, kind)
+        .map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -685,6 +735,8 @@ pub async fn serve(
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(rename_task))
         .route("/tasks/{id}/iterations", post(create_iteration))
+        .route("/tasks/{id}/change", delete(dismiss_change))
+        .route("/tasks/{id}/change/confirm", post(confirm_change))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
