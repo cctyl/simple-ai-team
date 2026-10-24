@@ -119,6 +119,25 @@ fn append_simulated_reject(path: &Path, round: u32) -> Result<()> {
     Ok(())
 }
 
+fn docs_chat_reply(text: Option<&str>) -> String {
+    let cleaned = text.unwrap_or("").replace("DOCS: DONE", "");
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "文档已按退回意见更新，请查看 docs/ 后确认。".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// 用户验收打回的对象。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectTarget {
+    /// 实现问题：开发续聊修复，再由 PM 复审。
+    Dev,
+    /// 需求/文档问题：PM 按意见重写文档，之后重新确认、开发、复审。
+    Docs,
+}
+
 /// 可单步驱动的调度器。Web 服务每次操作打开一个 Runner，执行完即落盘。
 pub struct Runner {
     cfg: LoadedConfig,
@@ -298,9 +317,31 @@ impl Runner {
         confirm_status: StageStatus,
     ) -> Result<()> {
         self.set_status(StageStatus::DocsGenerating, "开始产出需求文档")?;
+        let feedback = feedback
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let has_feedback = feedback.is_some();
+
+        // 退回文档时，用户的意见既是 PM 的输入，也要出现在聊天记录里。
+        if let Some(text) = &feedback {
+            let chat_text = format!("【退回文档】\n{text}");
+            if let Err(err) = chat::append(
+                &self.ws.chat_path(),
+                &ChatMessage::new("user", &chat_text),
+            ) {
+                self.reporter
+                    .warn(&format!("写入退回意见到聊天记录失败：{err}"));
+            }
+            if let Err(err) = self.sync_input_from_chat() {
+                self.reporter
+                    .warn(&format!("把退回意见同步到需求原文失败：{err}"));
+            }
+        }
+
         let retries = self.cfg.config.artifact_retry;
         let mut last_reason = String::from("未知原因");
         let mut last_pm_error: Option<String> = None;
+        let mut last_reply: Option<String>;
 
         for attempt in 1..=retries + 1 {
             self.reporter
@@ -309,11 +350,12 @@ impl Runner {
                 prompts::PM_DOCS,
                 &[("TASK_DIR", &self.ws.display_root())],
             );
-            if let Some(feedback) = feedback
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
+            if has_feedback {
+                let messages = chat::load(&self.ws.chat_path());
+                prompt.push_str("\n\n# 已有聊天记录（供参考）\n\n");
+                prompt.push_str(&chat::transcript(&messages, 24));
+            }
+            if let Some(feedback) = feedback.as_deref() {
                 prompt.push_str(&format!(
                     "\n\n# 用户退回意见（必须落实）\n\n{feedback}\n\n请在本次产出中逐条落实上述意见。\n"
                 ));
@@ -335,13 +377,15 @@ impl Runner {
                         result.duration.as_secs_f64(),
                         result.event_count
                     ));
-                    if !result.final_text.trim().is_empty() {
+                    let reply = result.final_text.trim();
+                    last_reply = (!reply.is_empty()).then(|| reply.to_string());
+                    if !reply.is_empty() {
                         self.reporter.info(&format!(
                             "PM 收尾：{}",
-                            protocol::one_line(&result.final_text, 200)
+                            protocol::one_line(reply, 200)
                         ));
                     }
-                    if !protocol::has_marker(&result.final_text, "DOCS: DONE") {
+                    if !protocol::has_marker(reply, "DOCS: DONE") {
                         self.reporter
                             .warn("PM 未输出 `DOCS: DONE` 标记（不阻断，以文件校验为准）");
                     }
@@ -361,6 +405,16 @@ impl Runner {
                     Some(self.ws.acceptance_doc().display().to_string());
                 self.state.artifacts.handoff_doc =
                     Some(self.ws.handoff_doc().display().to_string());
+                if has_feedback {
+                    let reply = docs_chat_reply(last_reply.as_deref());
+                    if let Err(err) = chat::append(
+                        &self.ws.chat_path(),
+                        &ChatMessage::new("pm", &reply),
+                    ) {
+                        self.reporter
+                            .warn(&format!("写入 PM 文档回复到聊天记录失败：{err}"));
+                    }
+                }
                 self.set_status(confirm_status, "三份文档齐备")?;
                 return Ok(());
             }
@@ -443,15 +497,14 @@ impl Runner {
         if !self.dev_phase().await? {
             return Ok(());
         }
-        self.review_loop(1, final_status).await
+        self.review_loop(final_status).await
     }
 
     /// 检查循环：每轮 PM 审查，FAIL 则打回开发并续聊修复。
-    async fn review_loop(&mut self, mut round: u32, final_status: StageStatus) -> Result<()> {
+    async fn review_loop(&mut self, final_status: StageStatus) -> Result<()> {
         loop {
-            let verdict = match self.review_round(round).await? {
-                Some(verdict) => verdict,
-                None => return Ok(()),
+            let Some((round, verdict)) = self.review_round().await? else {
+                return Ok(());
             };
 
             if verdict == CheckVerdict::Pass {
@@ -469,22 +522,20 @@ impl Runner {
                 return Ok(());
             }
 
-            let fix_round = self.state.reject_count;
-            if !self.fix_round(fix_round).await? {
+            if !self.fix_round(round, self.state.reject_count).await? {
                 return Ok(());
             }
-            round = self.state.reject_count + 1;
         }
     }
 
     /// 单轮 PM 检查。返回 None 表示已暂停（错误已落盘）。
-    async fn review_round(&mut self, round: u32) -> Result<Option<CheckVerdict>> {
+    async fn review_round(&mut self) -> Result<Option<(u32, CheckVerdict)>> {
+        let round = self.ws.next_review_round();
         self.set_status(StageStatus::Reviewing, &format!("第 {round} 次检查"))?;
         self.reporter
             .stage(&format!("阶段 3/4：PM 检查（第 {round} 次）"));
 
         let review_path = self.ws.review_path(round);
-        let _ = std::fs::remove_file(&review_path);
 
         let prompt = prompts::render(
             prompts::PM_REVIEW,
@@ -585,21 +636,25 @@ impl Runner {
                 .warn("PM 没有写检查报告文件，仅有口头结论");
         }
 
-        Ok(Some(verdict))
+        Ok(Some((round, verdict)))
     }
 
-    /// 单轮打回修复。返回 false 表示已暂停。
-    async fn fix_round(&mut self, round: u32) -> Result<bool> {
-        self.set_status(StageStatus::DevFixing, &format!("第 {round} 次打回修复"))?;
+    /// 单轮打回修复。`review_round` 是检查报告轮次，`reject_no` 是第几次打回。
+    /// 返回 false 表示已暂停。
+    async fn fix_round(&mut self, review_round: u32, reject_no: u32) -> Result<bool> {
+        self.set_status(
+            StageStatus::DevFixing,
+            &format!("第 {reject_no} 次打回修复"),
+        )?;
         self.reporter
-            .stage(&format!("阶段 4/4：开发修复（第 {round} 次打回）"));
+            .stage(&format!("阶段 4/4：开发修复（第 {reject_no} 次打回）"));
 
         let fix_prompt = prompts::render(
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
-                ("REJECT_COUNT", &round.to_string()),
-                ("REVIEW_FILE", &format!("report/REVIEW-{round}.md")),
+                ("REJECT_COUNT", &reject_no.to_string()),
+                ("REVIEW_FILE", &format!("report/REVIEW-{review_round}.md")),
             ],
         );
 
@@ -608,7 +663,7 @@ impl Runner {
             None => DevSession::ContinueLatest,
         };
         let fix_result = match self
-            .run_dev(&format!("fix-{round}"), fix_prompt, session)
+            .run_dev(&format!("fix-{reject_no}"), fix_prompt, session)
             .await
         {
             Ok(result) => result,
@@ -655,8 +710,12 @@ impl Runner {
         Ok(())
     }
 
-    /// 用户验收打回：把用户意见写成新一轮 FAIL，开发续聊修复后再检查。
-    pub async fn reject_acceptance(&mut self, feedback: String) -> Result<()> {
+    /// 用户验收打回：按用户选择退回开发修复，或退回 PM 调整文档。
+    pub async fn reject_acceptance(
+        &mut self,
+        feedback: String,
+        target: RejectTarget,
+    ) -> Result<()> {
         if self.state.status != StageStatus::AwaitingAcceptance {
             bail!("当前状态不可打回：{}", self.state.status.label());
         }
@@ -674,27 +733,48 @@ impl Runner {
             return Ok(());
         }
 
-        let round = self.state.reject_count;
-        let review_path = self.ws.review_path(round);
-        let content = format!(
-            "# 第 {round} 次检查报告（用户验收打回）\n\n\
-             ## 结论：不通过\n\n\
-             ## 不通过项（必须修复）\n\n\
-             - 用户意见：{feedback}\n\n\
-             CHECK: FAIL\n"
-        );
-        std::fs::write(&review_path, content)
-            .with_context(|| format!("写入用户打回意见失败：{}", review_path.display()))?;
-        self.state
-            .artifacts
-            .reviews
-            .push(review_path.display().to_string());
+        match target {
+            RejectTarget::Docs => {
+                self.reporter
+                    .stage("用户验收打回：退回 PM 调整需求文档");
+                self.reporter.info(&format!("用户意见：{feedback}"));
+                self.generate_docs(Some(feedback), StageStatus::AwaitingDocConfirm)
+                    .await
+            }
+            RejectTarget::Dev => {
+                // 验收打回也要留痕，PM 复审时能看到用户原始意见。
+                let chat_text = format!("【验收打回】\n{feedback}");
+                if let Err(err) = chat::append(
+                    &self.ws.chat_path(),
+                    &ChatMessage::new("user", &chat_text),
+                ) {
+                    self.reporter
+                        .warn(&format!("写入验收打回到聊天记录失败：{err}"));
+                }
 
-        if !self.fix_round(round).await? {
-            return Ok(());
+                // 检查报告独立编号：不覆盖上一轮 PM 的 PASS 报告。
+                let round = self.ws.next_review_round();
+                let review_path = self.ws.review_path(round);
+                let content = format!(
+                    "# 第 {round} 次检查报告（用户验收打回）\n\n\
+                     ## 结论：不通过\n\n\
+                     ## 不通过项（必须修复）\n\n\
+                     {feedback}\n\n\
+                     CHECK: FAIL\n"
+                );
+                std::fs::write(&review_path, content)
+                    .with_context(|| format!("写入用户打回意见失败：{}", review_path.display()))?;
+                self.state
+                    .artifacts
+                    .reviews
+                    .push(review_path.display().to_string());
+
+                if !self.fix_round(round, self.state.reject_count).await? {
+                    return Ok(());
+                }
+                self.review_loop(StageStatus::AwaitingAcceptance).await
+            }
         }
-        self.review_loop(round + 1, StageStatus::AwaitingAcceptance)
-            .await
     }
 
     /// 检查通过：调度器自己写交付摘要（不交给 AI）。

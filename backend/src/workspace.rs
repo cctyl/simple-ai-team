@@ -175,6 +175,33 @@ impl TaskWorkspace {
         self.root.join("chat.jsonl")
     }
 
+    /// 从 `docs/ACCEPTANCE.md` 解析 AC 清单，供验收打回时勾选具体项。
+    pub fn acceptance_items(&self) -> Vec<AcceptanceItem> {
+        parse_acceptance_items(&self.acceptance_doc())
+    }
+
+    /// 下一个可用的检查报告编号：扫描已有的 REVIEW-*.md，取最大值 +1。
+    ///
+    /// 不依赖打回次数，所以用户验收打回不会覆盖上一份 PM 检查报告。
+    pub fn next_review_round(&self) -> u32 {
+        let mut max = 0u32;
+        if let Ok(entries) = std::fs::read_dir(self.root.join("report")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(number) = name
+                    .strip_prefix("REVIEW-")
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                else {
+                    continue;
+                };
+                if let Ok(number) = number.parse::<u32>() {
+                    max = max.max(number);
+                }
+            }
+        }
+        max + 1
+    }
+
     /// 列出任务内可预览的文件（docs / report / code / logs / input）。
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
@@ -287,6 +314,13 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceItem {
+    pub id: String,
+    pub text: String,
+}
+
 fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntry>) {
     if depth > 6 {
         return;
@@ -393,6 +427,46 @@ pub fn file_is_non_empty(path: &Path, min_bytes: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// 从验收标准里提取 `AC-<数字>` 条目，支持列表和表格两种写法。
+fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut items: Vec<AcceptanceItem> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['-', '*', '|', ' ', '\t'])
+            .trim();
+        let upper = trimmed.to_ascii_uppercase();
+        let Some(rest) = upper.strip_prefix("AC-") else {
+            continue;
+        };
+        let number: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if number.is_empty() {
+            continue;
+        }
+        let id = format!("AC-{number}");
+        if items.iter().any(|item| item.id.eq_ignore_ascii_case(&id)) {
+            continue;
+        }
+        let text = trimmed
+            .get(3 + number.len()..)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches([':', '：', '|'])
+            .trim()
+            .trim_end_matches('|')
+            .trim()
+            .to_string();
+        items.push(AcceptanceItem { id, text });
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +483,42 @@ mod tests {
         .unwrap();
         assert_eq!(count_ac_items(&file), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_acceptance_items() {
+        let root = std::env::temp_dir().join(format!("ai-team-accept-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join("docs/ACCEPTANCE.md"),
+            "- AC-1：输入为空时不能添加\n| AC-2 | 刷新后数据仍在 |\n* AC-2：重复\n",
+        )
+        .unwrap();
+        let ws = TaskWorkspace {
+            task_id: "test".to_string(),
+            root: root.clone(),
+        };
+        let items = ws.acceptance_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "AC-1");
+        assert_eq!(items[0].text, "输入为空时不能添加");
+        assert_eq!(items[1].id, "AC-2");
+        assert_eq!(items[1].text, "刷新后数据仍在");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_review_round_skips_existing_reports() {
+        let root = std::env::temp_dir().join(format!("ai-team-review-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("report")).unwrap();
+        std::fs::write(root.join("report/REVIEW-1.md"), "one").unwrap();
+        std::fs::write(root.join("report/REVIEW-3.md"), "three").unwrap();
+        std::fs::write(root.join("report/REVIEW-x.md"), "ignored").unwrap();
+        let ws = TaskWorkspace {
+            task_id: "test".to_string(),
+            root: root.clone(),
+        };
+        assert_eq!(ws.next_review_round(), 4);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

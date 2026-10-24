@@ -68,6 +68,11 @@ export interface FileEntry {
   size: number
 }
 
+export interface AcceptanceItem {
+  id: string
+  text: string
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
     headers: { 'Content-Type': 'application/json' },
@@ -105,6 +110,7 @@ export const api = {
   activity: (id: string, limit = 300) =>
     request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
+  acceptance: (id: string) => request<AcceptanceItem[]>(`/tasks/${id}/acceptance`),
   file: (id: string, path: string) =>
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
@@ -121,9 +127,9 @@ export const api = {
       body: JSON.stringify({ feedback }),
     }),
   accept: (id: string) => request<Task>(`/tasks/${id}/accept`, { method: 'POST' }),
-  reject: (id: string, feedback: string) =>
+  reject: (id: string, feedback: string, target: 'dev' | 'docs' = 'dev') =>
     request<void>(`/tasks/${id}/reject`, {
       method: 'POST',
-      body: JSON.stringify({ feedback }),
+      body: JSON.stringify({ feedback, target }),
     }),
 }

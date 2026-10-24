@@ -38,7 +38,7 @@ const canDocs = computed(() =>
     <template v-else-if="status === 'awaitingAcceptance'">
       <button type="button" class="btn primary" @click="emit('accept')">验收通过</button>
       <button type="button" class="btn ghost danger" @click="emit('rejectAccept')">打回修改</button>
-      <span class="hint">打回后开发会在原会话上下文里继续修复，再交给 PM 复审。</span>
+      <span class="hint">打回时可以勾选不通过的验收项，并选择交给开发修复或退回 PM 调整文档。</span>
     </template>
 
     <template v-else-if="status === 'accepted' || status === 'delivered'">

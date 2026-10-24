@@ -2,10 +2,10 @@
 
 use crate::chat::{self, ChatMessage};
 use crate::config::{normalize, LoadedConfig};
-use crate::orchestrator::Runner;
+use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, StageStatus, TaskState, Transition};
 use crate::timeline::EventBus;
-use crate::workspace::{FileEntry, TaskWorkspace};
+use crate::workspace::{AcceptanceItem, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -314,6 +314,15 @@ async fn list_files(
     Ok(Json(ws.file_entries()))
 }
 
+/// 验收打回时展示的 AC 清单。
+async fn acceptance_items(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<AcceptanceItem>>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    Ok(Json(ws.acceptance_items()))
+}
+
 #[derive(Debug, Deserialize)]
 struct ActivityQuery {
     #[serde(default = "default_activity_limit")]
@@ -526,6 +535,9 @@ async fn accept_task(
 #[derive(Debug, Deserialize)]
 struct RejectRequest {
     feedback: String,
+    /// `dev`（默认）：打回开发修复；`docs`：退回 PM 调整文档。
+    #[serde(default)]
+    target: Option<String>,
 }
 
 async fn reject_task(
@@ -537,6 +549,15 @@ async fn reject_task(
     if feedback.is_empty() {
         return Err(ApiError::bad_request("打回意见不能为空"));
     }
+    let target = match req.target.as_deref().unwrap_or("dev") {
+        "dev" => RejectTarget::Dev,
+        "docs" => RejectTarget::Docs,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "不支持的打回对象：{other}（只能是 dev 或 docs）"
+            )));
+        }
+    };
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
     ensure_status(&state, &[StageStatus::AwaitingAcceptance])?;
@@ -550,7 +571,7 @@ async fn reject_task(
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            let _ = runner.reject_acceptance(feedback).await;
+            let _ = runner.reject_acceptance(feedback, target).await;
         }
     });
     Ok(StatusCode::ACCEPTED)
@@ -582,6 +603,7 @@ pub async fn serve(
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))
+        .route("/tasks/{id}/acceptance", get(acceptance_items))
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/docs", post(generate_docs))
         .route("/tasks/{id}/docs/confirm", post(confirm_docs))

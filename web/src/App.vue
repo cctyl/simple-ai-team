@@ -1,11 +1,27 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, type ActivityEvent, type ChatMessage, type FileEntry, type Task } from './api'
+import {
+  api,
+  type AcceptanceItem,
+  type ActivityEvent,
+  type ChatMessage,
+  type FileEntry,
+  type Task,
+} from './api'
 import SessionSidebar from './components/SessionSidebar.vue'
 import StatusBar from './components/StatusBar.vue'
 import ActionBar from './components/ActionBar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
+
+interface RejectModal {
+  mode: 'docs' | 'accept'
+  text: string
+  target: 'dev' | 'docs'
+  items: AcceptanceItem[]
+  selected: string[]
+  loading: boolean
+}
 
 const tasks = ref<Task[]>([])
 const currentId = ref<string | null>(null)
@@ -22,7 +38,7 @@ const loadingTasks = ref(true)
 const sending = ref(false)
 const toast = ref('')
 const showPanel = ref(true)
-const modal = ref<{ mode: 'docs' | 'accept'; text: string } | null>(null)
+const modal = ref<RejectModal | null>(null)
 
 let source: EventSource | null = null
 let pollTimer: number | undefined
@@ -93,8 +109,9 @@ async function loadTask(id: string) {
     const index = tasks.value.findIndex((item) => item.id === id)
     if (index >= 0) tasks.value[index] = task
     if (previousStatus !== task.status) {
-      // 状态变化时刷新文件列表（文档产出、代码落盘、报告生成都靠这一步）。
+      // 状态变化时刷新文件列表与聊天（文档重写、打回记录都靠这一步）。
       void loadFiles(id, task.status === 'awaitingDocConfirm' && !selectedPath.value)
+      void loadChat(id)
     }
     if (!task.busy) {
       window.clearInterval(pollTimer)
@@ -238,26 +255,76 @@ async function acceptTask() {
   }
 }
 
-function askReject(mode: 'docs' | 'accept') {
-  modal.value = { mode, text: '' }
+async function askReject(mode: 'docs' | 'accept') {
+  modal.value = {
+    mode,
+    text: '',
+    target: 'dev',
+    items: [],
+    selected: [],
+    loading: false,
+  }
+  if (mode !== 'accept' || !currentId.value) return
+
+  const id = currentId.value
+  modal.value.loading = true
+  try {
+    const items = await api.acceptance(id)
+    if (modal.value?.mode === 'accept' && currentId.value === id) {
+      modal.value.items = items
+    }
+  } catch {
+    notify('验收标准读取失败，可以直接填写问题')
+  } finally {
+    if (modal.value?.mode === 'accept') modal.value.loading = false
+  }
+}
+
+function toggleAcceptance(id: string) {
+  if (!modal.value) return
+  const index = modal.value.selected.indexOf(id)
+  if (index >= 0) modal.value.selected.splice(index, 1)
+  else modal.value.selected.push(id)
 }
 
 async function submitReject() {
   if (!currentId.value || !modal.value) return
+  const { mode, target } = modal.value
   const text = modal.value.text.trim()
-  if (!text) {
+  let feedback = text
+
+  if (mode === 'accept') {
+    if (!modal.value.selected.length && !text) {
+      notify('请选择不通过的验收项，或填写补充说明')
+      return
+    }
+    const parts: string[] = []
+    if (modal.value.selected.length) {
+      parts.push('用户验收打回，以下验收项不通过：')
+      for (const id of modal.value.selected) {
+        const item = modal.value.items.find((entry) => entry.id === id)
+        parts.push(`- ${id}${item?.text ? `：${item.text}` : ''}`)
+      }
+    }
+    if (text) parts.push(`补充说明：\n${text}`)
+    feedback = parts.join('\n')
+  } else if (!text) {
     notify('请填写意见')
     return
   }
-  const mode = modal.value.mode
+
   modal.value = null
   try {
     if (mode === 'docs') {
-      await api.rejectDocs(currentId.value, text)
+      await api.rejectDocs(currentId.value, feedback)
       notify('已退回 PM 重新生成文档')
     } else {
-      await api.reject(currentId.value, text)
-      notify('已打回开发修复')
+      await api.reject(currentId.value, feedback, target)
+      notify(
+        target === 'docs'
+          ? '已退回 PM 调整文档，完成后会在聊天里回复'
+          : '已打回开发修复',
+      )
     }
     await loadTask(currentId.value)
   } catch (error) {
@@ -352,12 +419,56 @@ onUnmounted(() => {
 
     <div v-if="modal" class="modal-mask" @click.self="modal = null">
       <div class="modal">
-        <h3>{{ modal.mode === 'docs' ? '退回文档，说明要改什么' : '打回开发，说明哪里不通过' }}</h3>
+        <h3>
+          {{ modal.mode === 'docs' ? '退回文档，说明要改什么' : '验收打回：选择问题并说明' }}
+        </h3>
+
+        <template v-if="modal.mode === 'accept'">
+          <div class="reject-target">
+            <label class="target-option" :class="{ active: modal.target === 'dev' }">
+              <input v-model="modal.target" type="radio" value="dev" />
+              <span>
+                <strong>打回开发修复</strong>
+                <small>实现与验收标准不符，开发在原会话里修</small>
+              </span>
+            </label>
+            <label class="target-option" :class="{ active: modal.target === 'docs' }">
+              <input v-model="modal.target" type="radio" value="docs" />
+              <span>
+                <strong>退回 PM 调整文档</strong>
+                <small>需求或交接说明有问题，先改文档再重新开发</small>
+              </span>
+            </label>
+          </div>
+
+          <p v-if="modal.target === 'docs'" class="modal-hint">
+            文档会按你的意见重写，之后需要重新确认、开发和复审。
+          </p>
+
+          <div v-if="modal.loading" class="modal-hint">正在读取验收标准…</div>
+          <div v-else-if="modal.items.length" class="ac-list">
+            <label v-for="item in modal.items" :key="item.id" class="ac-item">
+              <input
+                type="checkbox"
+                :checked="modal.selected.includes(item.id)"
+                @change="toggleAcceptance(item.id)"
+              />
+              <span><code>{{ item.id }}</code> {{ item.text }}</span>
+            </label>
+          </div>
+          <p v-else class="modal-hint">没有读取到验收标准，可以直接在下面填写问题。</p>
+        </template>
+
         <textarea
           v-model="modal.text"
-          rows="5"
-          placeholder="尽量具体，例如：AC-3 的空状态没有处理；手机宽度下按钮溢出。"
+          rows="4"
+          :placeholder="
+            modal.mode === 'docs'
+              ? '说明文档要改什么，例如：HANDOFF 里的技术栈和验收标准不一致。'
+              : '补充说明（可选），例如：AC-3 在手机宽度下按钮溢出。'
+          "
         ></textarea>
+
         <div class="modal-actions">
           <button type="button" class="btn ghost" @click="modal = null">取消</button>
           <button type="button" class="btn danger" @click="submitReject">提交</button>
