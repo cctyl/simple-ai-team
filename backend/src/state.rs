@@ -309,6 +309,15 @@ impl TaskState {
         self.updated_at = timestamp();
     }
 
+    /// 找到进入 Paused 前的真实阶段，用于精准重试。
+    pub fn paused_from(&self) -> Option<StageStatus> {
+        self.history
+            .iter()
+            .rev()
+            .find(|item| item.to == StageStatus::Paused)
+            .map(|item| item.from)
+    }
+
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.title = title.into();
         self.sync_project();

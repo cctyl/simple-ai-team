@@ -68,6 +68,7 @@ export interface Task {
   iterations: Iteration[]
   pendingChange?: ChangeProposal | null
   suspendedChange?: ChangeProposal | null
+  pausedFrom?: Status | null
   createdAt: string
   updatedAt: string
   lastError?: string | null
@@ -173,6 +174,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ message }),
     }),
+  retryChat: (id: string) =>
+    request<{ reply: string }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
   activity: (id: string, limit = 300) =>
     request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
@@ -187,6 +190,7 @@ export const api = {
       body: JSON.stringify({ feedback: feedback ?? null }),
     }),
   confirmDocs: (id: string) => request<void>(`/tasks/${id}/docs/confirm`, { method: 'POST' }),
+  retryTask: (id: string) => request<void>(`/tasks/${id}/retry`, { method: 'POST' }),
   rejectDocs: (id: string, feedback: string) =>
     request<void>(`/tasks/${id}/docs/reject`, {
       method: 'POST',

@@ -11,6 +11,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   send: [text: string]
+  retry: []
   confirmChange: []
   dismissChange: []
 }>()
@@ -20,6 +21,15 @@ const readonlyBusy = computed(
   () => Boolean(props.task?.busy) && ['devRunning', 'devFixing'].includes(props.task?.status ?? ''),
 )
 const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
+const canRetry = computed(() => {
+  const last = props.messages.at(-1)
+  return (
+    last?.role === 'user' &&
+    !props.sending &&
+    !props.task?.busy &&
+    ['chatting', 'awaitingDocConfirm'].includes(props.task?.status ?? '')
+  )
+})
 const change = computed(() => props.task?.pendingChange ?? null)
 const suspendedChange = computed(() => props.task?.suspendedChange ?? null)
 const changeKindLabel = computed(() => {
@@ -163,6 +173,13 @@ function onKeydown(event: KeyboardEvent) {
 
       <div v-if="sending" class="msg pm">
         <div class="bubble typing"><span></span><span></span><span></span> PM 正在思考…</div>
+      </div>
+
+      <div v-if="canRetry" class="retry-row">
+        <span>PM 没有回复这条消息，可能已被中断。</span>
+        <button type="button" class="btn ghost small" @click="emit('retry')">
+          重试 PM 回复
+        </button>
       </div>
     </div>
 

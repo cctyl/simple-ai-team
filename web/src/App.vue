@@ -244,6 +244,36 @@ async function sendMessage(text: string) {
   }
 }
 
+async function retryLastChat() {
+  if (!currentId.value || sending.value) return
+  const id = currentId.value
+  sending.value = true
+  pendingMessage.value = messages.value.at(-1)?.text ?? ''
+  try {
+    await api.retryChat(id)
+    await loadTask(id)
+    await loadChat(id)
+    if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
+  } catch (error) {
+    notify((error as Error).message)
+    if (currentId.value) await loadChat(currentId.value)
+  } finally {
+    pendingMessage.value = ''
+    sending.value = false
+  }
+}
+
+async function retryTask() {
+  if (!currentId.value) return
+  try {
+    await api.retryTask(currentId.value)
+    notify('已重新执行失败阶段')
+    await loadTask(currentId.value)
+  } catch (error) {
+    notify((error as Error).message)
+  }
+}
+
 async function generateDocs() {
   if (!currentId.value) return
   try {
@@ -485,6 +515,7 @@ onUnmounted(() => {
         :task="current"
         @docs="generateDocs"
         @confirm="confirmDocs"
+        @retry="retryTask"
         @accept="acceptTask"
         @reject-accept="askReject"
         @new-requirement="askNewRequirement"
@@ -496,6 +527,7 @@ onUnmounted(() => {
         :pending-message="pendingMessage"
         :sending="sending"
         @send="sendMessage"
+        @retry="retryLastChat"
         @confirm-change="confirmChange"
         @dismiss-change="dismissChange"
       />

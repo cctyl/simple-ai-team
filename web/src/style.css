@@ -663,6 +663,21 @@ button {
   margin-right: 6px;
 }
 
+.retry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #f59e0b;
+  border-radius: 10px;
+  background: #fffbeb;
+  color: var(--muted-fg);
+  font-size: 12.5px;
+}
+
 .change-card {
   margin: 4px 0 16px;
   padding: 12px 14px;

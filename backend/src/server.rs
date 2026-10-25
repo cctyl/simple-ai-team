@@ -132,6 +132,7 @@ struct TaskDto {
     iterations: Vec<crate::state::Iteration>,
     pending_change: Option<crate::state::ChangeProposal>,
     suspended_change: Option<crate::state::ChangeProposal>,
+    paused_from: Option<String>,
     created_at: String,
     updated_at: String,
     last_error: Option<String>,
@@ -166,6 +167,10 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         iterations: state.project.iterations.clone(),
         pending_change: state.pending_change.clone(),
         suspended_change: state.suspended_change.clone(),
+        paused_from: state
+            .paused_from()
+            .map(|status| status_key(status))
+            .filter(|_| state.status == StageStatus::Paused),
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         last_error: state.last_error.clone(),
@@ -420,6 +425,56 @@ async fn send_chat(
             .await
             .map_err(ApiError::internal)?
     };
+    Ok(Json(json!({ "reply": reply })))
+}
+
+async fn retry_task(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    ensure_status(&state, &[StageStatus::Paused])?;
+    if state.paused_from().is_none() {
+        return Err(ApiError::bad_request("没有可自动重试的阶段"));
+    }
+    let guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            let _ = runner.retry_paused().await;
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn retry_chat(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    if state.status.is_busy() {
+        return Err(ApiError::conflict("PM 正在执行，暂不能重试"));
+    }
+    let _chat_guard = app
+        .chat_locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
+    let _task_guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能重试"))?;
+
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let reply = runner.retry_last_chat().await.map_err(ApiError::internal)?;
     Ok(Json(json!({ "reply": reply })))
 }
 
@@ -944,6 +999,8 @@ pub async fn serve(
         .route("/tasks/{id}/change", delete(dismiss_change))
         .route("/tasks/{id}/change/confirm", post(confirm_change))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
+        .route("/tasks/{id}/chat/retry", post(retry_chat))
+        .route("/tasks/{id}/retry", post(retry_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))

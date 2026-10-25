@@ -430,6 +430,34 @@ impl Runner {
     }
 
     async fn chat_inner(&mut self, message: &str, readonly: bool) -> Result<String> {
+        self.chat_inner_inner(message, readonly, true).await
+    }
+
+    /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
+    pub async fn retry_last_chat(&mut self) -> Result<String> {
+        if !matches!(
+            self.state.status,
+            StageStatus::Chatting | StageStatus::AwaitingDocConfirm
+        ) {
+            bail!("当前阶段没有需要重试的 PM 回复");
+        }
+        let messages = chat::load(&self.ws.chat_path());
+        let Some(message) = messages
+            .last()
+            .filter(|msg| msg.role == "user")
+            .map(|msg| msg.text.clone())
+        else {
+            bail!("没有待重试的用户消息");
+        };
+        self.chat_inner_inner(&message, false, false).await
+    }
+
+    async fn chat_inner_inner(
+        &mut self,
+        message: &str,
+        readonly: bool,
+        append_user: bool,
+    ) -> Result<String> {
         let message = message.trim();
         if message.is_empty() {
             bail!("消息内容为空");
@@ -439,7 +467,9 @@ impl Runner {
         }
 
         let path = self.ws.chat_path();
-        chat::append(&path, &ChatMessage::new("user", message))?;
+        if append_user {
+            chat::append(&path, &ChatMessage::new("user", message))?;
+        }
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();
         let can_propose_change = can_propose_followup(self.state.status);
@@ -831,6 +861,27 @@ impl Runner {
             return Ok(());
         }
         self.review_loop(final_status).await
+    }
+
+    /// 按进入 Paused 前的阶段重试，而不是一律重新生成文档。
+    pub async fn retry_paused(&mut self) -> Result<()> {
+        let Some(from) = self.state.paused_from() else {
+            bail!("任务不是阶段执行失败，无法自动重试");
+        };
+        match from {
+            StageStatus::DocsGenerating | StageStatus::AwaitingDocConfirm => {
+                self.generate_docs(None, StageStatus::AwaitingDocConfirm)
+                    .await
+            }
+            StageStatus::DevRunning => self.dev_and_review(StageStatus::AwaitingAcceptance).await,
+            StageStatus::Reviewing | StageStatus::DevFixing => {
+                self.review_loop(StageStatus::AwaitingAcceptance).await
+            }
+            other => bail!(
+                "「{}」阶段失败暂不支持自动重试，请先处理原因",
+                other.label()
+            ),
+        }
     }
 
     /// 检查循环：每轮 PM 审查，FAIL 则打回开发并续聊修复。
