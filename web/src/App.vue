@@ -42,6 +42,7 @@ const truncated = ref(false)
 const loadingFile = ref(false)
 const loadingTasks = ref(true)
 const sending = ref(false)
+const pendingMessage = ref('')
 const toast = ref('')
 const showPanel = ref(true)
 const modal = ref<RejectModal | null>(null)
@@ -227,6 +228,7 @@ async function sendMessage(text: string) {
   if (!currentId.value) return
   const id = currentId.value
   sending.value = true
+  pendingMessage.value = text
   try {
     await api.sendChat(id, text)
     await loadTask(id)
@@ -237,6 +239,7 @@ async function sendMessage(text: string) {
     if (currentId.value) await loadChat(currentId.value)
     if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
   } finally {
+    pendingMessage.value = ''
     sending.value = false
   }
 }
@@ -490,6 +493,7 @@ onUnmounted(() => {
       <ChatPanel
         :task="current"
         :messages="messages"
+        :pending-message="pendingMessage"
         :sending="sending"
         @send="sendMessage"
         @confirm-change="confirmChange"

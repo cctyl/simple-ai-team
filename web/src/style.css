@@ -612,6 +612,17 @@ button {
   background: var(--card);
 }
 
+.msg.report .bubble {
+  max-width: min(920px, 92%);
+  border: 1px solid var(--border);
+  background: #fff;
+}
+
+.msg.report .bubble .text {
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
 .bubble .text {
   margin: 0;
   white-space: pre-wrap;

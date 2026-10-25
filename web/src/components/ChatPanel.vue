@@ -5,6 +5,7 @@ import type { ChatMessage, Task } from '../api'
 const props = defineProps<{
   task: Task | null
   messages: ChatMessage[]
+  pendingMessage?: string | null
   sending: boolean
 }>()
 
@@ -55,6 +56,10 @@ watch(
   () => scrollToBottom(),
 )
 watch(
+  () => props.pendingMessage,
+  () => scrollToBottom(),
+)
+watch(
   () => props.task?.id,
   () => scrollToBottom(),
 )
@@ -93,6 +98,12 @@ function onKeydown(event: KeyboardEvent) {
           <span class="event-badge">系统</span>
           <span class="event-text">{{ message.text }}</span>
           <span class="event-time">{{ message.at.slice(11) }}</span>
+        </div>
+        <div v-else-if="message.role === 'report'" class="msg report">
+          <div class="bubble">
+            <p class="text">{{ message.text }}</p>
+            <span class="time">PM · 审查报告 · {{ message.at.slice(11) }}</span>
+          </div>
         </div>
         <div v-else class="msg" :class="message.role">
           <div class="bubble">
@@ -141,6 +152,13 @@ function onKeydown(event: KeyboardEvent) {
         <p class="change-hint">
           当前 REQ 已打回。修复并通过检查后，这份草稿会恢复为待确认建议；你也可以现在明确说取消。
         </p>
+      </div>
+
+      <div v-if="sending && pendingMessage" class="msg user">
+        <div class="bubble">
+          <p class="text">{{ pendingMessage }}</p>
+          <span class="time">你 · 发送中</span>
+        </div>
       </div>
 
       <div v-if="sending" class="msg pm">

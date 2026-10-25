@@ -964,6 +964,44 @@ impl Runner {
             return Ok(None);
         };
 
+        // 只允许口头 PASS/FAIL 不能作为验收依据；必须把完整报告落盘。
+        if !review_path.is_file() {
+            self.reporter
+                .warn("PM 没有写检查报告文件，调度器要求 PM 补写");
+            let remind_prompt = prompts::render(
+                prompts::PM_REVIEW_REMIND,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("REVIEW_FILE", &self.ws.review_relative(round)),
+                    ("REVIEW_NO", &round.to_string()),
+                ],
+            );
+            match self
+                .run_pm(&format!("review-{round}-report"), remind_prompt)
+                .await
+            {
+                Ok(remind) => {
+                    if let Some(err) = &remind.error {
+                        self.reporter.warn(err);
+                    }
+                    if !review_path.is_file() {
+                        self.pause(format!(
+                            "PM 检查结论没有写入 {}，无法作为验收依据",
+                            self.ws.review_relative(round)
+                        ))?;
+                        return Ok(None);
+                    }
+                    verdict = protocol::verdict_from_file(&review_path)
+                        .or_else(|| protocol::parse_check_verdict(&remind.final_text))
+                        .unwrap_or(verdict);
+                }
+                Err(err) => {
+                    self.pause(format!("补写 PM 检查报告失败：{err:#}"))?;
+                    return Ok(None);
+                }
+            }
+        }
+
         if verdict == CheckVerdict::Pass && self.state.simulate_reject_left > 0 {
             self.state.simulate_reject_left -= 1;
             append_simulated_reject(&review_path, round).with_context(|| "写入模拟打回项失败")?;
@@ -984,6 +1022,36 @@ impl Runner {
                 .info(&format!("检查报告：{}", self.ws.review_relative(round)));
         } else {
             self.reporter.warn("PM 没有写检查报告文件，仅有口头结论");
+        }
+
+        // 把检查明细放进聊天，用户不用再打开报告找结论。
+        let report_content = if review_path.is_file() {
+            Some(std::fs::read_to_string(&review_path).unwrap_or_default())
+        } else {
+            None
+        };
+        let detail = review_result_event_text(
+            &self.ws.active_iteration_id(),
+            round,
+            verdict,
+            &self.ws.review_relative(round),
+            report_content.clone(),
+        );
+        self.append_event(&detail);
+
+        // 完整报告也直接贴进聊天；report 只用于展示，不进入 PM 上下文。
+        if let Some(report) = report_content
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            if let Err(err) =
+                chat::append(&self.ws.chat_path(), &ChatMessage::new("report", report))
+            {
+                self.reporter
+                    .warn(&format!("写入完整审查报告到聊天记录失败：{err}"));
+            } else {
+                self.reporter.info("完整审查报告已写入聊天");
+            }
         }
 
         Ok(Some((round, verdict)))
@@ -1359,6 +1427,85 @@ fn stage_event_text(
     Some(message)
 }
 
+/// 从 PM 复审报告中提取人能直接看的结论摘要，避免用户去翻 markdown 表格。
+fn review_result_event_text(
+    req_id: &str,
+    round: u32,
+    verdict: CheckVerdict,
+    review_file: &str,
+    report: Option<String>,
+) -> String {
+    let report = report.unwrap_or_default();
+    let mut ac_total = 0usize;
+    let mut ac_failed: Vec<String> = Vec::new();
+    let mut regression_total = 0usize;
+    let mut regression_failed: Vec<String> = Vec::new();
+
+    for line in report.lines() {
+        let cells: Vec<&str> = line
+            .trim()
+            .trim_start_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells[0].starts_with("AC-") {
+            ac_total += 1;
+            if !is_pass_cell(cells[1]) {
+                ac_failed.push(cells[0].to_string());
+            }
+        } else if cells[0].starts_with("REQ-") && cells.len() >= 3 {
+            regression_total += 1;
+            if !is_pass_cell(cells[2]) {
+                regression_failed.push(format!("{} {}", cells[0], cells[1]));
+            }
+        }
+    }
+
+    let mut lines = vec![format!(
+        "{req_id} PM 复审{}（第 {round} 次）",
+        verdict.label()
+    )];
+    if ac_total > 0 {
+        if ac_failed.is_empty() {
+            lines.push(format!("当前 AC：{ac_total}/{ac_total} 通过。"));
+        } else {
+            lines.push(format!(
+                "当前 AC：{}/{ac_total} 通过；不通过项：{}。",
+                ac_total - ac_failed.len(),
+                ac_failed.join("、")
+            ));
+        }
+    }
+    if regression_total > 0 {
+        if regression_failed.is_empty() {
+            lines.push(format!(
+                "回归检查：{regression_total}/{regression_total} 通过。"
+            ));
+        } else {
+            lines.push(format!(
+                "回归检查：{}/{regression_total} 通过；不通过项：{}。",
+                regression_total - regression_failed.len(),
+                regression_failed.join("；")
+            ));
+        }
+    }
+    if report.trim().is_empty() {
+        lines.push("本轮没有生成结构化检查报告。".to_string());
+    } else {
+        lines.push(format!("检查报告：{review_file}"));
+    }
+    lines.join("\n")
+}
+
+/// 表格判定列兼容“通过 / 不通过 / 失败”等写法。
+fn is_pass_cell(value: &str) -> bool {
+    let value = value.trim();
+    !value.contains("不通过") && !value.contains("失败") && !value.contains("FAIL")
+}
+
 fn strip_change_block(reply: &str) -> String {
     let Some(start) = reply.rfind("```change") else {
         return reply.trim().to_string();
@@ -1405,6 +1552,33 @@ mod tests {
         let proposal = parse_change_proposal(reply, "按钮文字改一下").unwrap();
         assert_eq!(proposal.kind, ChangeKind::Patch);
         assert!(!proposal.kind.can_create_iteration());
+    }
+
+    #[test]
+    fn review_result_event_summarizes_report() {
+        let report = r##"
+| AC 编号 | 判定 | 证据 |
+| AC-1 | 通过 | ok |
+| AC-2 | 不通过 | ui missing |
+
+## 回归检查
+
+| 旧 REQ | 旧 AC | 判定 |
+| REQ-000 | AC-1 | 通过 |
+| REQ-000 | AC-2 | 不通过 |
+CHECK: FAIL
+"##;
+        let text = review_result_event_text(
+            "REQ-001",
+            2,
+            CheckVerdict::Fail,
+            "report/iterations/REQ-001/REVIEW-2.md",
+            Some(report.to_string()),
+        );
+        assert!(text.contains("REQ-001 PM 复审不通过（第 2 次）"));
+        assert!(text.contains("当前 AC：1/2 通过；不通过项：AC-2。"));
+        assert!(text.contains("回归检查：1/2 通过；不通过项：REQ-000 AC-2。"));
+        assert!(text.contains("report/iterations/REQ-001/REVIEW-2.md"));
     }
 
     #[test]

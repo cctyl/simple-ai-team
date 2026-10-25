@@ -5,6 +5,7 @@ pub const PM_KICKOFF: &str = include_str!("../prompts/pm_kickoff.md");
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
+pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 
