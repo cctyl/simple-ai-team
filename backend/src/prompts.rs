@@ -40,11 +40,13 @@ mod tests {
                 ("TASK_DIR", "task"),
                 ("DOCS_DIR", "docs/iterations/REQ-002"),
                 ("REGRESSION", regression),
+                ("REVIEW_DIR", "report/iterations/REQ-002"),
                 ("REVIEW_NO", "1"),
             ],
         );
         assert!(review.contains("回归检查"));
         assert!(review.contains("REQ-001/ACCEPTANCE.md"));
+        assert!(review.contains("report/iterations/REQ-002/REVIEW-1.md"));
         assert!(!review.contains("{{REGRESSION}}"));
     }
 }

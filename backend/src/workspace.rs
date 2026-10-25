@@ -66,6 +66,12 @@ impl TaskWorkspace {
                 root.join("docs/iterations/REQ-001").display()
             )
         })?;
+        std::fs::create_dir_all(root.join("report/iterations/REQ-001")).with_context(|| {
+            format!(
+                "创建迭代报告目录失败：{}",
+                root.join("report/iterations/REQ-001").display()
+            )
+        })?;
 
         let ws = Self { task_id, root };
         if let Some(title) = title_hint {
@@ -167,6 +173,32 @@ impl TaskWorkspace {
         let dir = self.root.join("docs/iterations").join(iteration_id);
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("创建迭代文档目录失败：{}", dir.display()))?;
+        let report_dir = self.root.join("report/iterations").join(iteration_id);
+        std::fs::create_dir_all(&report_dir)
+            .with_context(|| format!("创建迭代报告目录失败：{}", report_dir.display()))?;
+        Ok(dir)
+    }
+
+    /// 当前 REQ 的审查/交付报告目录。旧任务没有嵌套目录时回退到 `report/`。
+    pub fn report_relative(&self) -> String {
+        let archive = format!("report/iterations/{}", self.active_iteration_id());
+        if self.root.join(&archive).is_dir() {
+            archive
+        } else if self.active_iteration_id() == "REQ-001" {
+            "report".to_string()
+        } else {
+            archive
+        }
+    }
+
+    pub fn report_dir(&self) -> PathBuf {
+        self.root.join(self.report_relative())
+    }
+
+    pub fn ensure_report_dir(&self) -> Result<PathBuf> {
+        let dir = self.report_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建迭代报告目录失败：{}", dir.display()))?;
         Ok(dir)
     }
 
@@ -243,11 +275,20 @@ impl TaskWorkspace {
         self.root.join("report/REPORT.md")
     }
 
+    pub fn review_relative(&self, round: u32) -> String {
+        format!("{}/REVIEW-{round}.md", self.report_relative())
+    }
+
     pub fn review_path(&self, round: u32) -> PathBuf {
-        self.root.join(format!("report/REVIEW-{round}.md"))
+        self.root.join(self.review_relative(round))
     }
 
     pub fn delivery_path(&self) -> PathBuf {
+        self.report_dir().join("DELIVERY.md")
+    }
+
+    /// 兼容旧页面/脚本的最新交付摘要副本；每个 REQ 的归档在 `delivery_path()`。
+    pub fn legacy_delivery_path(&self) -> PathBuf {
         self.root.join("report/DELIVERY.md")
     }
 
@@ -263,6 +304,24 @@ impl TaskWorkspace {
         self.root.display().to_string()
     }
 
+    /// 把 state/artifacts 里的绝对路径转成适合展示的任务相对路径。
+    /// Windows 盘符大小写不敏感；任务根目录可能是相对路径，因此再按已知子目录兜底。
+    pub fn relative_display(&self, path: &str) -> String {
+        let path = path.replace('\\', "/");
+        let root = self.display_root().replace('\\', "/") + "/";
+        let lower_path = path.to_lowercase();
+        let lower_root = root.to_lowercase();
+        if lower_path.starts_with(&lower_root) {
+            return path[lower_root.len()..].to_string();
+        }
+        for marker in ["/report/", "/docs/", "/code/", "/logs/", "/input/"] {
+            if let Some(index) = lower_path.find(marker) {
+                return path[index + 1..].to_string();
+            }
+        }
+        path
+    }
+
     pub fn chat_path(&self) -> PathBuf {
         self.root.join("chat.jsonl")
     }
@@ -272,12 +331,12 @@ impl TaskWorkspace {
         parse_acceptance_items(&self.acceptance_doc())
     }
 
-    /// 下一个可用的检查报告编号：扫描已有的 REVIEW-*.md，取最大值 +1。
+    /// 当前 REQ 下一个可用的检查报告编号：扫描该 REQ 报告目录，取最大值 +1。
     ///
     /// 不依赖打回次数，所以用户验收打回不会覆盖上一份 PM 检查报告。
     pub fn next_review_round(&self) -> u32 {
         let mut max = 0u32;
-        if let Ok(entries) = std::fs::read_dir(self.root.join("report")) {
+        if let Ok(entries) = std::fs::read_dir(self.report_dir()) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let Some(number) = name
@@ -585,6 +644,59 @@ mod tests {
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
         assert_eq!(ws.docs_relative(), "docs/iterations/REQ-001");
         assert!(ws.docs_dir().is_dir());
+        assert_eq!(ws.report_relative(), "report/iterations/REQ-001");
+        assert!(ws.report_dir().is_dir());
+        assert!(ws
+            .review_path(1)
+            .ends_with("report/iterations/REQ-001/REVIEW-1.md"));
+        let mixed = format!(
+            "{}/report/iterations/REQ-001/REVIEW-1.md",
+            ws.root.display().to_string().replace('\\', "/")
+        );
+        assert_eq!(
+            ws.relative_display(&mixed),
+            "report/iterations/REQ-001/REVIEW-1.md"
+        );
+        let lower_drive = format!("{}{}", &mixed[..1].to_lowercase(), &mixed[1..]);
+        assert_eq!(
+            ws.relative_display(&lower_drive),
+            "report/iterations/REQ-001/REVIEW-1.md"
+        );
+        assert_eq!(
+            ws.relative_display("C:/other/report/iterations/REQ-001/REVIEW-1.md"),
+            "report/iterations/REQ-001/REVIEW-1.md"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn iteration_reports_and_delivery_are_isolated() {
+        let base = std::env::temp_dir().join(format!("ai-team-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(ws.review_path(1), "req-001 review").unwrap();
+        assert_eq!(ws.next_review_round(), 2);
+        assert!(ws.delivery_path().ends_with("REQ-001/DELIVERY.md"));
+
+        let mut state = TaskState::new(&ws.task_id, "第一需求", 5);
+        state.transition(crate::state::StageStatus::Accepted, "验收通过");
+        state.save(&ws.state_path()).unwrap();
+        ws.create_iteration_dir("REQ-002").unwrap();
+        state.begin_iteration(
+            "第二需求",
+            crate::state::IterationKind::Feature,
+            "docs/iterations/REQ-002",
+        );
+        state.save(&ws.state_path()).unwrap();
+
+        assert_eq!(ws.report_relative(), "report/iterations/REQ-002");
+        assert_eq!(ws.next_review_round(), 1);
+        assert!(ws
+            .delivery_path()
+            .ends_with("report/iterations/REQ-002/DELIVERY.md"));
+        assert!(ws
+            .review_path(1)
+            .ends_with("report/iterations/REQ-002/REVIEW-1.md"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

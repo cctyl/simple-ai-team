@@ -715,6 +715,9 @@ impl Runner {
         self.reporter
             .stage(&format!("阶段 3/4：PM 检查（第 {round} 次）"));
 
+        self.ws
+            .ensure_report_dir()
+            .with_context(|| "创建当前 REQ 报告目录失败")?;
         let review_path = self.ws.review_path(round);
 
         let prompt = prompts::render(
@@ -723,6 +726,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("DOCS_DIR", &self.ws.docs_relative()),
                 ("REGRESSION", &self.ws.regression_context()),
+                ("REVIEW_DIR", &self.ws.report_relative()),
                 ("REVIEW_NO", &round.to_string()),
             ],
         );
@@ -760,7 +764,7 @@ impl Runner {
                 prompts::PM_RECHECK,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
-                    ("REVIEW_FILE", &format!("report/REVIEW-{round}.md")),
+                    ("REVIEW_FILE", &self.ws.review_relative(round)),
                 ],
             );
             match self
@@ -812,7 +816,7 @@ impl Runner {
                 .reviews
                 .push(review_path.display().to_string());
             self.reporter
-                .info(&format!("检查报告：report/REVIEW-{round}.md"));
+                .info(&format!("检查报告：{}", self.ws.review_relative(round)));
         } else {
             self.reporter
                 .warn("PM 没有写检查报告文件，仅有口头结论");
@@ -838,7 +842,7 @@ impl Runner {
                 ("DOCS_DIR", &self.ws.docs_relative()),
                 ("REGRESSION", &self.ws.regression_context()),
                 ("REJECT_COUNT", &reject_no.to_string()),
-                ("REVIEW_FILE", &format!("report/REVIEW-{review_round}.md")),
+                ("REVIEW_FILE", &self.ws.review_relative(review_round)),
             ],
         );
 
@@ -971,12 +975,7 @@ impl Runner {
                 .artifacts
                 .reviews
                 .iter()
-                .map(|p| {
-                    Path::new(p)
-                        .file_name()
-                        .map(|n| format!("report/{}", n.to_string_lossy()))
-                        .unwrap_or_else(|| p.clone())
-                })
+                .map(|p| self.ws.relative_display(p))
                 .collect::<Vec<_>>()
                 .join("、")
         };
@@ -1021,9 +1020,16 @@ impl Runner {
             }
         );
 
-        std::fs::write(self.ws.delivery_path(), content)
+        self.ws
+            .ensure_report_dir()
+            .with_context(|| "创建当前 REQ 报告目录失败")?;
+        let delivery_path = self.ws.delivery_path();
+        std::fs::write(&delivery_path, &content)
+            .with_context(|| format!("写入 {} 失败", delivery_path.display()))?;
+        // 根目录保留最新副本，兼容旧页面；完整历史按 REQ 归档。
+        std::fs::write(self.ws.legacy_delivery_path(), &content)
             .with_context(|| "写入 report/DELIVERY.md 失败")?;
-        self.state.artifacts.delivery = Some(self.ws.delivery_path().display().to_string());
+        self.state.artifacts.delivery = Some(delivery_path.display().to_string());
         self.state.artifacts.code_dir = Some(self.ws.code_dir().display().to_string());
         self.save()?;
 
@@ -1039,7 +1045,8 @@ impl Runner {
             self.state.reject_count
         ));
         self.reporter.info(&format!("检查报告：{review_list}"));
-        self.reporter.info("交付摘要：report/DELIVERY.md");
+        self.reporter
+            .info(&format!("交付摘要：{}", self.ws.report_relative() + "/DELIVERY.md"));
         Ok(())
     }
 }

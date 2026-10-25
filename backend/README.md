@@ -59,8 +59,8 @@ cargo run -- run
 [调度器] 任务：task-20261024-104336（...）
 [调度器] 任务目录：...\workspace\task-20261024-104336
 [调度器] 代码：code/（3 个文件，12.4 KB）；打回 0 次
-[调度器] 检查报告：report/REVIEW-1.md
-[调度器] 交付摘要：report/DELIVERY.md
+[调度器] 检查报告：report/iterations/REQ-001/REVIEW-1.md
+[调度器] 交付摘要：report/iterations/REQ-001/DELIVERY.md
 [调度器] 时间线：logs/timeline.md
 ```
 
@@ -77,10 +77,15 @@ workspace/task-20261024-104336/
 │   └── HANDOFF.md            # 技术建议与边界（PM 写）
 ├── code/                     # 代码（开发写）
 ├── report/
-│   ├── REPORT.md             # 开发完成报告（开发写）
-│   ├── REVIEW-1.md           # 第 1 次检查报告（PM 写）
-│   ├── REVIEW-2.md           # 打回后才出现
-│   └── DELIVERY.md           # 交付摘要（调度器写）
+│   ├── REPORT.md             # 当前 REQ 的开发完成报告（开发写）
+│   ├── iterations/
+│   │   ├── REQ-001/
+│   │   │   ├── REVIEW-1.md   # 第 1 次检查报告（PM 写）
+│   │   │   ├── REVIEW-2.md   # 打回后才出现
+│   │   │   └── DELIVERY.md   # REQ-001 交付摘要（调度器写）
+│   │   └── REQ-002/
+│   │       └── ...
+│   └── DELIVERY.md           # 最新交付摘要副本，兼容旧页面
 ├── logs/
 │   ├── docs-1.jsonl          # PM 原始事件流
 │   ├── dev-1.jsonl           # 开发原始事件流
@@ -95,7 +100,7 @@ workspace/task-20261024-104336/
 
 新任务使用 `docs/iterations/REQ-001/`；旧任务仍然使用 `docs/`，打开时自动包装成 `REQ-001`，不搬迁原文件。下文为了简洁仍写 `docs/`，实际指向当前迭代目录。
 
-验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/REVIEW-*.md`（PM 的逐条判定）。
+验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/iterations/REQ-001/REVIEW-*.md`（PM 的逐条判定）。
 
 ## 5. 常用命令
 
@@ -114,7 +119,7 @@ cargo run -- show task-20261024-104336 --tail 60
 
 ```powershell
 # 强制前 1 次检查判 FAIL，用来验证「打回 → 续聊修复 → 再检查」链路
-# 会在 report/REVIEW-1.md 末尾追加一段明确标注的「调度器模拟打回项」
+# 会在 report/iterations/REQ-001/REVIEW-1.md 末尾追加一段明确标注的「调度器模拟打回项」
 cargo run -- run --requirement-file ..\workspace\simple-requirement.md --simulate-reject 1 --max-reject 2
 ```
 
@@ -228,8 +233,8 @@ npm run dev
 |---|---|
 | 文档产出 | `docs/` 三份文件都存在、≥80 字节，`ACCEPTANCE.md` 至少有一个 `- AC-<数字>：` 条目 |
 | 开发完成 | 退出码 0 **且** `report/REPORT.md` 存在 |
-| 检查结论 | `report/REVIEW-n.md` 里的 `CHECK: PASS/FAIL`，取不到再回退模型最后输出；再取不到就补发一次，仍无结论 → 暂停 |
-| 交付 | 由调度器自己写 `report/DELIVERY.md`，不交给 AI |
+| 检查结论 | `report/iterations/REQ-xxx/REVIEW-n.md` 里的 `CHECK: PASS/FAIL`，取不到再回退模型最后输出；再取不到就补发一次，仍无结论 → 暂停 |
+| 交付 | 由调度器自己写 `report/iterations/REQ-xxx/DELIVERY.md`，不交给 AI |
 
 任何自动处理不了的情况（进程崩溃、超时、产物缺失、结论解析失败、打回超限）都会停在「已暂停」，控制台写明原因，`state.json` 里留 `lastError`。
 
@@ -251,7 +256,7 @@ codebuddy --version   # 应输出具体版本号
 ```
 
 **Q：PM 检查总是不通过 / 越修越差？**
-看 `report/REVIEW-n.md` 和 `logs/*.prompt.md`。常见原因是验收标准写得太虚（无法客观判定），可以在需求里明确"必须能通过什么命令验证"。
+看 `report/iterations/REQ-xxx/REVIEW-n.md` 和 `logs/*.prompt.md`。常见原因是验收标准写得太虚（无法客观判定），可以在需求里明确"必须能通过什么命令验证"。
 
 **Q：任务停在「已暂停」怎么办？**
 命令行任务修掉原因后重新 `run` 一次；Web 会话可以在暂停状态继续和 PM 沟通，或重新生成文档。`state.json` 里保留了完整迁移历史，便于排查。
