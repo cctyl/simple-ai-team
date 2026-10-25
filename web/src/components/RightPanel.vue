@@ -7,9 +7,6 @@ const props = defineProps<{
   events: ActivityEvent[]
   files: FileEntry[]
   selectedPath: string | null
-  content: string
-  truncated: boolean
-  loadingFile: boolean
 }>()
 
 const emit = defineEmits<{
@@ -94,16 +91,6 @@ function size(value: number): string {
           </button>
         </div>
         <p v-if="!files.length" class="empty">这个任务还没有文件。</p>
-      </div>
-
-      <div class="preview">
-        <header>
-          <span>{{ selectedPath || '选择一个文件预览' }}</span>
-          <span v-if="truncated" class="truncated">已截断</span>
-        </header>
-        <pre v-if="loadingFile">加载中…</pre>
-        <pre v-else-if="selectedPath">{{ content }}</pre>
-        <p v-else class="empty">点上面的文件名预览内容。</p>
       </div>
     </section>
   </aside>

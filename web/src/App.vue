@@ -13,6 +13,7 @@ import StatusBar from './components/StatusBar.vue'
 import ActionBar from './components/ActionBar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
+import FilePreviewModal from './components/FilePreviewModal.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 
 interface RejectModal {
@@ -40,6 +41,7 @@ const selectedPath = ref<string | null>(null)
 const fileContent = ref('')
 const truncated = ref(false)
 const loadingFile = ref(false)
+const showFilePreview = ref(false)
 const loadingTasks = ref(true)
 const sending = ref(false)
 const pendingMessage = ref('')
@@ -119,7 +121,7 @@ async function loadTask(id: string) {
     if (index >= 0) tasks.value[index] = task
     if (previousStatus !== task.status) {
       // 状态变化时刷新文件列表与聊天（文档重写、打回记录都靠这一步）。
-      void loadFiles(id, task.status === 'awaitingDocConfirm' && !selectedPath.value)
+      void loadFiles(id)
       void loadChat(id)
     }
     if (!task.busy) {
@@ -147,28 +149,19 @@ async function loadChat(id: string) {
   }
 }
 
-async function loadFiles(id: string, autoOpen = false) {
+async function loadFiles(id: string) {
   try {
     files.value = await api.files(id)
-    if (autoOpen && !selectedPath.value) {
-      const activeId = current.value?.iterationId
-      const docsDir = current.value?.iterations.find((item) => item.id === activeId)?.docsDir
-      const target =
-        files.value.find((file) => docsDir && file.path === `${docsDir}/REQUIREMENT.md`) ??
-        files.value.find((file) => file.path.endsWith('/REQUIREMENT.md')) ??
-        files.value.find((file) => file.path.startsWith('docs/')) ??
-        files.value[0]
-      if (target) await openFile(target.path)
-    }
   } catch {
     files.value = []
   }
 }
 
-async function openFile(path: string) {
+async function openFile(path: string, popup = true) {
   if (!currentId.value) return
   selectedPath.value = path
   tab.value = 'files'
+  if (popup) showFilePreview.value = true
   loadingFile.value = true
   try {
     const result = await api.file(currentId.value, path)
@@ -191,6 +184,7 @@ async function selectTask(id: string) {
   files.value = []
   selectedPath.value = null
   fileContent.value = ''
+  showFilePreview.value = false
   await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
   openStream(id)
   startPolling()
@@ -562,9 +556,6 @@ onUnmounted(() => {
       :events="events"
       :files="files"
       :selected-path="selectedPath"
-      :content="fileContent"
-      :truncated="truncated"
-      :loading-file="loadingFile"
       @tab="tab = $event"
       @open-file="openFile"
     />
@@ -619,6 +610,15 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <FilePreviewModal
+      v-if="showFilePreview && selectedPath"
+      :path="selectedPath"
+      :content="fileContent"
+      :truncated="truncated"
+      :loading="loadingFile"
+      @close="showFilePreview = false"
+    />
 
     <SettingsPanel
       v-if="showSettings"

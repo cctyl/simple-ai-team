@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import type { ChatMessage, Task } from '../api'
+import { renderMarkdown } from '../markdown'
 
 const props = defineProps<{
   task: Task | null
@@ -113,13 +114,13 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <div v-else-if="message.role === 'report'" class="msg report">
           <div class="bubble">
-            <p class="text">{{ message.text }}</p>
+            <div class="text markdown" v-html="renderMarkdown(message.text)"></div>
             <span class="time">PM · 审查报告 · {{ message.at.slice(11) }}</span>
           </div>
         </div>
         <div v-else class="msg" :class="message.role">
           <div class="bubble">
-            <p class="text">{{ message.text }}</p>
+            <div class="text markdown" v-html="renderMarkdown(message.text)"></div>
             <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
           </div>
         </div>
@@ -168,7 +169,7 @@ function onKeydown(event: KeyboardEvent) {
 
       <div v-if="sending && pendingMessage" class="msg user">
         <div class="bubble">
-          <p class="text">{{ pendingMessage }}</p>
+          <div class="text markdown" v-html="renderMarkdown(pendingMessage)"></div>
           <span class="time">你 · 发送中</span>
         </div>
       </div>
