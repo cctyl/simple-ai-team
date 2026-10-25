@@ -30,9 +30,10 @@ const changeKindLabel = computed(() => {
   }
   return change.value ? labels[change.value.kind] : ''
 })
-const canCreateChange = computed(
+const createableChange = computed(
   () => change.value?.kind === 'feature' || change.value?.kind === 'module',
 )
+const awaitingAcceptance = computed(() => props.task?.status === 'awaitingAcceptance')
 const nextIterationId = computed(() => {
   const max = (props.task?.iterations ?? []).reduce((value, item) => {
     const number = Number(item.id.replace('REQ-', ''))
@@ -86,17 +87,19 @@ function onKeydown(event: KeyboardEvent) {
         <p class="hint">聊清楚后，点上方「生成文档」。</p>
       </div>
 
-      <div
-        v-for="(message, index) in messages"
-        :key="`${message.at}-${index}`"
-        class="msg"
-        :class="message.role"
-      >
-        <div class="bubble">
-          <p class="text">{{ message.text }}</p>
-          <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
+      <template v-for="(message, index) in messages" :key="`${message.at}-${index}`">
+        <div v-if="message.role === 'event'" class="event-row">
+          <span class="event-badge">系统</span>
+          <span class="event-text">{{ message.text }}</span>
+          <span class="event-time">{{ message.at.slice(11) }}</span>
         </div>
-      </div>
+        <div v-else class="msg" :class="message.role">
+          <div class="bubble">
+            <p class="text">{{ message.text }}</p>
+            <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
+          </div>
+        </div>
+      </template>
 
       <div v-if="change" class="change-card">
         <div class="change-head">
@@ -105,20 +108,24 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <strong class="change-title">{{ change.title }}</strong>
         <p class="change-reason">{{ change.reason }}</p>
-        <p v-if="!canCreateChange" class="change-hint">
+        <p v-if="createableChange && awaitingAcceptance" class="change-hint">
+          当前需求还未验收，验收通过后即可创建 {{ nextIterationId }}。
+        </p>
+        <p v-else-if="!createableChange" class="change-hint">
           这类变更暂未自动执行。可以先忽略，后续版本会接入补丁和运维任务。
         </p>
         <div class="change-actions">
           <button
-            v-if="canCreateChange"
+            v-if="createableChange"
             type="button"
             class="btn primary small"
+            :disabled="awaitingAcceptance"
             @click="emit('confirmChange')"
           >
-            创建 {{ nextIterationId }}
+            {{ awaitingAcceptance ? '先验收当前需求' : `创建 ${nextIterationId}` }}
           </button>
           <button type="button" class="btn ghost small" @click="emit('dismissChange')">
-            {{ canCreateChange ? '暂不处理' : '知道了' }}
+            {{ createableChange ? '暂不处理' : '知道了' }}
           </button>
         </div>
       </div>

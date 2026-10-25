@@ -16,7 +16,7 @@ use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// 一条命令跑完的入口（CLI，行为与第一期一致）。
@@ -198,21 +198,17 @@ impl Runner {
         self.save()?;
         self.ws.write_input(title, requirement)?;
 
-        let chat_text = format!("【新需求】{title}\n\n{requirement}");
+        // 只记录一条应用事件，不冒充用户或 PM 的对话。
+        let event = format!(
+            "已创建 {iteration_id}「{title}」\n旧需求文档保持不变。需求已写入 input/REQUIREMENT.md，下一步：确认需求 → 生成文档。"
+        );
         if let Err(err) = chat::append(
             &self.ws.chat_path(),
-            &ChatMessage::new("user", &chat_text),
+            &ChatMessage::new("event", &event),
         ) {
             self.reporter
-                .warn(&format!("写入新需求到聊天记录失败：{err}"));
+                .warn(&format!("写入新需求事件到聊天记录失败：{err}"));
         }
-        let reply = format!(
-            "已建立 {iteration_id}，旧需求文档保持不变。请先确认需求，然后点「生成文档」。"
-        );
-        let _ = chat::append(
-            &self.ws.chat_path(),
-            &ChatMessage::new("pm", &reply),
-        );
         self.reporter.info(&format!("已创建新需求 {iteration_id}"));
         Ok(iteration_id)
     }
@@ -315,14 +311,8 @@ impl Runner {
         chat::append(&path, &ChatMessage::new("user", message))?;
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();
-        let delivered = matches!(
-            self.state.status,
-            StageStatus::Accepted | StageStatus::Delivered
-        );
-        if !readonly && delivered {
-            // 新消息重新判断，避免上一轮的建议在新问题下继续显示。
-            self.state.pending_change = None;
-        }
+        let can_propose_change = can_propose_followup(self.state.status);
+        let awaiting_acceptance = self.state.status == StageStatus::AwaitingAcceptance;
         let doc_edit_rule = if readonly {
             format!(
                 "当前是「{}」阶段，PM/开发正在执行。你只能只读回答用户问题，不要写任何文件、不要运行修改命令、不要启动新任务。用最近的进度回答；不确定就说明会在当前阶段结束后继续。",
@@ -332,12 +322,14 @@ impl Runner {
             format!(
                 "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要修改 `code/`。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
             )
-        } else if delivered {
+        } else if awaiting_acceptance {
+            "当前是「待验收」阶段。不要修改任何文件、不要运行命令。用户提出后续需求时，你可以判断变更类型并暂存建议，但必须明确告诉用户：当前需求尚未验收，验收通过后才能创建 REQ；现在不要建议点「生成文档」，因为新 REQ 还不存在。".to_string()
+        } else if can_propose_change {
             "当前已交付。不要修改任何文件、不要运行命令；先回答用户，再判断这是普通问题还是后续变更。".to_string()
         } else {
             "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。".to_string()
         };
-        let change_rule = if !readonly && delivered {
+        let mut change_rule = if !readonly && can_propose_change {
             r#"# 变更判断
 
 用户可能继续提出后续需求。你必须先判断变更类型，再在回复末尾追加一个 `change` 代码块：
@@ -366,6 +358,11 @@ impl Runner {
         } else {
             String::new()
         };
+        if !readonly && awaiting_acceptance {
+            change_rule.push_str(
+                "\n当前需求仍处于「待验收」阶段：这里只暂存建议，不要创建 REQ、不要声称已创建。回复必须说明「请先验收当前需求；验收通过后再点创建 REQ，之后才生成文档」。\n",
+            );
+        }
         let recent = self.ws.recent_timeline(12);
         let prompt = prompts::render(
             prompts::PM_CHAT,
@@ -394,7 +391,7 @@ impl Runner {
         if raw_reply.is_empty() {
             bail!("PM 没有返回内容");
         }
-        let proposal = if !readonly && delivered {
+        let proposal = if !readonly && can_propose_change {
             parse_change_proposal(&raw_reply, message)
         } else {
             None
@@ -665,11 +662,37 @@ impl Runner {
                 .warn("开发未输出 `DEV: DONE` 标记（不阻断，以 REPORT.md 为准）");
         }
 
-        self.state.artifacts.dev_report = Some(self.ws.dev_report().display().to_string());
+        let archived = self.archive_dev_report()?;
+        self.state.artifacts.dev_report = Some(archived.display().to_string());
         self.state.artifacts.code_dir = Some(self.ws.code_dir().display().to_string());
         self.save()?;
-        self.reporter.info("开发完成报告已产出：report/REPORT.md");
+        self.reporter.info(&format!(
+            "开发完成报告已产出：{}",
+            self.ws.relative_display(&archived.display().to_string())
+        ));
         Ok(true)
+    }
+
+    /// 把开发报告复制到当前 REQ 的归档目录；同一 REQ 返工时更新同一份。
+    fn archive_dev_report(&self) -> Result<PathBuf> {
+        self.ws
+            .ensure_report_dir()
+            .with_context(|| "创建当前 REQ 报告目录失败")?;
+        let source = self.ws.dev_report();
+        if !crate::workspace::file_is_non_empty(&source, 50) {
+            bail!("开发报告为空，无法归档：{}", source.display());
+        }
+        let target = self.ws.dev_report_archive_path();
+        if source != target {
+            std::fs::copy(&source, &target).with_context(|| {
+                format!(
+                    "归档开发报告失败：{} -> {}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        }
+        Ok(target)
     }
 
     /// 开发 + 检查循环（文档确认后调用）。`final_status` 为 PASS 后的落点。
@@ -879,9 +902,12 @@ impl Runner {
             return Ok(false);
         }
 
+        let archived = self.archive_dev_report()?;
+        self.state.artifacts.dev_report = Some(archived.display().to_string());
         self.reporter.info(&format!(
-            "开发修复完成，用时 {:.0} 秒；重新提交检查",
-            fix_result.duration.as_secs_f64()
+            "开发修复完成，用时 {:.0} 秒；更新报告 {}；重新提交检查",
+            fix_result.duration.as_secs_f64(),
+            self.ws.relative_display(&archived.display().to_string())
         ));
         self.save()?;
         Ok(true)
@@ -893,6 +919,7 @@ impl Runner {
             bail!("当前状态不可验收：{}", self.state.status.label());
         }
         self.deliver()?;
+        // 待验收阶段暂存的后续需求建议要保留，验收后让用户直接创建 REQ。
         self.set_status(StageStatus::Accepted, "用户验收通过")?;
         self.reporter.stage("验收完成");
         Ok(())
@@ -910,6 +937,21 @@ impl Runner {
         let feedback = feedback.trim().to_string();
         if feedback.is_empty() {
             bail!("打回意见不能为空");
+        }
+
+        if self.state.pending_change.take().is_some() {
+            let event = format!(
+                "{} 已打回，之前暂存的后续需求建议已取消。",
+                self.ws.active_iteration_id()
+            );
+            if let Err(err) = chat::append(
+                &self.ws.chat_path(),
+                &ChatMessage::new("event", &event),
+            ) {
+                self.reporter
+                    .warn(&format!("写入取消建议事件失败：{err}"));
+            }
+            self.reporter.info("打回当前需求，已清空暂存的后续需求建议");
         }
 
         self.state.reject_count += 1;
@@ -981,6 +1023,11 @@ impl Runner {
         };
 
         let docs_dir = self.ws.docs_relative();
+        let accepted_at = timestamp();
+        let dev_report = self
+            .ws
+            .relative_display(&self.ws.dev_report_archive_path().display().to_string());
+        let delivery_rel = self.ws.report_relative() + "/DELIVERY.md";
         let content = format!(
             "# 交付摘要\n\n\
              - 任务：{}（{}）\n\
@@ -993,19 +1040,19 @@ impl Runner {
              - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
              - 交接说明：`{docs_dir}/HANDOFF.md`\n\
              - 代码目录：`code/`（{} 个文件，{:.1} KB）\n\
-             - 开发报告：`report/REPORT.md`\n\
+             - 开发报告：`{dev_report}`\n\
              - 检查报告：{}\n\
              - 时间线：`logs/timeline.md`\n\
              - 原始事件流：`logs/*.jsonl`\n\n\
              ## 如何验收\n\n\
              1. 打开 `{docs_dir}/ACCEPTANCE.md`，逐条对照。\n\
-             2. 在 `code/` 目录按 `report/REPORT.md` 的「如何运行」启动，实际点一遍。\n\n\
+             2. 在 `code/` 目录按 `{dev_report}` 的「如何运行」启动，实际点一遍。\n\n\
              ## 代码文件示例\n\n{}\n",
             self.state.title,
             self.state.task_id,
             self.ws.root.display(),
             self.state.reject_count,
-            timestamp(),
+            accepted_at,
             code.files,
             code.bytes as f64 / 1024.0,
             review_list,
@@ -1029,6 +1076,22 @@ impl Runner {
         // 根目录保留最新副本，兼容旧页面；完整历史按 REQ 归档。
         std::fs::write(self.ws.legacy_delivery_path(), &content)
             .with_context(|| "写入 report/DELIVERY.md 失败")?;
+        let entry = format!(
+            "## {}「{}」\n\n\
+             - 验收时间：{}\n\
+             - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
+             - 交付摘要：`{delivery_rel}`\n\
+             - 代码：`code/`（{} 个文件，{:.1} KB）\n\
+             - 检查报告：`{}`\n",
+            self.ws.active_iteration_id(),
+            self.state.title,
+            accepted_at,
+            code.files,
+            code.bytes as f64 / 1024.0,
+            review_list
+        );
+        self.ws
+            .append_changelog(&self.ws.active_iteration_id(), &entry)?;
         self.state.artifacts.delivery = Some(delivery_path.display().to_string());
         self.state.artifacts.code_dir = Some(self.ws.code_dir().display().to_string());
         self.save()?;
@@ -1093,6 +1156,14 @@ fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposa
     })
 }
 
+/// 待验收阶段可以先暂存后续需求建议；最终创建仍需用户验收后确认。
+fn can_propose_followup(status: StageStatus) -> bool {
+    matches!(
+        status,
+        StageStatus::AwaitingAcceptance | StageStatus::Accepted | StageStatus::Delivered
+    )
+}
+
 fn strip_change_block(reply: &str) -> String {
     let Some(start) = reply.rfind("```change") else {
         return reply.trim().to_string();
@@ -1120,6 +1191,16 @@ mod tests {
         assert_eq!(proposal.requirement, "再加一个导出功能");
         let text = strip_change_block(reply);
         assert_eq!(text, "我建议新建一个需求。");
+    }
+
+    #[test]
+    fn only_delivery_related_statuses_allow_followup_proposals() {
+        assert!(can_propose_followup(StageStatus::AwaitingAcceptance));
+        assert!(can_propose_followup(StageStatus::Accepted));
+        assert!(can_propose_followup(StageStatus::Delivered));
+        assert!(!can_propose_followup(StageStatus::Chatting));
+        assert!(!can_propose_followup(StageStatus::DevRunning));
+        assert!(!can_propose_followup(StageStatus::Reviewing));
     }
 
     #[test]

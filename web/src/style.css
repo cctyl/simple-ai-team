@@ -552,6 +552,40 @@ button {
   color: #94a3b8;
 }
 
+.event-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 10px 0 18px;
+  padding: 7px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  background: #f8fafc;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.event-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+}
+
+.event-text {
+  white-space: pre-wrap;
+}
+
+.event-time {
+  flex: none;
+  opacity: 0.65;
+}
+
 .msg {
   display: flex;
   margin-bottom: 14px;

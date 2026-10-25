@@ -275,6 +275,47 @@ impl TaskWorkspace {
         self.root.join("report/REPORT.md")
     }
 
+    /// 当前 REQ 的开发报告归档；同一 REQ 返工会覆盖为最新版。
+    pub fn dev_report_archive_path(&self) -> PathBuf {
+        self.report_dir().join("REPORT.md")
+    }
+
+    pub fn changelog_path(&self) -> PathBuf {
+        self.root.join("docs/CHANGELOG.md")
+    }
+
+    /// 追加一条已验收记录；同一个 REQ 重复验收时保持幂等。
+    pub fn append_changelog(&self, iteration_id: &str, entry: &str) -> Result<()> {
+        let path = self.changelog_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建变更记录目录失败：{}", parent.display()))?;
+        }
+        let mut content = std::fs::read_to_string(&path).unwrap_or_default();
+        let marker = format!("## {iteration_id}");
+        if content
+            .lines()
+            .any(|line| line.trim_start().starts_with(&marker))
+        {
+            return Ok(());
+        }
+        if content.trim().is_empty() {
+            content.push_str("# 变更记录\n\n每个已验收需求追加一条，旧记录不修改。\n\n");
+        } else {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            if !content.ends_with("\n\n") {
+                content.push('\n');
+            }
+        }
+        content.push_str(entry.trim());
+        content.push('\n');
+        std::fs::write(&path, content)
+            .with_context(|| format!("写入 {} 失败", path.display()))?;
+        Ok(())
+    }
+
     pub fn review_relative(&self, round: u32) -> String {
         format!("{}/REVIEW-{round}.md", self.report_relative())
     }
@@ -665,6 +706,38 @@ mod tests {
         assert_eq!(
             ws.relative_display("C:/other/report/iterations/REQ-001/REVIEW-1.md"),
             "report/iterations/REQ-001/REVIEW-1.md"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn changelog_append_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("ai-team-changelog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        let entry = "## REQ-001「计数器」\n\n- 验收时间：2026-01-01 00:00:00\n";
+        ws.append_changelog("REQ-001", entry).unwrap();
+        ws.append_changelog("REQ-001", entry).unwrap();
+        let content = std::fs::read_to_string(ws.changelog_path()).unwrap();
+        assert_eq!(content.matches("## REQ-001").count(), 1);
+        assert!(content.starts_with("# 变更记录"));
+        ws.append_changelog("REQ-002", "## REQ-002「第二个需求」\n").unwrap();
+        let content = std::fs::read_to_string(ws.changelog_path()).unwrap();
+        assert!(content.contains("\n\n## REQ-002「第二个需求」"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn development_report_is_archived_per_iteration() {
+        let base = std::env::temp_dir().join(format!("ai-team-dev-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        assert!(ws
+            .dev_report_archive_path()
+            .ends_with("report/iterations/REQ-001/REPORT.md"));
+        assert_eq!(
+            ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
+            "report/iterations/REQ-001/REPORT.md"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

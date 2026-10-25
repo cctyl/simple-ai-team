@@ -293,6 +293,11 @@ async fn confirm_change(
 ) -> Result<Json<TaskDto>, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
+    if state.status == StageStatus::AwaitingAcceptance {
+        return Err(ApiError::bad_request(
+            "请先验收当前需求，验收通过后再创建 REQ",
+        ));
+    }
     ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
     let proposal = state
         .pending_change

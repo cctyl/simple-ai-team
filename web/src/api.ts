@@ -76,7 +76,7 @@ export interface Task {
 }
 
 export interface ChatMessage {
-  role: 'user' | 'pm'
+  role: 'user' | 'pm' | 'event'
   text: string
   at: string
 }

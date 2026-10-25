@@ -38,7 +38,12 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
     <template v-else-if="status === 'awaitingAcceptance'">
       <button type="button" class="btn primary" @click="emit('accept')">验收通过</button>
       <button type="button" class="btn ghost danger" @click="emit('rejectAccept')">打回修改</button>
-      <span class="hint">打回时可以勾选不通过的验收项，并选择交给开发修复或退回 PM 调整文档。</span>
+      <span v-if="hasPendingChange" class="hint">
+        已暂存后续需求建议；验收通过后可在下方创建新 REQ。
+      </span>
+      <span v-else class="hint">
+        打回时可以勾选不通过的验收项，并选择交给开发修复或退回 PM 调整文档。
+      </span>
     </template>
 
     <template v-else-if="status === 'accepted' || status === 'delivered'">
@@ -55,7 +60,7 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
         旧需求文档会保留，新需求会创建新的 REQ 和开发会话。
       </span>
       <span v-else class="hint">
-        PM 已在聊天里给出变更建议，请先在下方确认或忽略。
+        验收已通过，请在下方变更卡片里创建新 REQ，或忽略这次建议。
       </span>
     </template>
 

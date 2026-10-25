@@ -61,6 +61,7 @@ cargo run -- run
 [调度器] 代码：code/（3 个文件，12.4 KB）；打回 0 次
 [调度器] 检查报告：report/iterations/REQ-001/REVIEW-1.md
 [调度器] 交付摘要：report/iterations/REQ-001/DELIVERY.md
+[调度器] 变更记录：docs/CHANGELOG.md
 [调度器] 时间线：logs/timeline.md
 ```
 
@@ -71,15 +72,18 @@ cargo run -- run
 ```
 workspace/task-20261024-104336/
 ├── input/REQUIREMENT.md      # 你给的原始需求（调度器写）
-├── docs/iterations/REQ-001/
-│   ├── REQUIREMENT.md        # 需求文档（PM 写）
-│   ├── ACCEPTANCE.md         # 验收标准，AC-1 起编号（PM 写）
-│   └── HANDOFF.md            # 技术建议与边界（PM 写）
+├── docs/
+│   ├── CHANGELOG.md          # 已验收需求摘要（调度器追加）
+│   └── iterations/REQ-001/
+│       ├── REQUIREMENT.md    # 需求文档（PM 写）
+│       ├── ACCEPTANCE.md     # 验收标准，AC-1 起编号（PM 写）
+│       └── HANDOFF.md        # 技术建议与边界（PM 写）
 ├── code/                     # 代码（开发写）
 ├── report/
-│   ├── REPORT.md             # 当前 REQ 的开发完成报告（开发写）
+│   ├── REPORT.md             # 最新开发报告（开发写）
 │   ├── iterations/
 │   │   ├── REQ-001/
+│   │   │   ├── REPORT.md     # REQ-001 开发报告归档（返工更新）
 │   │   │   ├── REVIEW-1.md   # 第 1 次检查报告（PM 写）
 │   │   │   ├── REVIEW-2.md   # 打回后才出现
 │   │   │   └── DELIVERY.md   # REQ-001 交付摘要（调度器写）
@@ -163,11 +167,11 @@ npm run dev
 
 ### 操作约定
 
-- 聊天记录存在任务目录的 `chat.jsonl`，刷新/重启后仍可翻阅；退回文档时，你的意见和 PM 的修改说明也会写进这里。
+- 聊天记录存在任务目录的 `chat.jsonl`，刷新/重启后仍可翻阅；创建新 REQ 只写一条 `event` 系统通知，不伪造用户或 PM 消息，系统通知也不会进入 PM 上下文。
 - 文档产出后进入「待确认文档」，你可以看三份文档；要改直接在聊天里告诉 PM，PM 会修改文档并说明，确认前会自动校验。
 - 开发/返工期间可以和 PM 聊天，PM 根据最近进度只读回答，不会改文件；文档生成和复审期间 PM 正忙，输入框仍锁定。
-- 复审 PASS 后进入「待验收」：点「验收通过」写交付摘要并结束；点「打回修改」会列出 AC 供勾选，并让你选择「打回开发修复」或「退回 PM 调整文档」。前者开发在原会话里修复后重新复审，后者重写文档后需要重新确认与开发；退回意见会进入聊天，PM 完成后会在聊天里说明改了什么。
-- 已交付后可以直接在聊天里说下一个需求，PM 会判断 Patch / Feature / Module / Project / Ops，并在聊天下方给出变更建议卡片；Feature 和 Module 可以一键创建 `REQ-002`，旧文档保留。Patch/Ops/Project 目前只给建议，尚未自动执行。也可以点「开始下一个需求」手动创建。
+- 复审 PASS 后进入「待验收」：点「验收通过」写交付摘要并结束；点「打回修改」会列出 AC 供勾选，并让你选择「打回开发修复」或「退回 PM 调整文档」。前者开发在原会话里修复后重新复审，后者重写文档后需要重新确认与开发；退回意见会进入聊天，PM 完成后会在聊天里说明改了什么。待验收阶段也可以先聊后续需求，PM 只暂存建议，不建 REQ。
+- 已交付后可以直接在聊天里说下一个需求，PM 会判断 Patch / Feature / Module / Project / Ops，并在聊天下方给出变更建议卡片；Feature 和 Module 可以一键创建 `REQ-002`，旧文档保留。Patch/Ops/Project 目前只给建议，尚未自动执行。也可以点「开始下一个需求」手动创建。打回会清空暂存的后续需求建议。
 - 新 REQ 开发和复审时会自动带上已验收旧 REQ 的 `ACCEPTANCE.md` 作为回归清单，旧 AC 只读；回归失败会阻塞本轮检查。
 - 旧任务（命令行创建的）也能在列表里看到，只是没有聊天记录。
 
@@ -234,7 +238,7 @@ npm run dev
 | 文档产出 | `docs/` 三份文件都存在、≥80 字节，`ACCEPTANCE.md` 至少有一个 `- AC-<数字>：` 条目 |
 | 开发完成 | 退出码 0 **且** `report/REPORT.md` 存在 |
 | 检查结论 | `report/iterations/REQ-xxx/REVIEW-n.md` 里的 `CHECK: PASS/FAIL`，取不到再回退模型最后输出；再取不到就补发一次，仍无结论 → 暂停 |
-| 交付 | 由调度器自己写 `report/iterations/REQ-xxx/DELIVERY.md`，不交给 AI |
+| 交付 | 由调度器自己写 `report/iterations/REQ-xxx/DELIVERY.md`，并向 `docs/CHANGELOG.md` 追加记录，不交给 AI |
 
 任何自动处理不了的情况（进程崩溃、超时、产物缺失、结论解析失败、打回超限）都会停在「已暂停」，控制台写明原因，`state.json` 里留 `lastError`。
 

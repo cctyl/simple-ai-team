@@ -8,7 +8,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
-    /// user / pm
+    /// user / pm / event；event 是应用自己的系统通知，不是模型协议里的 system 角色。
     pub role: String,
     pub text: String,
     pub at: String,
@@ -46,9 +46,14 @@ pub fn append(path: &Path, message: &ChatMessage) -> Result<()> {
 }
 
 /// 取最近若干轮，拼成给 PM 的上下文。
+/// event 只用于页面展示，不进入模型上下文，避免系统动作被当成用户说过的话。
 pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {
-    let start = messages.len().saturating_sub(limit);
-    messages[start..]
+    let conversational: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|msg| msg.role != "event")
+        .collect();
+    let start = conversational.len().saturating_sub(limit);
+    conversational[start..]
         .iter()
         .map(|msg| {
             let who = if msg.role == "user" { "用户" } else { "PM" };
@@ -66,4 +71,24 @@ pub fn requirement_dump(messages: &[ChatMessage]) -> String {
         .map(|msg| format!("- {}", msg.text))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_skips_event_messages() {
+        let messages = vec![
+            ChatMessage::new("user", "做一个计数器"),
+            ChatMessage::new("pm", "需求确认"),
+            ChatMessage::new("event", "已创建 REQ-002"),
+            ChatMessage::new("user", "再加一个 -1"),
+        ];
+        let text = transcript(&messages, 10);
+        assert!(!text.contains("REQ-002"));
+        assert!(text.contains("[用户]") || text.contains("用户："));
+        assert!(text.contains("再加一个 -1"));
+        assert_eq!(requirement_dump(&messages), "- 做一个计数器\n- 再加一个 -1");
+    }
 }
