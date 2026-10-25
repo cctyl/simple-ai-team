@@ -284,8 +284,20 @@ impl Runner {
         if from != to {
             self.reporter
                 .info(&format!("状态：{} → {}", from.label(), to.label()));
+            if let Some(event) = stage_event_text(&self.ws.active_iteration_id(), from, to, reason)
+            {
+                self.append_event(&event);
+            }
         }
         Ok(())
+    }
+
+    /// 写入一条应用事件。失败只告警，不阻断主流程。
+    fn append_event(&mut self, text: &str) {
+        if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", text)) {
+            self.reporter
+                .warn(&format!("写入系统事件到聊天记录失败：{err}"));
+        }
     }
 
     fn pause(&mut self, reason: String) -> Result<()> {
@@ -1294,6 +1306,59 @@ fn can_propose_followup(status: StageStatus) -> bool {
     )
 }
 
+/// 阶段进入/完成事件：让用户在聊天里看到关键流转，而不只看动态面板。
+fn stage_event_text(
+    req_id: &str,
+    from: StageStatus,
+    to: StageStatus,
+    reason: &str,
+) -> Option<String> {
+    let message = match to {
+        StageStatus::DocsGenerating => {
+            if from == StageStatus::AwaitingDocConfirm {
+                format!("{req_id} 已退回文档，PM 开始按意见调整。")
+            } else {
+                format!("{req_id} 开始生成需求文档。")
+            }
+        }
+        StageStatus::AwaitingDocConfirm => {
+            format!("{req_id} 文档已生成，请在聊天里检查；确认后开始开发。")
+        }
+        StageStatus::DocsReady => format!("{req_id} 文档已生成。"),
+        StageStatus::DevRunning => {
+            format!("{req_id} 文档已确认，开发开始。")
+        }
+        StageStatus::Reviewing => {
+            if from == StageStatus::DevFixing {
+                format!("{req_id} 开发已完成修复，PM 开始复审。")
+            } else {
+                format!("{req_id} 开发完成，PM 开始复审。")
+            }
+        }
+        StageStatus::DevFixing => {
+            if from == StageStatus::AwaitingAcceptance {
+                format!("{req_id} 验收打回，开发开始修复。")
+            } else {
+                format!("{req_id} PM 复审未通过，开发开始修复。")
+            }
+        }
+        StageStatus::AwaitingAcceptance => {
+            format!("{req_id} PM 复审通过，请验收。")
+        }
+        StageStatus::Delivered => {
+            format!("{req_id} PM 复审通过，已交付。")
+        }
+        StageStatus::Accepted => {
+            format!("{req_id} 验收通过，本需求已完成。")
+        }
+        StageStatus::Paused => {
+            format!("{req_id} 流程已暂停：{reason}")
+        }
+        _ => return None,
+    };
+    Some(message)
+}
+
 fn strip_change_block(reply: &str) -> String {
     let Some(start) = reply.rfind("```change") else {
         return reply.trim().to_string();
@@ -1340,5 +1405,58 @@ mod tests {
         let proposal = parse_change_proposal(reply, "按钮文字改一下").unwrap();
         assert_eq!(proposal.kind, ChangeKind::Patch);
         assert!(!proposal.kind.can_create_iteration());
+    }
+
+    #[test]
+    fn key_stage_transitions_have_chat_events() {
+        assert_eq!(
+            stage_event_text(
+                "REQ-001",
+                StageStatus::DocsGenerating,
+                StageStatus::AwaitingDocConfirm,
+                "三份文档齐备"
+            )
+            .as_deref(),
+            Some("REQ-001 文档已生成，请在聊天里检查；确认后开始开发。")
+        );
+        assert_eq!(
+            stage_event_text(
+                "REQ-001",
+                StageStatus::DevRunning,
+                StageStatus::Reviewing,
+                "第 1 次检查"
+            )
+            .as_deref(),
+            Some("REQ-001 开发完成，PM 开始复审。")
+        );
+        assert_eq!(
+            stage_event_text(
+                "REQ-001",
+                StageStatus::Reviewing,
+                StageStatus::AwaitingAcceptance,
+                "检查通过"
+            )
+            .as_deref(),
+            Some("REQ-001 PM 复审通过，请验收。")
+        );
+        assert_eq!(
+            stage_event_text(
+                "REQ-001",
+                StageStatus::AwaitingAcceptance,
+                StageStatus::Accepted,
+                "用户验收通过"
+            )
+            .as_deref(),
+            Some("REQ-001 验收通过，本需求已完成。")
+        );
+        assert!(
+            stage_event_text(
+                "REQ-001",
+                StageStatus::Chatting,
+                StageStatus::Chatting,
+                "相同状态"
+            )
+            .is_none()
+        );
     }
 }
