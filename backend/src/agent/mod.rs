@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
@@ -98,6 +98,7 @@ pub struct AgentRunResult {
     pub kind: AgentKind,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub session_id: Option<String>,
     pub final_text: String,
     pub error: Option<String>,
@@ -132,11 +133,12 @@ enum AgentEvent {
     Action(String),
 }
 
-/// 执行一次 agent 调用。
+/// 执行一次 agent 调用。`cancel` 为真时会终止进程树并返回 `cancelled=true`。
 pub async fn run(
     invocation: AgentInvocation,
     plan: AgentCommandPlan,
     reporter: &Reporter,
+    mut cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<AgentRunResult> {
     let started = Instant::now();
     std::fs::create_dir_all(&invocation.log_dir).ok();
@@ -222,8 +224,25 @@ pub async fn run(
 
     let pid = child.id();
     let mut timed_out = false;
+    let mut cancelled = false;
     let deadline = tokio::time::sleep(Duration::from_secs(invocation.timeout_minutes * 60));
     tokio::pin!(deadline);
+
+    let pause_changed = async {
+        if let Some(cancel) = cancel.as_mut() {
+            loop {
+                if cancel.changed().await.is_err() {
+                    return None;
+                }
+                if *cancel.borrow() {
+                    return Some(());
+                }
+            }
+        } else {
+            std::future::pending::<Option<()>>().await
+        }
+    };
+    tokio::pin!(pause_changed);
 
     loop {
         tokio::select! {
@@ -237,11 +256,15 @@ pub async fn run(
                 timed_out = true;
                 break;
             }
+            _ = &mut pause_changed => {
+                cancelled = true;
+                break;
+            }
         }
     }
 
     let mut abnormal_exit: Option<String> = None;
-    let status = if timed_out {
+    let status = if timed_out || cancelled {
         if let Some(pid) = pid {
             kill_tree(pid).await;
         }
@@ -286,6 +309,8 @@ pub async fn run(
             "执行超时（超过 {} 分钟，已终止）",
             invocation.timeout_minutes
         ));
+    } else if cancelled {
+        error = Some("用户手动暂停".to_string());
     } else if let Some(reason) = abnormal_exit {
         error = Some(reason);
     } else if error.is_none() {
@@ -311,6 +336,7 @@ pub async fn run(
         kind: invocation.kind,
         exit_code,
         timed_out,
+        cancelled,
         session_id: accumulator.session_id,
         final_text: accumulator.final_text,
         error,
@@ -379,10 +405,12 @@ async fn parse_stdout(
 
 #[cfg(windows)]
 async fn kill_tree(pid: u32) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = tokio::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .await;
 }

@@ -263,14 +263,35 @@ async function retryLastChat() {
   }
 }
 
-async function retryTask() {
+async function pauseTask() {
   if (!currentId.value) return
   try {
-    await api.retryTask(currentId.value)
-    notify('已重新执行失败阶段')
+    await api.pauseTask(currentId.value)
+    notify('已请求暂停，执行中的 agent 会安全终止')
     await loadTask(currentId.value)
   } catch (error) {
     notify((error as Error).message)
+  }
+}
+
+async function resumeTask() {
+  if (!currentId.value) return
+  const id = currentId.value
+  const chatResume = ['chatting', 'awaitingDocConfirm'].includes(
+    current.value?.pausedFrom ?? '',
+  )
+  if (chatResume) sending.value = true
+  try {
+    await api.resumeTask(id)
+    notify('已从暂停阶段继续')
+    await loadTask(id)
+    await loadChat(id)
+    if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
+  } catch (error) {
+    notify((error as Error).message)
+    if (currentId.value) await loadChat(currentId.value)
+  } finally {
+    sending.value = false
   }
 }
 
@@ -513,9 +534,11 @@ onUnmounted(() => {
 
       <ActionBar
         :task="current"
+        :running="sending"
         @docs="generateDocs"
         @confirm="confirmDocs"
-        @retry="retryTask"
+        @pause="pauseTask"
+        @resume="resumeTask"
         @accept="acceptTask"
         @reject-accept="askReject"
         @new-requirement="askNewRequirement"

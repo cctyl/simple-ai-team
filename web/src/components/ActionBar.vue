@@ -2,11 +2,12 @@
 import { computed } from 'vue'
 import type { Task } from '../api'
 
-const props = defineProps<{ task: Task | null }>()
+const props = defineProps<{ task: Task | null; running?: boolean }>()
 const emit = defineEmits<{
   docs: []
   confirm: []
-  retry: []
+  pause: []
+  resume: []
   accept: []
   rejectAccept: []
   newRequirement: []
@@ -15,29 +16,38 @@ const emit = defineEmits<{
 const status = computed(() => props.task?.status ?? null)
 const busy = computed(() => Boolean(props.task?.busy))
 const pausedFrom = computed(() => props.task?.pausedFrom ?? null)
-const canRetry = computed(() =>
-  ['docsGenerating', 'awaitingDocConfirm', 'devRunning', 'reviewing', 'devFixing'].includes(
-    pausedFrom.value ?? '',
-  ),
+const canPause = computed(
+  () =>
+    Boolean(props.running) ||
+    ['docsGenerating', 'devRunning', 'reviewing', 'devFixing'].includes(status.value ?? ''),
 )
 const pausedFromLabel = computed(() => {
   const labels: Record<string, string> = {
+    chatting: '需求讨论',
     docsGenerating: '文档生成',
     awaitingDocConfirm: '文档调整',
+    docsReady: '文档确认',
     devRunning: '开发',
     reviewing: 'PM 复审',
     devFixing: '开发修复',
+    awaitingAcceptance: '验收',
   }
   return labels[pausedFrom.value ?? ''] ?? '上一阶段'
 })
-const canDocs = computed(() =>
-  ['chatting', 'paused', 'awaitingDocConfirm'].includes(status.value ?? ''),
-)
 const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
 </script>
 
 <template>
   <section v-if="task" class="action-bar">
+    <button
+      v-if="canPause"
+      type="button"
+      class="btn ghost danger"
+      @click="emit('pause')"
+    >
+      暂停
+    </button>
+
     <template v-if="status === 'chatting'">
       <button type="button" class="btn primary" @click="emit('docs')">生成文档</button>
       <span class="hint">PM 会把讨论结论落成需求、验收标准、交接说明三份文档。</span>
@@ -82,13 +92,10 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
     </template>
 
     <template v-else-if="status === 'paused'">
-      <button v-if="canRetry" type="button" class="btn primary" @click="emit('retry')">
-        重试 {{ pausedFromLabel }}
+      <button v-if="pausedFrom" type="button" class="btn primary" @click="emit('resume')">
+        继续 {{ pausedFromLabel }}
       </button>
-      <button v-else-if="canDocs" type="button" class="btn primary" @click="emit('docs')">
-        重新生成文档
-      </button>
-      <span class="hint">任务已暂停，查看上方原因；可以先和 PM 沟通后重试。</span>
+      <span class="hint">任务已暂停；继续会从暂停前的阶段接着执行。</span>
     </template>
 
     <template v-else>

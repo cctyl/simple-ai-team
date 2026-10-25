@@ -73,6 +73,15 @@ pub fn requirement_dump(messages: &[ChatMessage]) -> String {
         .join("\n")
 }
 
+/// 找最后一条还没有 PM 回复的用户消息；event/report 不打断这轮对话。
+pub fn last_pending_user(messages: &[ChatMessage]) -> Option<&ChatMessage> {
+    messages
+        .iter()
+        .rev()
+        .find(|msg| msg.role == "user" || msg.role == "pm")
+        .filter(|msg| msg.role == "user")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +101,28 @@ mod tests {
         assert!(text.contains("[用户]") || text.contains("用户："));
         assert!(text.contains("再加一个 -1"));
         assert_eq!(requirement_dump(&messages), "- 做一个计数器\n- 再加一个 -1");
+    }
+
+    #[test]
+    fn finds_pending_user_after_events_and_reports() {
+        let messages = vec![
+            ChatMessage::new("user", "做一个计数器"),
+            ChatMessage::new("pm", "需求确认"),
+            ChatMessage::new("event", "用户手动暂停"),
+            ChatMessage::new("report", "REVIEW-1"),
+            ChatMessage::new("user", "再加一个 -1"),
+            ChatMessage::new("event", "PM 调用被暂停"),
+        ];
+        assert_eq!(
+            last_pending_user(&messages).map(|msg| msg.text.as_str()),
+            Some("再加一个 -1")
+        );
+
+        let answered = vec![
+            ChatMessage::new("user", "再加一个 -1"),
+            ChatMessage::new("pm", "已确认"),
+            ChatMessage::new("event", "文档已生成"),
+        ];
+        assert!(last_pending_user(&answered).is_none());
     }
 }

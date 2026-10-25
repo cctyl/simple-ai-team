@@ -19,11 +19,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -36,6 +36,7 @@ pub struct AppState {
     bus: Arc<EventBus>,
     locks: Locks,
     chat_locks: Locks,
+    pause_signals: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 impl AppState {
@@ -46,6 +47,31 @@ impl AppState {
 
     fn store_cfg(&self, loaded: LoadedConfig) {
         *self.cfg.write().expect("配置写入锁不应中毒") = loaded;
+    }
+
+    fn register_pause(&self, id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.pause_signals
+            .lock()
+            .expect("暂停信号锁不应中毒")
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    fn signal_pause(&self, id: &str) -> bool {
+        let tx = self
+            .pause_signals
+            .lock()
+            .expect("暂停信号锁不应中毒")
+            .remove(id);
+        tx.map(|tx| tx.send(true).is_ok()).unwrap_or(false)
+    }
+
+    fn clear_pause(&self, id: &str) {
+        self.pause_signals
+            .lock()
+            .expect("暂停信号锁不应中毒")
+            .remove(id);
     }
 }
 
@@ -274,10 +300,12 @@ async fn create_iteration(
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
     let mut runner =
         Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner.set_cancel(app.register_pause(&id));
     runner
         .start_iteration(&title, &requirement, kind)
         .map_err(ApiError::internal)?;
     runner.kickoff_iteration(&requirement).await;
+    app.clear_pause(&id);
     Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
@@ -338,10 +366,12 @@ async fn confirm_change(
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
     let mut runner =
         Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner.set_cancel(app.register_pause(&id));
     runner
         .start_iteration(&proposal.title, &proposal.requirement, kind)
         .map_err(ApiError::internal)?;
     runner.kickoff_iteration(&proposal.requirement).await;
+    app.clear_pause(&id);
     Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
@@ -414,6 +444,7 @@ async fn send_chat(
 
     let mut runner =
         Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner.set_cancel(app.register_pause(&id));
     let reply = if readonly {
         runner
             .chat_readonly(&req.message)
@@ -425,10 +456,11 @@ async fn send_chat(
             .await
             .map_err(ApiError::internal)?
     };
+    app.clear_pause(&id);
     Ok(Json(json!({ "reply": reply })))
 }
 
-async fn retry_task(
+async fn resume_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -436,7 +468,7 @@ async fn retry_task(
     let state = load_state(&ws)?;
     ensure_status(&state, &[StageStatus::Paused])?;
     if state.paused_from().is_none() {
-        return Err(ApiError::bad_request("没有可自动重试的阶段"));
+        return Err(ApiError::bad_request("没有可继续的阶段"));
     }
     let guard = app
         .locks
@@ -445,12 +477,53 @@ async fn retry_task(
 
     let cfg = app.cfg();
     let bus = app.bus.clone();
+
+    // 聊天中的暂停继续要同步等 PM 回复，前端才能显示“PM 正在思考”并刷新结果。
+    if matches!(
+        state.paused_from(),
+        Some(StageStatus::Chatting) | Some(StageStatus::AwaitingDocConfirm)
+    ) {
+        let pause_rx = app.register_pause(&id);
+        let mut runner = Runner::open(&cfg, ws, Some(bus)).map_err(ApiError::internal)?;
+        runner.set_cancel(pause_rx);
+        let result = runner.resume_paused().await;
+        app.clear_pause(&id);
+        drop(guard);
+        result.map_err(ApiError::internal)?;
+        return Ok(StatusCode::OK);
+    }
+
+    let pause_rx = app.register_pause(&id);
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            let _ = runner.retry_paused().await;
+            runner.set_cancel(pause_rx);
+            let _ = runner.resume_paused().await;
         }
+        app.clear_pause(&id);
     });
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Debug, Deserialize)]
+struct PauseRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn pause_task(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PauseRequest>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let _state = load_state(&ws)?;
+
+    // 只允许暂停已经注册了取消信号的 agent 执行；空闲等待状态没有东西可暂停。
+    if !app.signal_pause(&id) {
+        return Err(ApiError::bad_request("当前没有正在执行的 Agent"));
+    }
+    let _ = req.reason;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -474,7 +547,9 @@ async fn retry_chat(
 
     let mut runner =
         Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner.set_cancel(app.register_pause(&id));
     let reply = runner.retry_last_chat().await.map_err(ApiError::internal)?;
+    app.clear_pause(&id);
     Ok(Json(json!({ "reply": reply })))
 }
 
@@ -653,14 +728,17 @@ async fn generate_docs(
     let cfg = app.cfg();
     let bus = app.bus.clone();
     let feedback = req.feedback;
+    let pause_rx = app.register_pause(&id);
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            runner.set_cancel(pause_rx);
             let _ = runner.sync_input_from_chat();
             let _ = runner
                 .generate_docs(feedback, StageStatus::AwaitingDocConfirm)
                 .await;
         }
+        app.clear_pause(&id);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -689,11 +767,14 @@ async fn confirm_docs(
 
     let cfg = app.cfg();
     let bus = app.bus.clone();
+    let pause_rx = app.register_pause(&id);
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            runner.set_cancel(pause_rx);
             let _ = runner.dev_and_review(StageStatus::AwaitingAcceptance).await;
         }
+        app.clear_pause(&id);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -718,13 +799,16 @@ async fn reject_docs(
 
     let cfg = app.cfg();
     let bus = app.bus.clone();
+    let pause_rx = app.register_pause(&id);
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            runner.set_cancel(pause_rx);
             let _ = runner
                 .generate_docs(Some(feedback), StageStatus::AwaitingDocConfirm)
                 .await;
         }
+        app.clear_pause(&id);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -961,11 +1045,14 @@ async fn reject_task(
 
     let cfg = app.cfg();
     let bus = app.bus.clone();
+    let pause_rx = app.register_pause(&id);
     tokio::spawn(async move {
         let _guard = guard;
         if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            runner.set_cancel(pause_rx);
             let _ = runner.reject_acceptance(feedback, target).await;
         }
+        app.clear_pause(&id);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -975,18 +1062,55 @@ fn default_static_dir(cfg: &LoadedConfig) -> Option<PathBuf> {
     candidate.is_dir().then_some(candidate)
 }
 
+/// 后端重启时，原来的后台 agent 已不存在；把仍标记为执行中的任务安全转为暂停。
+fn pause_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
+    let workspaces = TaskWorkspace::list(root).unwrap_or_default();
+    for ws in workspaces {
+        let Ok(state) = TaskState::load(&ws.state_path()) else {
+            continue;
+        };
+        if !state.status.is_busy() {
+            continue;
+        }
+        match Runner::open(cfg, ws, None) {
+            Ok(mut runner) => {
+                if let Err(err) = runner.manual_pause("调度器重启，后台执行已中断") {
+                    eprintln!(
+                        "[启动恢复] 任务 {} 转为暂停失败：{err:#}",
+                        runner.state.task_id
+                    );
+                } else {
+                    println!(
+                        "[启动恢复] 任务 {} 从「{}」转为暂停",
+                        runner.state.task_id,
+                        runner
+                            .state
+                            .paused_from()
+                            .map(|s| s.label())
+                            .unwrap_or("未知阶段")
+                    );
+                }
+            }
+            Err(err) => eprintln!("[启动恢复] 打开任务状态失败：{err:#}"),
+        }
+    }
+}
+
 pub async fn serve(
     cfg: LoadedConfig,
     root: PathBuf,
     port: u16,
     static_dir: Option<PathBuf>,
 ) -> Result<()> {
+    pause_interrupted_tasks(&cfg, &root);
+
     let app_state = Arc::new(AppState {
         cfg: std::sync::RwLock::new(cfg.clone()),
         root: root.clone(),
         bus: EventBus::new(),
         locks: Locks::default(),
         chat_locks: Locks::default(),
+        pause_signals: Mutex::new(HashMap::new()),
     });
 
     let api = Router::new()
@@ -1000,7 +1124,6 @@ pub async fn serve(
         .route("/tasks/{id}/change/confirm", post(confirm_change))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/chat/retry", post(retry_chat))
-        .route("/tasks/{id}/retry", post(retry_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))
@@ -1011,6 +1134,8 @@ pub async fn serve(
         .route("/tasks/{id}/docs/reject", post(reject_docs))
         .route("/tasks/{id}/accept", post(accept_task))
         .route("/tasks/{id}/reject", post(reject_task))
+        .route("/tasks/{id}/pause", post(pause_task))
+        .route("/tasks/{id}/resume", post(resume_task))
         .with_state(app_state);
 
     let mut app = Router::new().nest("/api", api);

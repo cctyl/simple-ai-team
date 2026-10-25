@@ -22,9 +22,11 @@ const readonlyBusy = computed(
 )
 const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
 const canRetry = computed(() => {
-  const last = props.messages.at(-1)
+  const lastConversation = [...props.messages]
+    .reverse()
+    .find((message) => message.role === 'user' || message.role === 'pm')
   return (
-    last?.role === 'user' &&
+    lastConversation?.role === 'user' &&
     !props.sending &&
     !props.task?.busy &&
     ['chatting', 'awaitingDocConfirm'].includes(props.task?.status ?? '')

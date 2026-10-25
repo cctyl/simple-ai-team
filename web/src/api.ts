@@ -190,7 +190,12 @@ export const api = {
       body: JSON.stringify({ feedback: feedback ?? null }),
     }),
   confirmDocs: (id: string) => request<void>(`/tasks/${id}/docs/confirm`, { method: 'POST' }),
-  retryTask: (id: string) => request<void>(`/tasks/${id}/retry`, { method: 'POST' }),
+  pauseTask: (id: string, reason?: string) =>
+    request<void>(`/tasks/${id}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? null }),
+    }),
+  resumeTask: (id: string) => request<void>(`/tasks/${id}/resume`, { method: 'POST' }),
   rejectDocs: (id: string, feedback: string) =>
     request<void>(`/tasks/${id}/docs/reject`, {
       method: 'POST',

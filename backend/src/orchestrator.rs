@@ -17,6 +17,10 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::watch;
+
+/// 手动暂停后的恢复提示：告诉同一个会话“刚才被中断”，不要从空目录重来。
+const RESUME_NOTE: &str = "\n\n# 恢复说明\n\n上一轮本阶段被用户手动暂停，进程被终止。之前的会话记录和磁盘文件仍然保留，可能已经有部分完成内容。\n现在继续执行当前阶段：先检查现有代码、文档和报告，确认哪些已完成、哪些未完成，从断点继续。不要重复已完成工作，也不要假设工作区是空的。\n";
 
 /// 一条命令跑完的入口（CLI，行为与第一期一致）。
 pub async fn run(
@@ -149,6 +153,7 @@ pub struct Runner {
     pub ws: TaskWorkspace,
     pub state: TaskState,
     reporter: Arc<Reporter>,
+    cancel: Option<watch::Receiver<bool>>,
 }
 
 impl Runner {
@@ -247,6 +252,9 @@ impl Runner {
             ],
         );
         let result = self.run_pm("chat-kickoff", prompt).await?;
+        if result.cancelled {
+            bail!("用户手动暂停");
+        }
         if let Some(err) = &result.error {
             bail!("{err}");
         }
@@ -270,7 +278,12 @@ impl Runner {
             ws,
             state,
             reporter,
+            cancel: None,
         }
+    }
+
+    pub fn set_cancel(&mut self, cancel: watch::Receiver<bool>) {
+        self.cancel = Some(cancel);
     }
 
     fn save(&self) -> Result<()> {
@@ -300,7 +313,8 @@ impl Runner {
         }
     }
 
-    fn pause(&mut self, reason: String) -> Result<()> {
+    fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
+        let reason = reason.into();
         self.reporter.error(&reason);
         self.state.pause(reason);
         self.save()?;
@@ -354,7 +368,7 @@ impl Runner {
                 .pm
                 .timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES),
         };
-        let result = agent::run(invocation, plan, &self.reporter).await?;
+        let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
         // PM 换用 codebuddy 时会话 ID 来自事件流：首次抓到后立即落盘，保证后续续聊。
         if cli == CliKind::Codebuddy {
             if let Some(id) = result.session_id.clone() {
@@ -416,7 +430,7 @@ impl Runner {
                 .dev
                 .timeout_minutes(DEFAULT_DEV_TIMEOUT_MINUTES),
         };
-        agent::run(invocation, plan, &self.reporter).await
+        agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await
     }
 
     /// 与 PM 聊一轮：落盘用户消息、调用 PM、落盘回复，返回回复文本。
@@ -430,11 +444,15 @@ impl Runner {
     }
 
     async fn chat_inner(&mut self, message: &str, readonly: bool) -> Result<String> {
-        self.chat_inner_inner(message, readonly, true).await
+        self.chat_inner_inner(message, readonly, true, false).await
     }
 
     /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
     pub async fn retry_last_chat(&mut self) -> Result<String> {
+        self.retry_last_chat_inner(false).await
+    }
+
+    async fn retry_last_chat_inner(&mut self, resumed: bool) -> Result<String> {
         if !matches!(
             self.state.status,
             StageStatus::Chatting | StageStatus::AwaitingDocConfirm
@@ -442,14 +460,10 @@ impl Runner {
             bail!("当前阶段没有需要重试的 PM 回复");
         }
         let messages = chat::load(&self.ws.chat_path());
-        let Some(message) = messages
-            .last()
-            .filter(|msg| msg.role == "user")
-            .map(|msg| msg.text.clone())
-        else {
+        let Some(message) = chat::last_pending_user(&messages).map(|msg| msg.text.clone()) else {
             bail!("没有待重试的用户消息");
         };
-        self.chat_inner_inner(&message, false, false).await
+        self.chat_inner_inner(&message, false, false, resumed).await
     }
 
     async fn chat_inner_inner(
@@ -457,6 +471,7 @@ impl Runner {
         message: &str,
         readonly: bool,
         append_user: bool,
+        resumed: bool,
     ) -> Result<String> {
         let message = message.trim();
         if message.is_empty() {
@@ -526,7 +541,7 @@ impl Runner {
             );
         }
         let recent = self.ws.recent_timeline(12);
-        let prompt = prompts::render(
+        let mut prompt = prompts::render(
             prompts::PM_CHAT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -539,6 +554,10 @@ impl Runner {
                 ("MESSAGE", message),
             ],
         );
+        if resumed {
+            prompt.push_str(RESUME_NOTE);
+            prompt.push_str("这是对最后一条用户消息的恢复回答；不要要求用户重复输入。\n");
+        }
 
         let docs_before = if readonly {
             None
@@ -546,6 +565,10 @@ impl Runner {
             Some(self.docs_fingerprint())
         };
         let result = self.run_pm("chat", prompt).await?;
+        if result.cancelled {
+            self.manual_pause("")?;
+            bail!("用户手动暂停");
+        }
         if let Some(err) = &result.error {
             bail!("PM 调用失败：{err}");
         }
@@ -647,6 +670,7 @@ impl Runner {
         feedback: Option<String>,
         confirm_status: StageStatus,
     ) -> Result<()> {
+        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::DocsGenerating, "开始产出需求文档")?;
         let feedback = feedback
             .map(|text| text.trim().to_string())
@@ -683,6 +707,10 @@ impl Runner {
                     ("DOCS_DIR", &self.ws.docs_relative()),
                 ],
             );
+            if resuming && attempt == 1 {
+                prompt.push_str(RESUME_NOTE);
+                prompt.push_str("重点：先检查当前 `docs/` 下已经写出的部分，保留合格内容，补齐缺失或未完成的文档。\n");
+            }
             if has_feedback {
                 let messages = chat::load(&self.ws.chat_path());
                 prompt.push_str("\n\n# 已有聊天记录（供参考）\n\n");
@@ -701,6 +729,10 @@ impl Runner {
 
             match self.run_pm(&format!("docs-{attempt}"), prompt).await {
                 Ok(result) => {
+                    if result.cancelled {
+                        self.manual_pause("")?;
+                        return Ok(());
+                    }
                     if let Some(err) = &result.error {
                         self.reporter.warn(err);
                         last_pm_error = Some(err.clone());
@@ -769,10 +801,11 @@ impl Runner {
 
     /// 阶段二：开发首次实现。
     async fn dev_phase(&mut self) -> Result<bool> {
+        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::DevRunning, "开始首次实现")?;
         self.reporter.stage("阶段 2/4：开发首次实现");
 
-        let prompt = prompts::render(
+        let mut prompt = prompts::render(
             prompts::DEV_IMPLEMENT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -780,6 +813,12 @@ impl Runner {
                 ("REGRESSION", &self.ws.regression_context()),
             ],
         );
+        if resuming {
+            prompt.push_str(RESUME_NOTE);
+            prompt.push_str(
+                "重点：先读取当前 `code/` 和 `report/REPORT.md`，把已经完成的实现保留下来，只补未完成或未验证的部分；最终仍要产出完整的 `report/REPORT.md`。\n",
+            );
+        }
         let result = match self.run_dev("dev-1", prompt, Session::New).await {
             Ok(result) => result,
             Err(err) => {
@@ -787,7 +826,6 @@ impl Runner {
                 return Ok(false);
             }
         };
-
         if let Some(id) = &result.session_id {
             self.state.set_dev_session(Some(id.clone()));
             self.reporter
@@ -795,6 +833,10 @@ impl Runner {
         } else {
             self.reporter
                 .warn("未解析到开发会话 ID，打回修复将退回 --continue 续聊");
+        }
+        if result.cancelled {
+            self.manual_pause("")?;
+            return Ok(false);
         }
         self.reporter.info(&format!(
             "开发用时 {:.0} 秒，事件 {} 条",
@@ -863,24 +905,58 @@ impl Runner {
         self.review_loop(final_status).await
     }
 
-    /// 按进入 Paused 前的阶段重试，而不是一律重新生成文档。
-    pub async fn retry_paused(&mut self) -> Result<()> {
+    /// 手动暂停：写状态、事件和时间线；正在执行的 agent 由暂停信号终止。
+    pub fn manual_pause(&mut self, reason: &str) -> Result<()> {
+        let detail = reason.trim();
+        let text = if detail.is_empty() {
+            "用户手动暂停".to_string()
+        } else {
+            format!("用户手动暂停：{detail}")
+        };
+        self.pause(text.clone())?;
+        let event = format!("{} {}", self.ws.active_iteration_id(), text);
+        if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", &event)) {
+            self.reporter.warn(&format!("写入手动暂停事件失败：{err}"));
+        }
+        self.save()?;
+        Ok(())
+    }
+
+    /// 从暂停处继续：执行阶段重跑该阶段；等待阶段回到原等待状态。
+    pub async fn resume_paused(&mut self) -> Result<()> {
         let Some(from) = self.state.paused_from() else {
-            bail!("任务不是阶段执行失败，无法自动重试");
+            bail!("任务不是从某个阶段暂停的，无法继续");
         };
         match from {
-            StageStatus::DocsGenerating | StageStatus::AwaitingDocConfirm => {
+            StageStatus::DocsGenerating => {
                 self.generate_docs(None, StageStatus::AwaitingDocConfirm)
                     .await
             }
             StageStatus::DevRunning => self.dev_and_review(StageStatus::AwaitingAcceptance).await,
-            StageStatus::Reviewing | StageStatus::DevFixing => {
+            StageStatus::Reviewing => self.review_loop(StageStatus::AwaitingAcceptance).await,
+            StageStatus::DevFixing => {
+                let review_round = self.ws.next_review_round().saturating_sub(1).max(1);
+                let reject_no = self.state.reject_count.max(1);
+                if !self.fix_round(review_round, reject_no).await? {
+                    return Ok(());
+                }
                 self.review_loop(StageStatus::AwaitingAcceptance).await
             }
-            other => bail!(
-                "「{}」阶段失败暂不支持自动重试，请先处理原因",
-                other.label()
-            ),
+            StageStatus::Chatting | StageStatus::AwaitingDocConfirm => {
+                self.set_status(from, "从暂停继续")?;
+                match self.retry_last_chat_inner(true).await {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.to_string().contains("没有待重试的用户消息") => {
+                        self.reporter.info("没有待重试的用户消息，已回到原阶段");
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            other => {
+                self.set_status(other, "从暂停继续")?;
+                Ok(())
+            }
         }
     }
 
@@ -929,6 +1005,7 @@ impl Runner {
     /// 单轮 PM 检查。返回 None 表示已暂停（错误已落盘）。
     async fn review_round(&mut self) -> Result<Option<(u32, CheckVerdict)>> {
         let round = self.ws.next_review_round();
+        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::Reviewing, &format!("第 {round} 次检查"))?;
         self.reporter
             .stage(&format!("阶段 3/4：PM 检查（第 {round} 次）"));
@@ -938,7 +1015,7 @@ impl Runner {
             .with_context(|| "创建当前 REQ 报告目录失败")?;
         let review_path = self.ws.review_path(round);
 
-        let prompt = prompts::render(
+        let mut prompt = prompts::render(
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -948,6 +1025,10 @@ impl Runner {
                 ("REVIEW_NO", &round.to_string()),
             ],
         );
+        if resuming {
+            prompt.push_str(RESUME_NOTE);
+            prompt.push_str("重点：先检查本轮是否已有部分审查记录或未完成的 REVIEW 文件；保留已有结论，补完检查并重新落盘。\n");
+        }
 
         let mut result = match self.run_pm(&format!("review-{round}"), prompt).await {
             Ok(result) => result,
@@ -956,6 +1037,10 @@ impl Runner {
                 return Ok(None);
             }
         };
+        if result.cancelled {
+            self.manual_pause("")?;
+            return Ok(None);
+        }
         if let Some(err) = &result.error {
             self.reporter.warn(err);
         }
@@ -1111,6 +1196,7 @@ impl Runner {
     /// 单轮打回修复。`review_round` 是检查报告轮次，`reject_no` 是第几次打回。
     /// 返回 false 表示已暂停。
     async fn fix_round(&mut self, review_round: u32, reject_no: u32) -> Result<bool> {
+        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(
             StageStatus::DevFixing,
             &format!("第 {reject_no} 次打回修复"),
@@ -1118,7 +1204,7 @@ impl Runner {
         self.reporter
             .stage(&format!("阶段 4/4：开发修复（第 {reject_no} 次打回）"));
 
-        let fix_prompt = prompts::render(
+        let mut fix_prompt = prompts::render(
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1128,6 +1214,12 @@ impl Runner {
                 ("REVIEW_FILE", &self.ws.review_relative(review_round)),
             ],
         );
+        if resuming {
+            fix_prompt.push_str(RESUME_NOTE);
+            fix_prompt.push_str(
+                "重点：先检查当前 `code/` 和上一轮修复留下的事项，保留已完成的修改，只继续处理尚未修复的 REVIEW 项。\n",
+            );
+        }
 
         let dev_session = self.state.dev_session_id.clone();
         let session = match dev_session {
@@ -1144,6 +1236,10 @@ impl Runner {
                 return Ok(false);
             }
         };
+        if fix_result.cancelled {
+            self.manual_pause("")?;
+            return Ok(false);
+        }
 
         if let Some(id) = &fix_result.session_id {
             self.state.set_dev_session(Some(id.clone()));
