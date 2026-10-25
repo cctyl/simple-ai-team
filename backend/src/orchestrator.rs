@@ -1426,9 +1426,6 @@ impl Runner {
         let delivery_path = self.ws.delivery_path();
         std::fs::write(&delivery_path, &content)
             .with_context(|| format!("写入 {} 失败", delivery_path.display()))?;
-        // 根目录保留最新副本，兼容旧页面；完整历史按 REQ 归档。
-        std::fs::write(self.ws.legacy_delivery_path(), &content)
-            .with_context(|| "写入 report/DELIVERY.md 失败")?;
         let entry = format!(
             "## {}「{}」\n\n\
              - 验收时间：{}\n\

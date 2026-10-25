@@ -80,7 +80,7 @@ workspace/task-20261024-104336/
 │       └── HANDOFF.md        # 技术建议与边界（PM 写）
 ├── code/                     # 代码（开发写）
 ├── report/
-│   ├── REPORT.md             # 最新开发报告（开发写）
+│   ├── REPORT.md             # 当前 REQ 的开发工作副本（开发写，完成后归档）
 │   ├── iterations/
 │   │   ├── REQ-001/
 │   │   │   ├── REPORT.md     # REQ-001 开发报告归档（返工更新）
@@ -89,7 +89,6 @@ workspace/task-20261024-104336/
 │   │   │   └── DELIVERY.md   # REQ-001 交付摘要（调度器写）
 │   │   └── REQ-002/
 │   │       └── ...
-│   └── DELIVERY.md           # 最新交付摘要副本，兼容旧页面
 ├── logs/
 │   ├── docs-1.jsonl          # PM 原始事件流
 │   ├── dev-1.jsonl           # 开发原始事件流

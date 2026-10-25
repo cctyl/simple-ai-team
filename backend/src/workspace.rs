@@ -330,11 +330,6 @@ impl TaskWorkspace {
         self.report_dir().join("DELIVERY.md")
     }
 
-    /// 兼容旧页面/脚本的最新交付摘要副本；每个 REQ 的归档在 `delivery_path()`。
-    pub fn legacy_delivery_path(&self) -> PathBuf {
-        self.root.join("report/DELIVERY.md")
-    }
-
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -555,6 +550,10 @@ fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntr
                 || name.ends_with(".jsonl")
                 || name.ends_with(".prompt.md")
                 || name.ends_with(".stderr.log")
+                // 根目录 REPORT/DELIVERY 是当前工作副本和兼容副本；
+                // 页面只展示 report/iterations/<REQ>/ 下的正式归档。
+                || rel_text == "report/REPORT.md"
+                || rel_text == "report/DELIVERY.md"
             {
                 continue;
             }
@@ -751,6 +750,37 @@ mod tests {
         assert_eq!(
             ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
             "report/iterations/REQ-001/REPORT.md"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_list_hides_working_report_and_legacy_delivery() {
+        let base = std::env::temp_dir().join(format!("ai-team-file-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::create_dir_all(ws.root.join("report/iterations/REQ-001")).unwrap();
+        std::fs::write(ws.dev_report(), "working").unwrap();
+        std::fs::write(ws.root.join("report/DELIVERY.md"), "legacy").unwrap();
+        std::fs::write(ws.dev_report_archive_path(), "archive").unwrap();
+        std::fs::write(ws.delivery_path(), "delivery").unwrap();
+
+        let paths: Vec<String> = ws
+            .file_entries()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert!(!paths.iter().any(|path| path == "report/REPORT.md"));
+        assert!(!paths.iter().any(|path| path == "report/DELIVERY.md"));
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "report/iterations/REQ-001/REPORT.md")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "report/iterations/REQ-001/DELIVERY.md")
         );
         let _ = std::fs::remove_dir_all(&base);
     }
