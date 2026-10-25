@@ -13,6 +13,7 @@ import StatusBar from './components/StatusBar.vue'
 import ActionBar from './components/ActionBar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
+import SettingsPanel from './components/SettingsPanel.vue'
 
 interface RejectModal {
   text: string
@@ -45,6 +46,7 @@ const toast = ref('')
 const showPanel = ref(true)
 const modal = ref<RejectModal | null>(null)
 const newRequirementModal = ref<NewRequirementModal | null>(null)
+const showSettings = ref(false)
 
 let source: EventSource | null = null
 let pollTimer: number | undefined
@@ -344,6 +346,10 @@ async function dismissChange() {
   }
 }
 
+function onSettingsSaved() {
+  notify('配置已保存，对新任务、新阶段生效')
+}
+
 async function askReject() {
   modal.value = {
     text: '',
@@ -451,6 +457,9 @@ onUnmounted(() => {
         </div>
         <div class="top-actions">
           <span v-if="toast" class="toast">{{ toast }}</span>
+          <button type="button" class="btn ghost small" @click="showSettings = true">
+            ⚙ 设置
+          </button>
           <button
             v-if="current"
             type="button"
@@ -546,6 +555,12 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <SettingsPanel
+      v-if="showSettings"
+      @close="showSettings = false"
+      @saved="onSettingsSaved"
+    />
 
     <div
       v-if="newRequirementModal"

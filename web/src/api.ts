@@ -99,6 +99,28 @@ export interface AcceptanceItem {
   text: string
 }
 
+export type CliKind = 'pi' | 'codebuddy'
+
+export interface AgentSettings {
+  cli: CliKind
+  model?: string | null
+  timeoutMinutes?: number | null
+}
+
+export interface AppConfig {
+  path: string
+  pm: AgentSettings
+  dev: AgentSettings
+}
+
+export interface ModelInfo {
+  id: string
+  provider?: string
+  context?: string
+  thinking?: boolean
+  images?: boolean
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
     headers: { 'Content-Type': 'application/json' },
@@ -121,6 +143,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getConfig: () => request<AppConfig>('/config'),
+  saveConfig: (config: { pm: AgentSettings; dev: AgentSettings }) =>
+    request<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(config) }),
+  listModels: (cli: CliKind, refresh = false) =>
+    request<ModelInfo[]>(`/models?cli=${cli}${refresh ? '&refresh=true' : ''}`),
   listTasks: () => request<Task[]>('/tasks'),
   createTask: (title?: string) =>
     request<Task>('/tasks', { method: 'POST', body: JSON.stringify({ title }) }),

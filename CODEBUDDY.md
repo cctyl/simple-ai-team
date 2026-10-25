@@ -36,7 +36,7 @@ npm run build          # vue-tsc -b（类型检查）+ vite build，产物在 we
 
 ### 配置
 
-`backend/config.json`（相对配置文件目录解析 `workspaceRoot`）：`pm`/`dev` 各自可配 `command`（字符串或数组）、`model`、`timeoutMinutes`（默认 20/60）、`extraArgs`；`maxRejectCount`（默认 5）、`artifactRetry`（默认 2）。命令行可覆盖：`--config 其他.json --workspace D:\目录 --max-reject 3`。
+`backend/config.json`（相对配置文件目录解析 `workspaceRoot`）：`pm`/`dev` 各自可配 `cli`（`pi` / `codebuddy`，省略时从 `command` 首参数推断，再兜底角色默认值）、`command`（字符串或数组）、`model`、`timeoutMinutes`（默认 20/60）、`extraArgs`；`maxRejectCount`（默认 5）、`artifactRetry`（默认 2）。命令行可覆盖：`--config 其他.json --workspace D:\目录 --max-reject 3`。Web 端有 `GET/PUT /api/config`（设置面板），保存后热加载，执行中的操作持旧快照。
 
 ## 架构
 
@@ -48,7 +48,7 @@ npm run build          # vue-tsc -b（类型检查）+ vite build，产物在 we
 
 1. **agent 之间不直接通讯**。PM 和开发都是临时启动的无面子进程，干完即退；一切"对话"经调度器转发，实际发生在磁盘上：PM 写 `docs/`，开发读；开发写 `code/` 和 `report/`，PM 读。
 2. **文件即事实**。调度器只认硬性证据，不认模型自称完成：文档 = 三份文件存在且各 ≥80 字节、`ACCEPTANCE.md` 有 ≥1 条 `AC-<数字>`；开发 = 退出码 0 且 `report/REPORT.md` ≥50 字节；检查 = `REVIEW-n.md` 里的 `CHECK: PASS/FAIL` 行；交付摘要由调度器自己写。`DOCS: DONE` / `DEV: DONE` 只是日志提示。
-3. **记忆靠会话 ID**。PM 全程用固定 `<task-id>-pm`（`pi --mode json --session-id`）；开发首次调用从事件流抓 `session_id` 存入 `state.json`，打回时 `--resume` 续聊，拿不到 ID 才退回 `--continue`。
+3. **记忆靠会话 ID**。角色（PM/开发）与 CLI 类型（`CliKind`：pi/codebuddy）是两个正交维度，可任意组合。会话策略跟 CLI 走：pi 用固定会话 ID（PM=`<task-id>-pm`、开发=`<task-id>-<REQ>-dev`，`--session-id` 既建立也续聊）；codebuddy 首次从事件流抓 `session_id` 存入 `state.json`，后续 `--resume` 续聊，拿不到 ID 才退回 `--continue`（PM=codebuddy 时同样抓 ID 回写 `pm_session_id`）。
 4. **同一套状态机，两个入口**。CLI（`run`）全自动；Web（`serve`）多了聊天、人工确认文档、人工验收。`orchestrator::Runner` 把各阶段拆成可单独调用的方法（`generate_docs` / `dev_and_review` / `accept` / `reject_acceptance`），CLI 顺序调用，HTTP 层按用户操作调用。
 
 任务目录 `workspace/task-<时间戳>/`：`input/REQUIREMENT.md`（调度器写）、`docs/iterations/REQ-00x/`（PM 写三份文档，按 REQ 隔离）、`code/`（开发写，跨 REQ 共用）、`report/iterations/REQ-00x/REVIEW-n.md`（检查报告，编号扫描目录取 max+1，与打回次数无关）、`logs/`（`<阶段>.jsonl` 事件流、`<阶段>.prompt.md` 提示词存档、`timeline.md` 中文时间线、`scheduler.log`）、`chat.jsonl`（user/pm/event，`event` 是页面系统通知、不进 PM 上下文）、`state.json`（状态台账，tmp+rename 原子写）。
@@ -80,14 +80,14 @@ Web:  Chatting → DocsGenerating → AwaitingDocConfirm → DevRunning → Revi
 - `orchestrator.rs`：状态机主循环。`run()` 是 CLI 闭环；`Runner` 面向 Web，旅程的第 3～9 步分别对应 `generate_docs` / `dev_and_review` / `fix_round` / `chat` / `accept` / `reject_acceptance` / `start_iteration`。每阶段先落状态再干活，异常统一 `pause()` 并写 `lastError`。
 - `state.rs`：`StageStatus` 状态枚举（`is_busy()` = 四个执行态，前端据此锁输入框；`actor()` 驱动状态条）、`TaskState`（`state.json` 台账）、`Project`/`Iteration`。一个任务 = 一个项目、只有一个活动迭代 `REQ-00x`；`begin_iteration` 开新 REQ，`regression_context()` 收集已验收旧 AC。
 - `workspace.rs`：目录约定 + 产物校验 + 路径安全。`resolve_inside()` 拒绝绝对路径和 `..`；`file_entries()` 过滤 `state.json`、`*.jsonl`、`*.prompt.md`、`node_modules`/`target`/`dist`；`next_review_round()` 扫描报告目录取 max+1。
-- `agent/`：进程适配层。`mod.rs` 启动子进程、**提示词一律走 stdin**（规避命令行长度/转义）、并发解析 stdout JSONL 并落盘、超时杀进程树（Windows `taskkill /PID /T /F`）。`pi.rs` / `codebuddy.rs` 构造命令行并解析事件流（PM 用 `--mode json`；开发用 `-p -y --permission-mode bypassPermissions --output-format stream-json`）。`command.rs` 解析启动命令：显式路径 → `PATH` → npm 全局目录回退；Windows `.cmd` shim 尽量解析 JS 入口用 `node` 直连，否则 `cmd /C` 包一层并加 `CREATE_NO_WINDOW`。
+- `agent/`：进程适配层。`mod.rs` 启动子进程、**提示词一律走 stdin**（规避命令行长度/转义）、并发解析 stdout JSONL 并落盘、超时杀进程树（Windows `taskkill /PID /T /F`）。`pi.rs` / `codebuddy.rs` 构造命令行并解析事件流（pi 用 `--mode json`；codebuddy 用 `-p -y --permission-mode bypassPermissions --output-format stream-json`），按 `CliKind` 选择，与角色无关；会话续接统一走 `agent::Session`（`New`/`Resume`/`ContinueLatest`）。`command.rs` 解析启动命令：显式路径 → `PATH` → npm 全局目录回退；Windows `.cmd` shim 尽量解析 JS 入口用 `node` 直连，否则 `cmd /C` 包一层并加 `CREATE_NO_WINDOW`。
 - `prompts.rs` + `prompts/*.md`：模板编译期内嵌（`include_str!`），运行时只替换占位符（`{{TASK_DIR}}`、`{{DOCS_DIR}}`、`{{HISTORY}}`、`{{MESSAGE}}`、`{{REGRESSION}}`、`{{REVIEW_NO}}`、`{{REVIEW_FILE}}`、`{{REJECT_COUNT}}`）。agent 的行为规则（端口分配、禁批量杀进程、文档格式、AC 写法）全在这些 md 里，属提示词软约束；Rust 测试里有对模板内容的断言。
 - `server.rs`：axum REST + SSE。每任务一把内存锁（重复触发 409）；长操作校验状态后 `tokio::spawn` 后台执行、立即返回 202，进度走 SSE；聊天同步等 PM 回复。CORS 只放行 Vite 源（8788），只绑 `127.0.0.1`。
 - `timeline.rs` / `protocol.rs` / `chat.rs` / `doctor.rs` / `config.rs`：`Reporter` 三路输出（控制台 / `timeline.md` / `scheduler.log`）并向 `EventBus`（broadcast + 800 条环形缓冲，SSE 新连接补发 300 条）发事件；`CHECK` 结论行解析；`chat.jsonl` 读写（`transcript` 排除 `event`）；环境自检；配置加载与默认值。
 
 ### 前端（web/src）
 
-Vue 3 `<script setup>` 单页，三栏：`SessionSidebar` + 中间 `StatusBar`/`ActionBar`/`ChatPanel` + `RightPanel`（动态流水/文件预览）。`api.ts` 是全部 HTTP 的类型化客户端；`App.vue` 组合 SSE + 执行期间 2.5 秒轮询兜底。`Status` 联合类型与后端 `StageStatus` camelCase 一一对应；组件不直连模型，一切经 `/api`。
+Vue 3 `<script setup>` 单页，三栏：`SessionSidebar` + 中间 `StatusBar`/`ActionBar`/`ChatPanel` + `RightPanel`（动态流水/文件预览），顶栏「⚙ 设置」打开 `SettingsPanel` 弹层（读写 `/api/config`，模型输入框带 `/api/models` 候选列表）。`api.ts` 是全部 HTTP 的类型化客户端；`App.vue` 组合 SSE + 执行期间 2.5 秒轮询兜底。`Status` 联合类型与后端 `StageStatus` camelCase 一一对应；组件不直连模型，一切经 `/api`。
 
 ### 端口约定（三类不要混）
 

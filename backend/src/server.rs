@@ -1,7 +1,7 @@
 //! Web 服务：REST API + SSE 实时事件 + 静态页面托管。
 
 use crate::chat::{self, ChatMessage};
-use crate::config::{normalize, LoadedConfig};
+use crate::config::{CliKind, normalize, LoadedConfig};
 use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
 use crate::timeline::EventBus;
@@ -30,11 +30,29 @@ use tower_http::{
 };
 
 pub struct AppState {
-    cfg: LoadedConfig,
+    /// 运行时配置。设置面板保存后热加载；执行中的操作持快照，不受影响。
+    cfg: std::sync::RwLock<LoadedConfig>,
     root: PathBuf,
     bus: Arc<EventBus>,
     locks: Locks,
     chat_locks: Locks,
+}
+
+impl AppState {
+    /// 取当前配置快照（克隆开销可忽略：仅路径与少量标量）。
+    fn cfg(&self) -> LoadedConfig {
+        self.cfg
+            .read()
+            .expect("配置读取锁不应中毒")
+            .clone()
+    }
+
+    fn store_cfg(&self, loaded: LoadedConfig) {
+        *self
+            .cfg
+            .write()
+            .expect("配置写入锁不应中毒") = loaded;
+    }
 }
 
 #[derive(Clone, Default)]
@@ -212,7 +230,7 @@ async fn create_task(
         .unwrap_or_else(|| "新会话".to_string());
     let ws = TaskWorkspace::create(&app.root, Some(&title)).map_err(ApiError::internal)?;
     std::fs::write(ws.chat_path(), "").map_err(ApiError::internal)?;
-    let runner = Runner::start_session(&app.cfg, ws.clone(), &title, Some(app.bus.clone()))
+    let runner = Runner::start_session(&app.cfg(), ws.clone(), &title, Some(app.bus.clone()))
         .map_err(ApiError::internal)?;
     Ok(Json(task_dto(&runner.state, &ws)))
 }
@@ -255,7 +273,7 @@ async fn create_iteration(
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner
         .start_iteration(&title, &requirement, kind)
         .map_err(ApiError::internal)?;
@@ -317,7 +335,7 @@ async fn confirm_change(
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner
         .start_iteration(&proposal.title, &proposal.requirement, kind)
         .map_err(ApiError::internal)?;
@@ -391,7 +409,7 @@ async fn send_chat(
         )
     };
 
-    let mut runner = Runner::open(&app.cfg, ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     let reply = if readonly {
         runner
             .chat_readonly(&req.message)
@@ -578,7 +596,7 @@ async fn generate_docs(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
 
-    let cfg = app.cfg.clone();
+    let cfg = app.cfg();
     let bus = app.bus.clone();
     let feedback = req.feedback;
     tokio::spawn(async move {
@@ -615,7 +633,7 @@ async fn confirm_docs(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
 
-    let cfg = app.cfg.clone();
+    let cfg = app.cfg();
     let bus = app.bus.clone();
     tokio::spawn(async move {
         let _guard = guard;
@@ -644,7 +662,7 @@ async fn reject_docs(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
 
-    let cfg = app.cfg.clone();
+    let cfg = app.cfg();
     let bus = app.bus.clone();
     tokio::spawn(async move {
         let _guard = guard;
@@ -657,6 +675,184 @@ async fn reject_docs(
     Ok(StatusCode::ACCEPTED)
 }
 
+// ---------- 配置 API（设置面板） ----------
+
+/// 单个角色的可编辑设置。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentSettings {
+    /// `pi` 或 `codebuddy`。
+    cli: String,
+    /// 空串/None 表示由 CLI 自行决定模型。
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    timeout_minutes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigDto {
+    path: String,
+    pm: AgentSettings,
+    dev: AgentSettings,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigUpdate {
+    pm: AgentSettings,
+    dev: AgentSettings,
+}
+
+fn agent_settings_dto(cfg: &crate::config::AgentConfig, fallback: CliKind, default_timeout: u64) -> AgentSettings {
+    AgentSettings {
+        cli: cfg.cli_kind(fallback).as_str().to_string(),
+        model: cfg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string),
+        timeout_minutes: Some(cfg.timeout_minutes(default_timeout)),
+    }
+}
+
+fn config_dto(loaded: &LoadedConfig) -> ConfigDto {
+    ConfigDto {
+        path: loaded.path.display().to_string(),
+        pm: agent_settings_dto(
+            &loaded.config.pm,
+            CliKind::Pi,
+            crate::config::DEFAULT_PM_TIMEOUT_MINUTES,
+        ),
+        dev: agent_settings_dto(
+            &loaded.config.dev,
+            CliKind::Codebuddy,
+            crate::config::DEFAULT_DEV_TIMEOUT_MINUTES,
+        ),
+    }
+}
+
+/// 把面板提交的设置合并进配置；校验失败返回错误信息，不改动原配置。
+fn apply_agent_settings(
+    agent: &mut crate::config::AgentConfig,
+    role: &str,
+    settings: &AgentSettings,
+) -> std::result::Result<(), String> {
+    let cli = CliKind::parse(&settings.cli).ok_or_else(|| {
+        format!("{role} 的 CLI 类型不合法：{}（只能是 pi 或 codebuddy）", settings.cli)
+    })?;
+    let model = settings
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    if let Some(timeout) = settings.timeout_minutes {
+        if timeout < 1 {
+            return Err(format!("{role} 的单次超时至少为 1 分钟"));
+        }
+        if timeout > 24 * 60 {
+            return Err(format!("{role} 的单次超时不能超过 1440 分钟"));
+        }
+    }
+
+    // command 指向另一个 CLI 时改回自动探测，避免 pi 的参数喂给 codebuddy（反之亦然）；
+    // 自定义命令（node 直连等）无法识别时保持原样，不擅自破坏高级配置。
+    if let Some(spec) = &agent.command {
+        if let Some(head) = spec.parts().first() {
+            if let Some(other) = CliKind::from_program(head.trim()) {
+                if other != cli {
+                    agent.command = None;
+                }
+            }
+        }
+    }
+
+    agent.cli = Some(cli);
+    agent.model = model;
+    if settings.timeout_minutes.is_some() {
+        agent.timeout_minutes = settings.timeout_minutes;
+    }
+    Ok(())
+}
+
+async fn get_config(State(app): State<Arc<AppState>>) -> Json<ConfigDto> {
+    Json(config_dto(&app.cfg()))
+}
+
+// ---------- 模型列表 API（设置面板下拉） ----------
+
+#[derive(Debug, Deserialize)]
+struct ModelsQuery {
+    cli: String,
+    /// true = 跳过服务端缓存重新执行 CLI 命令（设置面板的「刷新」按钮）。
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// `GET /api/models?cli=pi|codebuddy`：执行对应 CLI 的列表命令并解析，
+/// 优先复用当前真正使用该 CLI 的角色配置（保留自定义 command），否则用默认配置探测。
+async fn list_models(
+    State(app): State<Arc<AppState>>,
+    Query(query): Query<ModelsQuery>,
+) -> Result<Json<Vec<crate::models::ModelInfo>>, ApiError> {
+    let cli = CliKind::parse(&query.cli)
+        .ok_or_else(|| ApiError::bad_request(format!("不支持的 CLI 类型：{}", query.cli)))?;
+    let loaded = app.cfg();
+    let agent_cfg = if loaded.config.pm.cli_kind(CliKind::Pi) == cli {
+        loaded.config.pm.clone()
+    } else if loaded.config.dev.cli_kind(CliKind::Codebuddy) == cli {
+        loaded.config.dev.clone()
+    } else {
+        crate::config::AgentConfig::default()
+    };
+    let models = crate::models::list_models(cli, &agent_cfg, query.refresh)
+        .await
+        .map_err(|err| ApiError::internal(format!("获取模型列表失败：{err}")))?;
+    Ok(Json(models))
+}
+
+/// 校验 + 原子落盘（tmp+rename，与 state.json 同一套写法），随后热加载进内存。
+async fn put_config(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<ConfigUpdate>,
+) -> Result<Json<ConfigDto>, ApiError> {
+    let mut loaded = app.cfg();
+
+    let mut pm = loaded.config.pm.clone();
+    let mut dev = loaded.config.dev.clone();
+    apply_agent_settings(&mut pm, "PM", &req.pm).map_err(ApiError::bad_request)?;
+    apply_agent_settings(&mut dev, "开发", &req.dev).map_err(ApiError::bad_request)?;
+    loaded.config.pm = pm;
+    loaded.config.dev = dev;
+
+    let text = serde_json::to_string_pretty(&loaded.config)
+        .map_err(|err| ApiError::internal(format!("序列化配置失败：{err}")))?;
+    let path = loaded.path.clone();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text)
+        .and_then(|()| {
+            if path.exists() {
+                std::fs::remove_file(&path)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            ApiError::internal(format!(
+                "写入配置文件失败：{}（{err}）",
+                path.display()
+            ))
+        })?;
+    loaded.existed = true;
+
+    app.store_cfg(loaded);
+    Ok(Json(config_dto(&app.cfg())))
+}
+
 async fn accept_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -665,7 +861,7 @@ async fn accept_task(
     let state = load_state(&ws)?;
     ensure_status(&state, &[StageStatus::AwaitingAcceptance])?;
 
-    let mut runner = Runner::open(&app.cfg, ws.clone(), Some(app.bus.clone()))
+    let mut runner = Runner::open(&app.cfg(), ws.clone(), Some(app.bus.clone()))
         .map_err(ApiError::internal)?;
     runner.accept().await.map_err(ApiError::internal)?;
     Ok(Json(task_dto(&runner.state, &ws)))
@@ -705,7 +901,7 @@ async fn reject_task(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
 
-    let cfg = app.cfg.clone();
+    let cfg = app.cfg();
     let bus = app.bus.clone();
     tokio::spawn(async move {
         let _guard = guard;
@@ -728,7 +924,7 @@ pub async fn serve(
     static_dir: Option<PathBuf>,
 ) -> Result<()> {
     let app_state = Arc::new(AppState {
-        cfg: cfg.clone(),
+        cfg: std::sync::RwLock::new(cfg.clone()),
         root: root.clone(),
         bus: EventBus::new(),
         locks: Locks::default(),
@@ -737,6 +933,8 @@ pub async fn serve(
 
     let api = Router::new()
         .route("/health", get(health))
+        .route("/config", get(get_config).put(put_config))
+        .route("/models", get(list_models))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(rename_task))
         .route("/tasks/{id}/iterations", post(create_iteration))
@@ -788,6 +986,7 @@ pub async fn serve(
             axum::http::Method::GET,
             axum::http::Method::POST,
             axum::http::Method::PATCH,
+            axum::http::Method::PUT,
         ])
         .allow_headers(Any);
     let app = app.layer(cors);
@@ -799,4 +998,70 @@ pub async fn serve(
     println!("[服务] 工作区：{}", root.display());
     axum::serve(listener, app).await.context("HTTP 服务异常退出")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AgentConfig, CommandSpec};
+
+    fn settings(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettings {
+        AgentSettings {
+            cli: cli.to_string(),
+            model: model.map(str::to_string),
+            timeout_minutes: timeout,
+        }
+    }
+
+    #[test]
+    fn apply_settings_rejects_bad_cli_and_timeout() {
+        let mut agent = AgentConfig::default();
+        assert!(apply_agent_settings(&mut agent, "PM", &settings("claude", None, None)).is_err());
+        assert!(apply_agent_settings(&mut agent, "PM", &settings("pi", None, Some(0))).is_err());
+    }
+
+    #[test]
+    fn apply_settings_trims_model_and_updates_cli() {
+        let mut agent = AgentConfig::default();
+        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("  m1  "), Some(15)))
+            .unwrap();
+        assert_eq!(agent.cli, Some(CliKind::Pi));
+        assert_eq!(agent.model.as_deref(), Some("m1"));
+        assert_eq!(agent.timeout_minutes, Some(15));
+
+        // 空模型 = 交给 CLI 自选
+        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("   "), None)).unwrap();
+        assert_eq!(agent.model, None);
+    }
+
+    #[test]
+    fn apply_settings_resets_command_pointing_to_other_cli() {
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Single("codebuddy".to_string())),
+            ..Default::default()
+        };
+        apply_agent_settings(&mut agent, "PM", &settings("pi", None, None)).unwrap();
+        assert_eq!(agent.command, None, "codebuddy→pi 应改回自动探测");
+
+        // 同 CLI 的命令保持不动
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Single("pi".to_string())),
+            ..Default::default()
+        };
+        apply_agent_settings(&mut agent, "PM", &settings("pi", None, None)).unwrap();
+        assert!(agent.command.is_some());
+    }
+
+    #[test]
+    fn apply_settings_keeps_custom_node_command() {
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Many(vec![
+                "node".to_string(),
+                "C:/x/bin/codebuddy.js".to_string(),
+            ])),
+            ..Default::default()
+        };
+        apply_agent_settings(&mut agent, "开发", &settings("codebuddy", None, None)).unwrap();
+        assert!(agent.command.is_some(), "node 直连的自定义命令不应被重置");
+    }
 }

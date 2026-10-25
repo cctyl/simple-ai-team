@@ -4,6 +4,7 @@ pub mod codebuddy;
 pub mod command;
 pub mod pi;
 
+use crate::config::CliKind;
 use crate::protocol::one_line;
 use crate::timeline::Reporter;
 use anyhow::{Context, Result};
@@ -29,6 +30,19 @@ impl AgentKind {
             AgentKind::Dev => "开发",
         }
     }
+}
+
+/// 会话续接方式。两个 CLI 共用：
+/// - pi 通过 `--session-id <id>` 建立/续聊同一个会话；
+/// - codebuddy 首次新会话、从事件流抓 session_id，后续 `--resume`，兜底 `--continue`。
+#[derive(Debug, Clone, Copy)]
+pub enum Session<'a> {
+    /// 首次实现/首轮对话：开一个新会话
+    New,
+    /// 在指定会话上续聊
+    Resume(&'a str),
+    /// 拿不到会话 ID 时的兜底：继续最近一次会话（仅 codebuddy 支持；pi 退化为新会话）
+    ContinueLatest,
 }
 
 /// 事件流解析过程中累积的信息。
@@ -69,6 +83,8 @@ pub struct AgentCommandPlan {
 #[derive(Debug)]
 pub struct AgentInvocation {
     pub kind: AgentKind,
+    /// 实际启动的 CLI 类型，决定事件流解析方式（与 kind 角色正交）。
+    pub cli: CliKind,
     pub stage: String,
     pub prompt: String,
     pub cwd: PathBuf,
@@ -163,11 +179,11 @@ pub async fn run(
     let stderr = child.stderr.take().context("获取子进程 stderr 失败")?;
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(512);
-    let kind = invocation.kind;
+    let cli = invocation.cli;
     let stdout_log_for_task = stdout_log.clone();
     let tx_for_task = tx.clone();
     let parse_handle = tokio::spawn(async move {
-        parse_stdout(stdout, stdout_log_for_task, kind, tx_for_task).await
+        parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await
     });
 
     let stderr_log_for_task = stderr_log.clone();
@@ -296,7 +312,7 @@ type ParseResult = std::io::Result<RunAccumulator>;
 async fn parse_stdout(
     stdout: tokio::process::ChildStdout,
     log_path: PathBuf,
-    kind: AgentKind,
+    cli: CliKind,
     tx: mpsc::Sender<AgentEvent>,
 ) -> ParseResult {
     let mut reader = BufReader::new(stdout);
@@ -319,9 +335,9 @@ async fn parse_stdout(
 
         match serde_json::from_str::<Value>(line) {
             Ok(value) => {
-                let actions = match kind {
-                    AgentKind::Pm => pi::parse_event(&value, &mut acc),
-                    AgentKind::Dev => codebuddy::parse_event(&value, &mut acc),
+                let actions = match cli {
+                    CliKind::Pi => pi::parse_event(&value, &mut acc),
+                    CliKind::Codebuddy => codebuddy::parse_event(&value, &mut acc),
                 };
                 for action in actions {
                     if tx.send(AgentEvent::Action(action)).await.is_err() {

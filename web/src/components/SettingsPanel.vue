@@ -1,0 +1,501 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { api, type AgentSettings, type AppConfig, type CliKind, type ModelInfo } from '../api'
+import ModelCombobox from './ModelCombobox.vue'
+
+const emit = defineEmits<{
+  close: []
+  saved: [config: AppConfig]
+}>()
+
+interface RoleForm {
+  cli: CliKind
+  model: string
+  timeoutMinutes: number
+}
+
+const loading = ref(true)
+const saving = ref(false)
+const error = ref('')
+const configPath = ref('')
+
+const pm = reactive<RoleForm>({ cli: 'pi', model: '', timeoutMinutes: 20 })
+const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '', timeoutMinutes: 60 })
+
+// 各 CLI 的可选模型列表：打开弹窗不自动拉取，由用户点「刷新」按钮按需获取；
+// 获取结果存 localStorage（按 CLI 类型），下次打开直接可用。拉取失败不影响手输。
+const CLIS: CliKind[] = ['pi', 'codebuddy']
+const STORAGE_KEY = 'ai-team-model-lists'
+
+const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [] })
+const fetchedAt = reactive<Record<CliKind, string>>({ pi: '', codebuddy: '' })
+const refreshing = reactive<Record<CliKind, boolean>>({ pi: false, codebuddy: false })
+const modelsHint = ref('')
+
+function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt: string }>> {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
+  } catch {
+    return {}
+  }
+}
+
+function applyStored() {
+  const stored = readStored()
+  for (const cli of CLIS) {
+    const entry = stored[cli]
+    if (entry?.list?.length) {
+      modelLists[cli] = entry.list
+      fetchedAt[cli] = entry.fetchedAt
+    }
+  }
+  updateHint()
+}
+
+function persistStored(cli: CliKind) {
+  const stored = readStored()
+  stored[cli] = { list: modelLists[cli], fetchedAt: fetchedAt[cli] }
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
+  } catch {
+    // localStorage 不可用（隐私模式等）就不持久化，本次会话内仍可用。
+  }
+}
+
+async function refreshModels(role: 'pm' | 'dev') {
+  const cli = role === 'pm' ? pm.cli : dev.cli
+  if (refreshing[cli]) return
+  refreshing[cli] = true
+  modelsHint.value = `正在获取 ${cli === 'pi' ? 'Pi' : 'CodeBuddy'} 的可用模型列表…`
+  try {
+    // refresh=true：跳过服务端缓存，真正重新执行 CLI 命令
+    const list = await api.listModels(cli, true)
+    modelLists[cli] = list
+    fetchedAt[cli] = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    persistStored(cli)
+    modelsHint.value = `已刷新${role === 'pm' ? ' PM' : ' 开发'}（${cli}）的模型列表：共 ${list.length} 个。`
+  } catch (err) {
+    modelsHint.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入模型标识）`
+  } finally {
+    refreshing[cli] = false
+  }
+}
+
+function updateHint() {
+  const missing = CLIS.filter((cli) => modelLists[cli].length === 0)
+  if (missing.length === CLIS.length) {
+    modelsHint.value = '模型列表尚未获取：点击模型框右侧的 ↻ 按钮获取可用列表，也可直接手动输入。'
+    return
+  }
+  const parts = CLIS.filter((cli) => fetchedAt[cli]).map((cli) => `${cli} ${fetchedAt[cli]}`)
+  modelsHint.value = parts.length
+    ? `模型列表上次获取：${parts.join('，')}；点击 ↻ 可重新获取。`
+    : ''
+}
+
+const CLI_OPTIONS: Array<{ value: CliKind; label: string }> = [
+  { value: 'pi', label: 'Pi' },
+  { value: 'codebuddy', label: 'CodeBuddy' },
+]
+
+const PM_HINTS: Record<CliKind, string> = {
+  pi: 'PM 使用 Pi：固定会话 ID，全程记得讨论与文档上下文。',
+  codebuddy: 'PM 使用 CodeBuddy：首次对话建立会话，之后自动续聊保持记忆。',
+}
+
+const DEV_HINTS: Record<CliKind, string> = {
+  pi: '开发使用 Pi：每个需求一个固定会话，打回返修自动续聊。',
+  codebuddy: '开发使用 CodeBuddy：打回后在原会话续修，报告与检查联动不变。',
+}
+
+function hint(role: 'pm' | 'dev'): string {
+  return role === 'pm' ? PM_HINTS[pm.cli] : DEV_HINTS[dev.cli]
+}
+
+function fill(target: RoleForm, source: AgentSettings) {
+  target.cli = source.cli === 'codebuddy' ? 'codebuddy' : 'pi'
+  target.model = source.model?.trim() ?? ''
+  target.timeoutMinutes = source.timeoutMinutes && source.timeoutMinutes > 0 ? source.timeoutMinutes : 0
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const config = await api.getConfig()
+    fill(pm, config.pm)
+    fill(dev, config.dev)
+    configPath.value = config.path
+    applyStored()
+  } catch (err) {
+    error.value = (err as Error).message
+  } finally {
+    loading.value = false
+  }
+}
+
+const modelInvalid = computed(() => pm.model.trim().length > 200 || dev.model.trim().length > 200)
+
+const timeoutInvalid = computed(() => {
+  return (
+    !Number.isFinite(pm.timeoutMinutes) ||
+    pm.timeoutMinutes < 1 ||
+    !Number.isFinite(dev.timeoutMinutes) ||
+    dev.timeoutMinutes < 1
+  )
+})
+
+async function save() {
+  if (modelInvalid.value) {
+    error.value = '模型标识过长（上限 200 字符）'
+    return
+  }
+  if (timeoutInvalid.value) {
+    error.value = '单次超时至少为 1 分钟'
+    return
+  }
+  saving.value = true
+  error.value = ''
+  try {
+    const config = await api.saveConfig({
+      pm: {
+        cli: pm.cli,
+        model: pm.model.trim() || null,
+        timeoutMinutes: Math.round(pm.timeoutMinutes),
+      },
+      dev: {
+        cli: dev.cli,
+        model: dev.model.trim() || null,
+        timeoutMinutes: Math.round(dev.timeoutMinutes),
+      },
+    })
+    emit('saved', config)
+    emit('close')
+  } catch (err) {
+    error.value = (err as Error).message
+  } finally {
+    saving.value = false
+  }
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') emit('close')
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  void load()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <div class="modal-mask settings-mask" @click.self="emit('close')">
+    <div class="settings-modal">
+      <header class="settings-head">
+        <div>
+          <h3>调度设置</h3>
+          <p>PM 与开发可以使用任意 CLI 组合；保存后对新任务、新阶段生效。</p>
+        </div>
+        <button type="button" class="settings-close" aria-label="关闭" @click="emit('close')">
+          ×
+        </button>
+      </header>
+
+      <div v-if="loading" class="settings-loading">正在读取配置…</div>
+
+      <template v-else>
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <span class="settings-badge pm">PM</span>
+            <span class="settings-role">项目经理</span>
+          </div>
+          <div class="settings-row">
+            <label>
+              <span class="settings-label">CLI 类型</span>
+              <select v-model="pm.cli">
+                <option v-for="option in CLI_OPTIONS" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+            <label class="settings-model-col">
+              <span class="settings-label">模型</span>
+              <ModelCombobox
+                v-model="pm.model"
+                :options="modelLists[pm.cli]"
+                :loading="refreshing[pm.cli]"
+                placeholder="留空使用 CLI 默认模型"
+                @refresh="refreshModels('pm')"
+              />
+            </label>
+            <label class="settings-narrow">
+              <span class="settings-label">单次超时（分钟）</span>
+              <input v-model.number="pm.timeoutMinutes" type="number" min="1" max="1440" />
+            </label>
+          </div>
+          <p class="settings-hint">{{ hint('pm') }}</p>
+        </section>
+
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <span class="settings-badge dev">DEV</span>
+            <span class="settings-role">开发</span>
+          </div>
+          <div class="settings-row">
+            <label>
+              <span class="settings-label">CLI 类型</span>
+              <select v-model="dev.cli">
+                <option v-for="option in CLI_OPTIONS" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+            <label class="settings-model-col">
+              <span class="settings-label">模型</span>
+              <ModelCombobox
+                v-model="dev.model"
+                :options="modelLists[dev.cli]"
+                :loading="refreshing[dev.cli]"
+                placeholder="留空使用 CLI 默认模型"
+                @refresh="refreshModels('dev')"
+              />
+            </label>
+            <label class="settings-narrow">
+              <span class="settings-label">单次超时（分钟）</span>
+              <input v-model.number="dev.timeoutMinutes" type="number" min="1" max="1440" />
+            </label>
+          </div>
+          <p class="settings-hint">{{ hint('dev') }}</p>
+        </section>
+
+        <p class="settings-path" :title="configPath">配置文件：{{ configPath }}</p>
+        <p v-if="modelsHint" class="settings-models-hint">{{ modelsHint }}</p>
+      </template>
+
+      <p v-if="error" class="settings-error">{{ error }}</p>
+
+      <footer class="settings-actions">
+        <button type="button" class="btn ghost" :disabled="saving" @click="emit('close')">
+          取消
+        </button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="saving || loading"
+          @click="save"
+        >
+          {{ saving ? '保存中…' : '保存' }}
+        </button>
+      </footer>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.settings-mask {
+  animation: fade-in 0.15s ease;
+}
+
+.settings-modal {
+  width: min(640px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 20px;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+  animation: rise-in 0.15s ease;
+}
+
+.settings-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.settings-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.settings-head p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted-fg);
+  line-height: 1.5;
+}
+
+.settings-close {
+  flex: none;
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 18px;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.settings-close:hover {
+  background: #f1f5f9;
+  color: var(--fg);
+}
+
+.settings-loading {
+  padding: 24px 0;
+  text-align: center;
+  color: var(--muted-fg);
+  font-size: 13px;
+}
+
+.settings-group {
+  margin-bottom: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fbfdff;
+}
+
+.settings-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.settings-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.settings-badge.pm {
+  background: var(--accent-soft);
+  color: #075985;
+}
+
+.settings-badge.dev {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.settings-role {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.settings-row label {
+  display: flex;
+  flex: 1 1 160px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.settings-row label.settings-narrow {
+  flex: 0 1 130px;
+}
+
+/* 模型列加宽：完整展示较长的模型 ID（下拉也以此列定位） */
+.settings-row label.settings-model-col {
+  flex: 2 1 220px;
+}
+
+.settings-label {
+  font-size: 11.5px;
+  color: var(--muted-fg);
+}
+
+.settings-row select,
+.settings-row input {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  font-size: 13px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-row select:focus,
+.settings-row input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(3, 105, 161, 0.12);
+  outline: none;
+}
+
+.settings-row input[type='number'] {
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-hint {
+  margin: 10px 0 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: #075985;
+  font-size: 11.5px;
+  line-height: 1.5;
+  animation: fade-in 0.2s ease;
+}
+
+.settings-path {
+  margin: 0 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #94a3b8;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.settings-models-hint {
+  margin: 0 0 4px;
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.settings-error {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: #991b1b;
+  font-size: 12px;
+  animation: fade-in 0.2s ease;
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+</style>

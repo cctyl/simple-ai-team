@@ -11,7 +11,7 @@ Pi 当项目经理，CodeBuddy 当开发，调度器负责传话、判状态、�
 
 1. **agent 之间不直接通讯**，一切经调度器转发。
 2. **对话会遗忘，文件才是事实**：所有结论落盘成文件，调度器只认文件。
-3. **记忆靠会话 ID**：PM 全程同一个 `--session-id`；开发首次调用记下 `session_id`，打回时 `--resume` 续聊。
+3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy）是两个独立维度，可任意组合（Pi+Pi、CodeBuddy+CodeBuddy 都行）。会话策略跟 CLI 走：pi 用固定 `--session-id`（存在则续、不存在则建）；codebuddy 首次调用记下 `session_id`，之后 `--resume` 续聊。
 
 ```
 你 ──命令──> ai-team 调度器 ──spawn──> Pi（PM）
@@ -164,6 +164,7 @@ npm run dev
 - **左侧**：会话列表（每个会话 = 一个任务），可新建、切换、重命名；状态点表示进行中/待你操作/已暂停/已完成。
 - **中间**：状态条（当前谁在干活、处于讨论/文档/开发/复审/验收哪一步、打回次数）+ 与 PM 的聊天窗口 + 操作按钮。
 - **右侧**：动态流水（读文件、写文件、跑命令）、文件面板（文档、代码、报告、时间线）实时预览。
+- **顶栏**：「⚙ 设置」弹层可在线修改 PM 与开发的 CLI 类型（pi / codebuddy）、模型与单次超时；模型输入框带候选下拉（点 ↻ 按需从 CLI 获取并存储在浏览器本地，也可手动输入），保存后对新任务、新阶段生效。
 
 ### 操作约定
 
@@ -179,6 +180,8 @@ npm run dev
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
+| GET/PUT | `/api/config` | 读取 / 保存调度设置（PM 与开发的 CLI 类型、模型、超时），保存后热加载 |
+| GET | `/api/models?cli=pi\|codebuddy` | 列出该 CLI 的可用模型（pi 走 `--list-models`，codebuddy 从 `--help` 提取），带 10 分钟缓存；`&refresh=true` 跳过缓存重新执行命令。前端不做自动拉取，由设置面板的 ↻ 按钮按需获取并存 localStorage |
 | GET | `/api/tasks` | 会话列表 |
 | POST | `/api/tasks` | 新建会话 |
 | PATCH | `/api/tasks/{id}` | 重命名 |
@@ -222,6 +225,7 @@ npm run dev
 | 字段 | 作用 |
 |---|---|
 | `workspaceRoot` | 任务根目录，相对配置文件所在目录解析 |
+| `pm.cli` / `dev.cli` | CLI 类型：`pi` 或 `codebuddy`。省略时从 `command` 首参数推断，再兜底角色默认值（PM=pi、开发=codebuddy）。四种组合都支持，会话策略跟 CLI 走 |
 | `pm.command` / `dev.command` | 启动命令，可写字符串（`"pi"`）或数组（`["node", "C:/.../bin/codebuddy"]`） |
 | `pm.model` / `dev.model` | 每次调用显式传 `--model`，留空则用 CLI 自己的默认模型 |
 | `timeoutMinutes` | 单次调用超时，超时杀进程树并暂停 |
@@ -230,6 +234,8 @@ npm run dev
 | `artifactRetry` | 文档不合格时的补齐重试次数 |
 
 命令行还能临时覆盖：`--config 另一个配置.json --workspace D:\其他目录 --max-reject 3`。
+
+Web 界面顶栏的「⚙ 设置」面板可以在线修改 PM/开发的 CLI 类型、模型与超时：走 `GET/PUT /api/config`，保存前校验（非法 CLI 类型、空模型串会被拒绝且不落盘），tmp+rename 原子写回 `config.json` 并热加载进内存；执行中的操作持旧快照，新任务/新阶段即用新配置。
 
 ## 7. 判断规则（为什么它不会"听 AI 说自己做完了"）
 

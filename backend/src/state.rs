@@ -305,6 +305,14 @@ impl TaskState {
         self.sync_project();
     }
 
+    /// PM 会话是否已真实建立。
+    ///
+    /// pi 固定 ID 模式下 `pm_session_id` 始终是 `<task-id>-pm`，`--session-id`
+    /// 既建立也续聊；codebuddy 模式下首次调用前是占位 ID，不能 `--resume`。
+    pub fn pm_session_established(&self) -> bool {
+        self.pm_session_id != format!("{}-pm", self.task_id)
+    }
+
     /// 由工作区在创建新任务后设置实际文档目录；旧任务保持 `docs/`。
     pub fn set_docs_dir(&mut self, docs_dir: impl Into<String>) {
         let docs_dir = docs_dir.into();

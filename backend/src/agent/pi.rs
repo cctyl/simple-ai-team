@@ -1,23 +1,26 @@
-//! Pi（项目经理）的参数构造与 JSON 事件解析。
+//! Pi CLI 的参数构造与 JSON 事件解析。
 
 use super::{
-    AgentCommandPlan, AgentKind, RunAccumulator, command, extract_content_text, json_str,
+    AgentCommandPlan, RunAccumulator, Session, command, extract_content_text, json_str,
     summarize_tool_input,
 };
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, CliKind};
 use crate::protocol::{one_line, truncate};
 use anyhow::Result;
 use serde_json::Value;
 
-/// `pi --mode json --session-id <id> --model <model>`，提示词走 stdin。
-pub fn plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandPlan> {
-    let resolved = command::resolve(cfg, AgentKind::Pm)?;
-    let mut args: Vec<String> = vec![
-        "--mode".to_string(),
-        "json".to_string(),
-        "--session-id".to_string(),
-        session_id.to_string(),
-    ];
+/// `pi --mode json [--session-id <id>] [--model <model>]`，提示词走 stdin。
+/// pi 的 `--session-id` 既是建立也是续聊：首次与打回复修传同一个固定 ID 即可。
+pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan> {
+    let resolved = command::resolve(cfg, cfg.cli_kind(CliKind::Pi))?;
+    let mut args: Vec<String> = vec!["--mode".to_string(), "json".to_string()];
+    if let Session::Resume(id) = session {
+        let id = id.trim();
+        if !id.is_empty() {
+            args.push("--session-id".to_string());
+            args.push(id.to_string());
+        }
+    }
     if let Some(model) = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".to_string());
         args.push(model.to_string());

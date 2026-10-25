@@ -1,29 +1,18 @@
-//! CodeBuddy（开发）的参数构造与 stream-json 事件解析。
+//! CodeBuddy CLI 的参数构造与 stream-json 事件解析。
 
 use super::{
-    AgentCommandPlan, AgentKind, RunAccumulator, command, extract_content_text, json_str,
+    AgentCommandPlan, RunAccumulator, Session, command, extract_content_text, json_str,
     summarize_tool_input,
 };
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, CliKind};
 use crate::protocol::one_line;
 use anyhow::Result;
 use serde_json::Value;
 
-/// 开发会话的接续方式。
-#[derive(Debug, Clone, Copy)]
-pub enum DevSession<'a> {
-    /// 首次实现：开一个新会话
-    New,
-    /// 打回修复：在指定会话上续聊
-    Resume(&'a str),
-    /// 拿不到会话 ID 时的兜底：继续当前目录最近一次会话
-    ContinueLatest,
-}
-
 /// `codebuddy -p -y --permission-mode bypassPermissions --output-format stream-json`。
-/// 打回修复时追加 `--resume <session_id>`；提示词一律走 stdin。
-pub fn plan(cfg: &AgentConfig, session: DevSession<'_>) -> Result<AgentCommandPlan> {
-    let resolved = command::resolve(cfg, AgentKind::Dev)?;
+/// 续聊时追加 `--resume <session_id>`（拿不到 ID 兜底 `--continue`）；提示词一律走 stdin。
+pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan> {
+    let resolved = command::resolve(cfg, cfg.cli_kind(CliKind::Codebuddy))?;
     let mut args: Vec<String> = vec![
         "-p".to_string(),
         "-y".to_string(),
@@ -33,14 +22,14 @@ pub fn plan(cfg: &AgentConfig, session: DevSession<'_>) -> Result<AgentCommandPl
         "stream-json".to_string(),
     ];
     match session {
-        DevSession::New => {}
-        DevSession::Resume(id) => {
-            if let Some(id) = Some(id).map(str::trim).filter(|id| !id.is_empty()) {
+        Session::New => {}
+        Session::Resume(id) => {
+            if let Some(id) = Some(*id).map(str::trim).filter(|id| !id.is_empty()) {
                 args.push("--resume".to_string());
                 args.push(id.to_string());
             }
         }
-        DevSession::ContinueLatest => args.push("--continue".to_string()),
+        Session::ContinueLatest => args.push("--continue".to_string()),
     }
     if let Some(model) = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".to_string());

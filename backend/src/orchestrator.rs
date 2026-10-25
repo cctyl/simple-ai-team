@@ -3,10 +3,11 @@
 //! `run()` 保留第一期的 CLI 一条命令闭环；`Runner` 把各阶段拆成可单独调用的方法，
 //! 供 Web 服务按用户操作逐步推进。
 
-use crate::agent::codebuddy::DevSession;
-use crate::agent::{self, AgentInvocation, AgentKind, AgentRunResult};
+use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
 use crate::chat::{self, ChatMessage};
-use crate::config::{DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig};
+use crate::config::{
+    DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, CliKind, LoadedConfig,
+};
 use crate::protocol::{self, CheckVerdict};
 use crate::prompts;
 use crate::state::{
@@ -51,7 +52,9 @@ pub async fn run(
     reporter.info(&format!("标题：{title}"));
     reporter.info(&format!("任务目录：{}", ws.root.display()));
     reporter.info(&format!(
-        "模型：PM={}，开发={}；打回上限={}",
+        "Agent：PM={}，开发={}；模型：PM={}，开发={}；打回上限={}",
+        loaded.config.pm.cli_kind(CliKind::Pi).label(),
+        loaded.config.dev.cli_kind(CliKind::Codebuddy).label(),
         model_label(loaded.config.pm.model.as_deref()),
         model_label(loaded.config.dev.model.as_deref()),
         max_reject.unwrap_or(loaded.config.max_reject_count)
@@ -249,10 +252,43 @@ impl Runner {
         Ok(())
     }
 
-    async fn run_pm(&self, stage: &str, prompt: String) -> Result<AgentRunResult> {
-        let plan = agent::pi::plan(&self.cfg.config.pm, &self.state.pm_session_id)?;
+    /// PM 使用的 CLI 类型：显式 `cli` 配置 > command 推断 > pi。
+    fn pm_cli(&self) -> CliKind {
+        self.cfg.config.pm.cli_kind(CliKind::Pi)
+    }
+
+    /// 开发使用的 CLI 类型：显式 `cli` 配置 > command 推断 > codebuddy。
+    fn dev_cli(&self) -> CliKind {
+        self.cfg.config.dev.cli_kind(CliKind::Codebuddy)
+    }
+
+    /// 按角色与 CLI 类型组合出 PM 的启动计划与会话策略。
+    ///
+    /// - PM+pi：沿用固定会话 ID（`<task-id>-pm`），`--session-id` 既建立也续聊；
+    /// - PM+codebuddy：首次新会话，从事件流抓到的 ID 由 `run_pm` 回写台账，后续 `--resume`。
+    fn pm_plan(&self, cli: CliKind) -> Result<AgentCommandPlan> {
+        let session = match cli {
+            CliKind::Pi => Session::Resume(self.state.pm_session_id.as_str()),
+            CliKind::Codebuddy => {
+                if self.state.pm_session_established() {
+                    Session::Resume(self.state.pm_session_id.as_str())
+                } else {
+                    Session::New
+                }
+            }
+        };
+        match cli {
+            CliKind::Pi => agent::pi::plan(&self.cfg.config.pm, &session),
+            CliKind::Codebuddy => agent::codebuddy::plan(&self.cfg.config.pm, &session),
+        }
+    }
+
+    async fn run_pm(&mut self, stage: &str, prompt: String) -> Result<AgentRunResult> {
+        let cli = self.pm_cli();
+        let plan = self.pm_plan(cli)?;
         let invocation = AgentInvocation {
             kind: AgentKind::Pm,
+            cli,
             stage: stage.to_string(),
             prompt,
             cwd: self.ws.root.clone(),
@@ -263,18 +299,58 @@ impl Runner {
                 .pm
                 .timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES),
         };
-        agent::run(invocation, plan, &self.reporter).await
+        let result = agent::run(invocation, plan, &self.reporter).await?;
+        // PM 换用 codebuddy 时会话 ID 来自事件流：首次抓到后立即落盘，保证后续续聊。
+        if cli == CliKind::Codebuddy {
+            if let Some(id) = result.session_id.clone() {
+                if self.state.pm_session_id != id {
+                    self.state.pm_session_id = id.clone();
+                    self.save()?;
+                    self.reporter.info(&format!("PM 会话 ID 已记录：{id}"));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// 按角色与 CLI 类型组合出开发的启动计划与会话策略。
+    ///
+    /// - Dev+codebuddy：沿用现有逻辑（New → 抓 ID → 打回 --resume，兜底 --continue）；
+    /// - Dev+pi：每个迭代一个确定性会话 ID（`<task-id>-<REQ>-dev`），打回复修传同一 ID 即续聊。
+    fn dev_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
+        let cli = self.dev_cli();
+        match cli {
+            CliKind::Codebuddy => agent::codebuddy::plan(&self.cfg.config.dev, &session),
+            CliKind::Pi => {
+                let id = match &session {
+                    Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
+                    _ => match self.state.dev_session_id.clone() {
+                        Some(id) if !id.trim().is_empty() => id,
+                        _ => {
+                            let iteration = self.ws.active_iteration_id().to_string();
+                            let id = format!("{}-{iteration}-dev", self.state.task_id);
+                            self.state.set_dev_session(Some(id.clone()));
+                            self.reporter.info(&format!("开发 pi 会话 ID：{id}"));
+                            id
+                        }
+                    },
+                };
+                agent::pi::plan(&self.cfg.config.dev, &Session::Resume(&id))
+            }
+        }
     }
 
     async fn run_dev(
-        &self,
+        &mut self,
         stage: &str,
         prompt: String,
-        session: DevSession<'_>,
+        session: Session<'_>,
     ) -> Result<AgentRunResult> {
-        let plan = agent::codebuddy::plan(&self.cfg.config.dev, session)?;
+        let cli = self.dev_cli();
+        let plan = self.dev_plan(session)?;
         let invocation = AgentInvocation {
             kind: AgentKind::Dev,
+            cli,
             stage: stage.to_string(),
             prompt,
             cwd: self.ws.root.clone(),
@@ -623,7 +699,7 @@ impl Runner {
                 ("REGRESSION", &self.ws.regression_context()),
             ],
         );
-        let result = match self.run_dev("dev-1", prompt, DevSession::New).await {
+        let result = match self.run_dev("dev-1", prompt, Session::New).await {
             Ok(result) => result,
             Err(err) => {
                 self.pause(format!("调用开发失败：{err:#}"))?;
@@ -869,9 +945,10 @@ impl Runner {
             ],
         );
 
-        let session = match self.state.dev_session_id.as_deref() {
-            Some(id) => DevSession::Resume(id),
-            None => DevSession::ContinueLatest,
+        let dev_session = self.state.dev_session_id.clone();
+        let session = match dev_session {
+            Some(ref id) if !id.trim().is_empty() => Session::Resume(id.as_str()),
+            _ => Session::ContinueLatest,
         };
         let fix_result = match self
             .run_dev(&format!("fix-{reject_no}"), fix_prompt, session)

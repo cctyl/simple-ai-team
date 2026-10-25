@@ -1,7 +1,7 @@
 //! 环境自检：不消耗模型额度，只验证命令能否启动、目录能否写。
 
 use crate::agent::{AgentKind, command};
-use crate::config::{AgentConfig, LoadedConfig};
+use crate::config::{AgentConfig, CliKind, LoadedConfig};
 use crate::timeline::Reporter;
 use anyhow::Result;
 use std::path::Path;
@@ -22,12 +22,23 @@ pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
     let mut all_ok = true;
 
     let agents = [
-        (AgentKind::Pm, "PM（Pi）", &loaded.config.pm),
-        (AgentKind::Dev, "开发（CodeBuddy）", &loaded.config.dev),
+        (
+            AgentKind::Pm,
+            loaded.config.pm.cli_kind(CliKind::Pi),
+            "PM",
+            &loaded.config.pm,
+        ),
+        (
+            AgentKind::Dev,
+            loaded.config.dev.cli_kind(CliKind::Codebuddy),
+            "开发",
+            &loaded.config.dev,
+        ),
     ];
 
-    for (kind, name, cfg) in agents {
-        all_ok &= check_agent(&reporter, kind, name, cfg).await;
+    for (kind, cli, role, cfg) in agents {
+        let name = format!("{role}（{}）", cli.label());
+        all_ok &= check_agent(&reporter, kind, cli, &name, cfg).await;
     }
 
     reporter.stage("工作区检查");
@@ -64,6 +75,7 @@ pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
 async fn check_agent(
     reporter: &Reporter,
     kind: AgentKind,
+    cli: CliKind,
     name: &str,
     cfg: &AgentConfig,
 ) -> bool {
@@ -84,7 +96,7 @@ async fn check_agent(
         })
     ));
 
-    let resolved = match command::resolve(cfg, kind) {
+    let resolved = match command::resolve(cfg, cli) {
         Ok(resolved) => resolved,
         Err(err) => {
             reporter.error(&format!("{name} 不可用：{err}"));

@@ -1,14 +1,16 @@
 {
   "workspaceRoot": "../workspace",
   "pm": {
-    "command": "pi",
-    "model": "shangtang/glm-5.2",
+    "cli": "pi",
+    "command": null,
+    "model": "shangtang/deepseek-v4-flash",
     "timeoutMinutes": 20,
     "extraArgs": []
   },
   "dev": {
-    "command": "codebuddy",
-    "model": "deepseek-v4.1-flash",
+    "cli": "codebuddy",
+    "command": null,
+    "model": "hy3",
     "timeoutMinutes": 60,
     "extraArgs": []
   },

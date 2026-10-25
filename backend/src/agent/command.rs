@@ -1,7 +1,6 @@
 //! 可执行文件解析：PATH 扫描、npm 全局 shim 的 node 直连、.cmd 包装兜底。
 
-use super::AgentKind;
-use crate::config::{AgentConfig, CommandSpec};
+use crate::config::{AgentConfig, CliKind, CommandSpec};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -25,18 +24,19 @@ impl ResolvedCommand {
     }
 }
 
-/// 解析某个角色的启动命令。
-pub fn resolve(agent: &AgentConfig, kind: AgentKind) -> Result<ResolvedCommand> {
+/// 解析某个角色的启动命令。`cli` 决定默认程序名与 npm 全局回退目标，
+/// 与角色（PM/开发）无关——任意角色都可以配置任意 CLI。
+pub fn resolve(agent: &AgentConfig, cli: CliKind) -> Result<ResolvedCommand> {
     let spec = agent
         .command
         .clone()
-        .unwrap_or_else(|| CommandSpec::Single(default_program(kind).to_string()));
+        .unwrap_or_else(|| CommandSpec::Single(cli.default_program().to_string()));
     let parts = spec.parts();
     let Some(head) = parts.first().map(|s| s.trim().to_string()) else {
-        bail!("{} 的启动命令为空", kind.label());
+        bail!("{} 的启动命令为空", cli.label());
     };
     if head.is_empty() {
-        bail!("{} 的启动命令为空", kind.label());
+        bail!("{} 的启动命令为空", cli.label());
     }
     let prefix: Vec<String> = parts[1..].to_vec();
 
@@ -44,7 +44,7 @@ pub fn resolve(agent: &AgentConfig, kind: AgentKind) -> Result<ResolvedCommand> 
     if looks_like_path(&head) {
         let path = PathBuf::from(&head);
         if !path.is_file() {
-            bail!("{} 的启动命令不存在：{}", kind.label(), path.display());
+            bail!("{} 的启动命令不存在：{}", cli.label(), path.display());
         }
         return Ok(build_from_found(path, prefix, false));
     }
@@ -56,39 +56,17 @@ pub fn resolve(agent: &AgentConfig, kind: AgentKind) -> Result<ResolvedCommand> 
 
     // 3) npm 全局目录回退。只在用默认程序名时启用，避免用户自定义的命令
     //    因为找不到而被悄悄替换成 codebuddy/pi。
-    let is_default_program = head.eq_ignore_ascii_case(default_program(kind));
-    if is_default_program && kind == AgentKind::Dev {
-        if let Some(resolved) = npm_fallback(
-            "codebuddy",
-            &["codebuddy", "cbc"],
-            &["@tencent-ai/codebuddy-code"],
-            &prefix,
-        ) {
-            return Ok(resolved);
-        }
-    }
-    if is_default_program && kind == AgentKind::Pm {
-        if let Some(resolved) = npm_fallback(
-            "pi",
-            &["pi"],
-            &["@earendil-works/pi-coding-agent"],
-            &prefix,
-        ) {
+    if head.eq_ignore_ascii_case(cli.default_program()) {
+        let (bin_names, packages) = cli.npm_fallback();
+        if let Some(resolved) = npm_fallback(cli.default_program(), bin_names, packages, &prefix) {
             return Ok(resolved);
         }
     }
 
     bail!(
         "找不到可执行命令 `{head}`（{}）。请确认已安装并加入 PATH，或在配置文件里把 command 写成绝对路径 / 数组形式（如 [\"node\", \"C:/.../bin/codebuddy\"]）。",
-        kind.label()
+        cli.label()
     )
-}
-
-fn default_program(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Pm => "pi",
-        AgentKind::Dev => "codebuddy",
-    }
 }
 
 fn looks_like_path(value: &str) -> bool {
