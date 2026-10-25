@@ -170,6 +170,45 @@ impl TaskWorkspace {
         Ok(dir)
     }
 
+    /// 已验收的历史需求 AC，作为当前 REQ 的回归清单。
+    /// 只列出已交付/已验收的旧迭代，不把当前需求混进去。
+    pub fn regression_context(&self) -> String {
+        let Ok(state) = TaskState::load(&self.state_path()) else {
+            return "无历史需求。".to_string();
+        };
+        let active_id = state.project.active_iteration_id.as_deref();
+        let mut lines = Vec::new();
+        for iteration in &state.project.iterations {
+            if Some(iteration.id.as_str()) == active_id {
+                continue;
+            }
+            if !matches!(
+                iteration.status,
+                crate::state::StageStatus::Accepted | crate::state::StageStatus::Delivered
+            ) {
+                continue;
+            }
+            let docs_dir = if iteration.docs_dir.is_empty() {
+                "docs".to_string()
+            } else {
+                iteration.docs_dir.clone()
+            };
+            let acceptance = self.root.join(&docs_dir).join("ACCEPTANCE.md");
+            if !acceptance.is_file() {
+                continue;
+            }
+            lines.push(format!(
+                "- {}「{}」：`{docs_dir}/ACCEPTANCE.md`",
+                iteration.id, iteration.title
+            ));
+        }
+        if lines.is_empty() {
+            "无历史需求。".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+
     /// 读取最近的动作时间线，给“开发中在线问答”提供当前进度。
     pub fn recent_timeline(&self, max_lines: usize) -> String {
         let path = self.logs_dir().join("timeline.md");
@@ -546,6 +585,38 @@ mod tests {
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
         assert_eq!(ws.docs_relative(), "docs/iterations/REQ-001");
         assert!(ws.docs_dir().is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn regression_context_lists_only_previous_accepted_iterations() {
+        let base = std::env::temp_dir().join(format!("ai-team-regression-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(ws.acceptance_doc(), "- AC-1：旧功能").unwrap();
+
+        let mut state = TaskState::new(&ws.task_id, "第一需求", 5);
+        state.set_docs_dir(ws.docs_relative());
+        state.transition(crate::state::StageStatus::Accepted, "验收通过");
+        state.save(&ws.state_path()).unwrap();
+
+        ws.create_iteration_dir("REQ-002").unwrap();
+        state.begin_iteration(
+            "第二需求",
+            crate::state::IterationKind::Feature,
+            "docs/iterations/REQ-002",
+        );
+        state.save(&ws.state_path()).unwrap();
+        std::fs::write(
+            ws.root.join("docs/iterations/REQ-002/ACCEPTANCE.md"),
+            "- AC-1：新功能",
+        )
+        .unwrap();
+
+        let context = ws.regression_context();
+        assert!(context.contains("REQ-001"));
+        assert!(context.contains("REQ-001/ACCEPTANCE.md") || context.contains("REQ-001/"));
+        assert!(!context.contains("REQ-002"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

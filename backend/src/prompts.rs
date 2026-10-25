@@ -15,3 +15,36 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_and_review_prompts_include_regression_context() {
+        let regression = "- REQ-001「计数器」：`docs/iterations/REQ-001/ACCEPTANCE.md`";
+        let dev = render(
+            DEV_IMPLEMENT,
+            &[
+                ("TASK_DIR", "task"),
+                ("DOCS_DIR", "docs/iterations/REQ-002"),
+                ("REGRESSION", regression),
+            ],
+        );
+        assert!(dev.contains("REQ-001/ACCEPTANCE.md"));
+        assert!(!dev.contains("{{REGRESSION}}"));
+
+        let review = render(
+            PM_REVIEW,
+            &[
+                ("TASK_DIR", "task"),
+                ("DOCS_DIR", "docs/iterations/REQ-002"),
+                ("REGRESSION", regression),
+                ("REVIEW_NO", "1"),
+            ],
+        );
+        assert!(review.contains("回归检查"));
+        assert!(review.contains("REQ-001/ACCEPTANCE.md"));
+        assert!(!review.contains("{{REGRESSION}}"));
+    }
+}

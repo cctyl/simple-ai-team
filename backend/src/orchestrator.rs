@@ -623,6 +623,7 @@ impl Runner {
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("DOCS_DIR", &self.ws.docs_relative()),
+                ("REGRESSION", &self.ws.regression_context()),
             ],
         );
         let result = match self.run_dev("dev-1", prompt, DevSession::New).await {
@@ -721,6 +722,7 @@ impl Runner {
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("DOCS_DIR", &self.ws.docs_relative()),
+                ("REGRESSION", &self.ws.regression_context()),
                 ("REVIEW_NO", &round.to_string()),
             ],
         );
@@ -834,6 +836,7 @@ impl Runner {
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("DOCS_DIR", &self.ws.docs_relative()),
+                ("REGRESSION", &self.ws.regression_context()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &format!("report/REVIEW-{review_round}.md")),
             ],
