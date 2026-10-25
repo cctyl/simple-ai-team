@@ -98,11 +98,17 @@ fn report_outcome(state: &TaskState, workspace_root: &Path) -> Result<i32> {
             Ok(0)
         }
         StageStatus::Paused => {
-            println!("\n[已暂停] 任务 {} 停在「已暂停」，需要人工介入。", state.task_id);
+            println!(
+                "\n[已暂停] 任务 {} 停在「已暂停」，需要人工介入。",
+                state.task_id
+            );
             if let Some(reason) = &state.last_error {
                 println!("       原因：{reason}");
             }
-            println!("       任务目录：{}", workspace_root.join(&state.task_id).display());
+            println!(
+                "       任务目录：{}",
+                workspace_root.join(&state.task_id).display()
+            );
             println!("       查看详情：ai-team show {}", state.task_id);
             Ok(3)
         }
@@ -136,7 +142,9 @@ fn read_requirement(args: &cli::RunArgs) -> Result<String> {
         .read_to_string(&mut buffer)
         .context("读取标准输入失败")?;
     if buffer.trim().is_empty() {
-        bail!("没有收到需求内容。用法：ai-team run --requirement \"...\" 或 ai-team run --requirement-file 需求.md");
+        bail!(
+            "没有收到需求内容。用法：ai-team run --requirement \"...\" 或 ai-team run --requirement-file 需求.md"
+        );
     }
     Ok(buffer)
 }
@@ -205,11 +213,17 @@ fn show_task(workspace_root: &Path, task: Option<&str>, tail: usize) -> Result<(
             "  {} 检查报告 {}  {}",
             mark(path),
             index + 1,
-            path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
         );
     }
     let code = ws.code_summary();
-    println!("  code/  {} 个文件，{:.1} KB", code.files, code.bytes as f64 / 1024.0);
+    println!(
+        "  code/  {} 个文件，{:.1} KB",
+        code.files,
+        code.bytes as f64 / 1024.0
+    );
 
     if !state.history.is_empty() {
         println!("\n最近状态迁移：");

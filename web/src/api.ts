@@ -67,6 +67,7 @@ export interface Task {
   iterationId?: string | null
   iterations: Iteration[]
   pendingChange?: ChangeProposal | null
+  suspendedChange?: ChangeProposal | null
   createdAt: string
   updatedAt: string
   lastError?: string | null

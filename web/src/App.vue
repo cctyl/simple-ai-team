@@ -294,6 +294,7 @@ async function submitNewRequirement() {
   }
   const requirement = state.requirement.trim() || title
   state.saving = true
+  sending.value = true
   try {
     const task = await api.createIteration(currentId.value, {
       title,
@@ -312,12 +313,14 @@ async function submitNewRequirement() {
   } catch (error) {
     notify((error as Error).message)
   } finally {
+    sending.value = false
     if (newRequirementModal.value) newRequirementModal.value.saving = false
   }
 }
 
 async function confirmChange() {
   if (!currentId.value || !current.value?.pendingChange) return
+  sending.value = true
   try {
     const task = await api.confirmChange(currentId.value)
     current.value = task
@@ -330,6 +333,8 @@ async function confirmChange() {
     notify(`已按建议创建 ${task.iterationId}`)
   } catch (error) {
     notify((error as Error).message)
+  } finally {
+    sending.value = false
   }
 }
 

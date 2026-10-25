@@ -83,11 +83,7 @@ impl Reporter {
     }
 
     /// 带事件总线的 reporter：时间线同时推给 Web。
-    pub fn with_bus(
-        logs_dir: &Path,
-        task_id: &str,
-        bus: Arc<EventBus>,
-    ) -> Result<Arc<Self>> {
+    pub fn with_bus(logs_dir: &Path, task_id: &str, bus: Arc<EventBus>) -> Result<Arc<Self>> {
         Self::build(logs_dir, Some(task_id.to_string()), Some(bus))
     }
 
@@ -180,7 +176,10 @@ impl Reporter {
         let line = format!("\n━━━━━━ {title} ━━━━━━");
         self.console_line(&line);
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        self.record(&format!("\n## {title}\n\n"), &format!("\n[{now}] {title}\n"));
+        self.record(
+            &format!("\n## {title}\n\n"),
+            &format!("\n[{now}] {title}\n"),
+        );
         self.emit("stage", None, title);
     }
 
@@ -188,21 +187,30 @@ impl Reporter {
     pub fn info(&self, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[调度器] {msg}"));
-        self.record(&format!("- {now} [调度器] {msg}\n"), &format!("[{now}] [调度器] {msg}\n"));
+        self.record(
+            &format!("- {now} [调度器] {msg}\n"),
+            &format!("[{now}] [调度器] {msg}\n"),
+        );
         self.emit("info", None, msg);
     }
 
     pub fn warn(&self, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[警告] {msg}"));
-        self.record(&format!("- {now} [警告] {msg}\n"), &format!("[{now}] [警告] {msg}\n"));
+        self.record(
+            &format!("- {now} [警告] {msg}\n"),
+            &format!("[{now}] [警告] {msg}\n"),
+        );
         self.emit("warn", None, msg);
     }
 
     pub fn error(&self, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[错误] {msg}"));
-        self.record(&format!("- {now} [错误] {msg}\n"), &format!("[{now}] [错误] {msg}\n"));
+        self.record(
+            &format!("- {now} [错误] {msg}\n"),
+            &format!("[{now}] [错误] {msg}\n"),
+        );
         self.emit("error", None, msg);
     }
 
@@ -210,7 +218,10 @@ impl Reporter {
     pub fn action(&self, agent: &str, detail: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[{agent}] {detail}"));
-        self.record(&format!("- {now} [{agent}] {detail}\n"), &format!("[{now}] [{agent}] {detail}\n"));
+        self.record(
+            &format!("- {now} [{agent}] {detail}\n"),
+            &format!("[{now}] [{agent}] {detail}\n"),
+        );
         self.emit("action", Some(agent), detail);
     }
 }

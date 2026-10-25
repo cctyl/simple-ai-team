@@ -124,6 +124,16 @@ impl Default for IterationKind {
     }
 }
 
+impl IterationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Feature => "新需求",
+            Self::Module => "模块扩展",
+            Self::Refactor => "重构",
+        }
+    }
+}
+
 /// 交付后变更建议的类型。Patch/Ops 目前只记录建议，不自动执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +234,9 @@ pub struct TaskState {
     /// 已交付后，PM 对最近一条用户消息给出的变更建议；确认或忽略后清空。
     #[serde(default)]
     pub pending_change: Option<ChangeProposal>,
+    /// 当前 REQ 被打回时暂停的后续需求草稿；重新待验收后恢复为待确认建议。
+    #[serde(default)]
+    pub suspended_change: Option<ChangeProposal>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -263,6 +276,7 @@ impl TaskState {
                 iterations: vec![iteration],
             },
             pending_change: None,
+            suspended_change: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -363,8 +377,32 @@ impl TaskState {
         self.artifacts = Artifacts::default();
         self.last_error = None;
         self.pending_change = None;
+        self.suspended_change = None;
         self.transition(StageStatus::Chatting, format!("新建需求 {id}"));
         id
+    }
+
+    /// 当前 REQ 被打回时，把后续需求草稿从“可创建”改为“暂停”。
+    pub fn suspend_pending_change(&mut self) -> bool {
+        if let Some(proposal) = self.pending_change.take() {
+            self.suspended_change = Some(proposal);
+            self.updated_at = timestamp();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 当前 REQ 重新待验收时，恢复暂停的后续需求草稿。
+    pub fn resume_suspended_change(&mut self) -> bool {
+        if self.pending_change.is_none() {
+            if let Some(proposal) = self.suspended_change.take() {
+                self.pending_change = Some(proposal);
+                self.updated_at = timestamp();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn active_iteration(&self) -> Option<&Iteration> {
@@ -374,7 +412,10 @@ impl TaskState {
 
     pub fn active_iteration_mut(&mut self) -> Option<&mut Iteration> {
         let id = self.project.active_iteration_id.clone()?;
-        self.project.iterations.iter_mut().find(|iter| iter.id == id)
+        self.project
+            .iterations
+            .iter_mut()
+            .find(|iter| iter.id == id)
     }
 
     /// 把当前任务字段同步到活动迭代，兼容旧的单任务 state.json。
@@ -383,9 +424,12 @@ impl TaskState {
         self.project.title = self.title.clone();
         self.project.pm_session_id = self.pm_session_id.clone();
         let active_id = self.project.active_iteration_id.clone();
-        if let Some(iter) = self.project.iterations.iter_mut().find(|iter| {
-            Some(&iter.id) == active_id.as_ref()
-        }) {
+        if let Some(iter) = self
+            .project
+            .iterations
+            .iter_mut()
+            .find(|iter| Some(&iter.id) == active_id.as_ref())
+        {
             iter.title = self.title.clone();
             iter.status = self.status;
             iter.dev_session_id = self.dev_session_id.clone();
@@ -418,10 +462,14 @@ impl TaskState {
                 accepted_at: (self.status == StageStatus::Accepted).then(timestamp),
             });
         }
-        if self.project.active_iteration_id.as_ref().is_none_or(|id| {
-            !self.project.iterations.iter().any(|iter| &iter.id == id)
-        }) {
-            self.project.active_iteration_id = self.project.iterations.first().map(|iter| iter.id.clone());
+        if self
+            .project
+            .active_iteration_id
+            .as_ref()
+            .is_none_or(|id| !self.project.iterations.iter().any(|iter| &iter.id == id))
+        {
+            self.project.active_iteration_id =
+                self.project.iterations.first().map(|iter| iter.id.clone());
         }
     }
 
@@ -484,7 +532,10 @@ mod tests {
         .unwrap();
         let state = TaskState::load(&path).unwrap();
         assert_eq!(state.project.id, "task-old");
-        assert_eq!(state.project.active_iteration_id.as_deref(), Some("REQ-001"));
+        assert_eq!(
+            state.project.active_iteration_id.as_deref(),
+            Some("REQ-001")
+        );
         assert_eq!(state.project.iterations.len(), 1);
         let iteration = state.active_iteration().unwrap();
         assert_eq!(iteration.docs_dir, "docs");
@@ -512,7 +563,10 @@ mod tests {
             "docs/iterations/REQ-002",
         );
         assert_eq!(id, "REQ-002");
-        assert_eq!(state.project.active_iteration_id.as_deref(), Some("REQ-002"));
+        assert_eq!(
+            state.project.active_iteration_id.as_deref(),
+            Some("REQ-002")
+        );
         assert_eq!(state.status, StageStatus::Chatting);
         assert_eq!(state.project.iterations.len(), 2);
         assert_eq!(state.project.iterations[0].status, StageStatus::Accepted);
@@ -521,5 +575,27 @@ mod tests {
             state.project.iterations[1].docs_dir,
             "docs/iterations/REQ-002"
         );
+    }
+
+    #[test]
+    fn suspended_change_pauses_and_resumes() {
+        let mut state = TaskState::new("task-new", "新任务", 5);
+        state.pending_change = Some(ChangeProposal {
+            kind: ChangeKind::Feature,
+            title: "增加导出".to_string(),
+            reason: "新增 AC".to_string(),
+            requirement: "增加导出".to_string(),
+            created_at: timestamp(),
+        });
+
+        assert!(state.suspend_pending_change());
+        assert!(state.pending_change.is_none());
+        assert!(state.suspended_change.is_some());
+        assert!(!state.suspend_pending_change());
+
+        assert!(state.resume_suspended_change());
+        assert!(state.pending_change.is_some());
+        assert!(state.suspended_change.is_none());
+        assert!(!state.resume_suspended_change());
     }
 }

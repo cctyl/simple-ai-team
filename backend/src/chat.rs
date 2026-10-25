@@ -48,10 +48,8 @@ pub fn append(path: &Path, message: &ChatMessage) -> Result<()> {
 /// 取最近若干轮，拼成给 PM 的上下文。
 /// event 只用于页面展示，不进入模型上下文，避免系统动作被当成用户说过的话。
 pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {
-    let conversational: Vec<&ChatMessage> = messages
-        .iter()
-        .filter(|msg| msg.role != "event")
-        .collect();
+    let conversational: Vec<&ChatMessage> =
+        messages.iter().filter(|msg| msg.role != "event").collect();
     let start = conversational.len().saturating_sub(limit);
     conversational[start..]
         .iter()

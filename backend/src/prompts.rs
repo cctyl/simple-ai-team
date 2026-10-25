@@ -1,6 +1,7 @@
 //! 提示词模板：编译期内嵌，运行时只做占位符替换。
 
 pub const PM_CHAT: &str = include_str!("../prompts/pm_chat.md");
+pub const PM_KICKOFF: &str = include_str!("../prompts/pm_kickoff.md");
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
@@ -48,5 +49,21 @@ mod tests {
         assert!(review.contains("REQ-001/ACCEPTANCE.md"));
         assert!(review.contains("report/iterations/REQ-002/REVIEW-1.md"));
         assert!(!review.contains("{{REGRESSION}}"));
+
+        let kickoff = render(
+            PM_KICKOFF,
+            &[
+                ("TASK_DIR", "task"),
+                ("REQ_ID", "REQ-002"),
+                ("TITLE", "增加导出"),
+                ("KIND", "新需求"),
+                ("REQUIREMENT", "增加导出功能"),
+                ("HISTORY", "用户：增加导出"),
+            ],
+        );
+        assert!(kickoff.contains("REQ-002"));
+        assert!(kickoff.contains("增加导出功能"));
+        assert!(!kickoff.contains("{{REQ_ID}}"));
+        assert!(!kickoff.contains("{{REQUIREMENT}}"));
     }
 }

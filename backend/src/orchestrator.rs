@@ -6,13 +6,11 @@
 use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
 use crate::chat::{self, ChatMessage};
 use crate::config::{
-    DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, CliKind, LoadedConfig,
+    CliKind, DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig,
 };
-use crate::protocol::{self, CheckVerdict};
 use crate::prompts;
-use crate::state::{
-    ChangeKind, ChangeProposal, IterationKind, StageStatus, TaskState, timestamp,
-};
+use crate::protocol::{self, CheckVerdict};
+use crate::state::{ChangeKind, ChangeProposal, IterationKind, StageStatus, TaskState, timestamp};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
@@ -31,7 +29,9 @@ pub async fn run(
 ) -> Result<TaskState> {
     let requirement = requirement.trim().to_string();
     if requirement.is_empty() {
-        bail!("需求内容为空。请用 --requirement / --requirement-file 传入，或直接从标准输入粘贴需求。");
+        bail!(
+            "需求内容为空。请用 --requirement / --requirement-file 传入，或直接从标准输入粘贴需求。"
+        );
     }
 
     let title = title
@@ -78,16 +78,12 @@ pub async fn run(
 
     let mut runner = Runner::from_parts(loaded.clone(), ws, state, reporter);
 
-    runner
-        .generate_docs(None, StageStatus::DocsReady)
-        .await?;
+    runner.generate_docs(None, StageStatus::DocsReady).await?;
     if runner.state.status == StageStatus::Paused {
         return Ok(runner.state);
     }
 
-    runner
-        .dev_and_review(StageStatus::Delivered)
-        .await?;
+    runner.dev_and_review(StageStatus::Delivered).await?;
     if runner.state.status == StageStatus::Paused {
         return Ok(runner.state);
     }
@@ -104,7 +100,10 @@ pub async fn run(
 }
 
 fn model_label(model: Option<&str>) -> &str {
-    model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or("CLI 默认")
+    model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("CLI 默认")
 }
 
 /// 调试用：在检查报告末尾追加一个明确标注的模拟打回项，并让结论变成 FAIL。
@@ -153,11 +152,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn open(
-        cfg: &LoadedConfig,
-        ws: TaskWorkspace,
-        bus: Option<Arc<EventBus>>,
-    ) -> Result<Self> {
+    pub fn open(cfg: &LoadedConfig, ws: TaskWorkspace, bus: Option<Arc<EventBus>>) -> Result<Self> {
         let state = TaskState::load(&ws.state_path())?;
         let reporter = match bus {
             Some(bus) => Reporter::with_bus(&ws.logs_dir(), &ws.task_id, bus)?,
@@ -195,9 +190,7 @@ impl Runner {
         let iteration_id = self.state.next_iteration_id();
         let docs_dir = format!("docs/iterations/{iteration_id}");
         self.ws.create_iteration_dir(&iteration_id)?;
-        let iteration_id =
-            self.state
-                .begin_iteration(title, kind, docs_dir);
+        let iteration_id = self.state.begin_iteration(title, kind, docs_dir);
         self.save()?;
         self.ws.write_input(title, requirement)?;
 
@@ -205,15 +198,65 @@ impl Runner {
         let event = format!(
             "已创建 {iteration_id}「{title}」\n旧需求文档保持不变。需求已写入 input/REQUIREMENT.md，下一步：确认需求 → 生成文档。"
         );
-        if let Err(err) = chat::append(
-            &self.ws.chat_path(),
-            &ChatMessage::new("event", &event),
-        ) {
+        if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", &event)) {
             self.reporter
                 .warn(&format!("写入新需求事件到聊天记录失败：{err}"));
         }
         self.reporter.info(&format!("已创建新需求 {iteration_id}"));
         Ok(iteration_id)
+    }
+
+    /// 新 REQ 创建后让 PM 自动接话；失败不阻塞 REQ 创建，用户仍可手动继续。
+    pub async fn kickoff_iteration(&mut self, requirement: &str) {
+        if let Err(err) = self.kickoff_iteration_inner(requirement).await {
+            let message = format!("PM 开场讨论生成失败：{err:#}");
+            self.reporter.warn(&message);
+            let event = format!(
+                "{} 已创建，但 PM 开场讨论生成失败。\n你可以直接在聊天里补充问题，或确认需求后点「生成文档」。",
+                self.ws.active_iteration_id()
+            );
+            if let Err(chat_err) =
+                chat::append(&self.ws.chat_path(), &ChatMessage::new("event", &event))
+            {
+                self.reporter
+                    .warn(&format!("写入开场失败事件失败：{chat_err}"));
+            }
+        }
+    }
+
+    async fn kickoff_iteration_inner(&mut self, requirement: &str) -> Result<()> {
+        if self.state.status != StageStatus::Chatting {
+            bail!("当前状态不是需求讨论阶段：{}", self.state.status.label());
+        }
+        let messages = chat::load(&self.ws.chat_path());
+        let kind = self
+            .state
+            .active_iteration()
+            .map(|iteration| iteration.kind.label())
+            .unwrap_or("需求")
+            .to_string();
+        let prompt = prompts::render(
+            prompts::PM_KICKOFF,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("REQ_ID", &self.ws.active_iteration_id()),
+                ("TITLE", &self.state.title),
+                ("KIND", &kind),
+                ("REQUIREMENT", requirement.trim()),
+                ("HISTORY", &chat::transcript(&messages, 12)),
+            ],
+        );
+        let result = self.run_pm("chat-kickoff", prompt).await?;
+        if let Some(err) = &result.error {
+            bail!("{err}");
+        }
+        let reply = result.final_text.trim().to_string();
+        if reply.is_empty() {
+            bail!("PM 没有返回内容");
+        }
+        chat::append(&self.ws.chat_path(), &ChatMessage::new("pm", &reply))?;
+        self.reporter.info("PM 已开启新需求讨论");
+        Ok(())
     }
 
     fn from_parts(
@@ -403,7 +446,8 @@ impl Runner {
         } else if can_propose_change {
             "当前已交付。不要修改任何文件、不要运行命令；先回答用户，再判断这是普通问题还是后续变更。".to_string()
         } else {
-            "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。".to_string()
+            "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。"
+                .to_string()
         };
         let mut change_rule = if !readonly && can_propose_change {
             r#"# 变更判断
@@ -550,8 +594,7 @@ impl Runner {
         );
         std::fs::write(self.ws.input_path(), content)
             .with_context(|| "写入 input/REQUIREMENT.md 失败")?;
-        self.state.artifacts.input_requirement =
-            Some(self.ws.input_path().display().to_string());
+        self.state.artifacts.input_requirement = Some(self.ws.input_path().display().to_string());
         self.save()?;
         Ok(())
     }
@@ -571,10 +614,9 @@ impl Runner {
         // 退回文档时，用户的意见既是 PM 的输入，也要出现在聊天记录里。
         if let Some(text) = &feedback {
             let chat_text = format!("【退回文档】\n{text}");
-            if let Err(err) = chat::append(
-                &self.ws.chat_path(),
-                &ChatMessage::new("user", &chat_text),
-            ) {
+            if let Err(err) =
+                chat::append(&self.ws.chat_path(), &ChatMessage::new("user", &chat_text))
+            {
                 self.reporter
                     .warn(&format!("写入退回意见到聊天记录失败：{err}"));
             }
@@ -629,10 +671,8 @@ impl Runner {
                     let reply = result.final_text.trim();
                     last_reply = (!reply.is_empty()).then(|| reply.to_string());
                     if !reply.is_empty() {
-                        self.reporter.info(&format!(
-                            "PM 收尾：{}",
-                            protocol::one_line(reply, 200)
-                        ));
+                        self.reporter
+                            .info(&format!("PM 收尾：{}", protocol::one_line(reply, 200)));
                     }
                     if !protocol::has_marker(reply, "DOCS: DONE") {
                         self.reporter
@@ -656,10 +696,9 @@ impl Runner {
                     Some(self.ws.handoff_doc().display().to_string());
                 if has_feedback {
                     let reply = docs_chat_reply(last_reply.as_deref());
-                    if let Err(err) = chat::append(
-                        &self.ws.chat_path(),
-                        &ChatMessage::new("pm", &reply),
-                    ) {
+                    if let Err(err) =
+                        chat::append(&self.ws.chat_path(), &ChatMessage::new("pm", &reply))
+                    {
                         self.reporter
                             .warn(&format!("写入 PM 文档回复到聊天记录失败：{err}"));
                     }
@@ -721,7 +760,10 @@ impl Runner {
             result.event_count
         ));
         if let Some(err) = &result.error {
-            self.pause(format!("开发执行失败：{}（{err}）", result.describe_failure()))?;
+            self.pause(format!(
+                "开发执行失败：{}（{err}）",
+                result.describe_failure()
+            ))?;
             return Ok(false);
         }
 
@@ -788,6 +830,20 @@ impl Runner {
 
             if verdict == CheckVerdict::Pass {
                 self.set_status(final_status, "检查通过")?;
+                if final_status == StageStatus::AwaitingAcceptance
+                    && self.state.resume_suspended_change()
+                {
+                    let event = format!(
+                        "{} 重新进入待验收，之前暂停的 REQ 草稿已恢复为待确认建议。",
+                        self.ws.active_iteration_id()
+                    );
+                    if let Err(err) =
+                        chat::append(&self.ws.chat_path(), &ChatMessage::new("event", &event))
+                    {
+                        self.reporter.warn(&format!("写入恢复草稿事件失败：{err}"));
+                    }
+                    self.reporter.info("已恢复暂停的后续需求草稿");
+                }
                 self.save()?;
                 return Ok(());
             }
@@ -898,11 +954,9 @@ impl Runner {
 
         if verdict == CheckVerdict::Pass && self.state.simulate_reject_left > 0 {
             self.state.simulate_reject_left -= 1;
-            append_simulated_reject(&review_path, round)
-                .with_context(|| "写入模拟打回项失败")?;
-            self.reporter.warn(
-                "调试开关生效：本轮 PM 判定为 PASS，被调度器模拟改成 FAIL（见检查报告末尾）",
-            );
+            append_simulated_reject(&review_path, round).with_context(|| "写入模拟打回项失败")?;
+            self.reporter
+                .warn("调试开关生效：本轮 PM 判定为 PASS，被调度器模拟改成 FAIL（见检查报告末尾）");
             verdict = CheckVerdict::Fail;
         }
 
@@ -917,8 +971,7 @@ impl Runner {
             self.reporter
                 .info(&format!("检查报告：{}", self.ws.review_relative(round)));
         } else {
-            self.reporter
-                .warn("PM 没有写检查报告文件，仅有口头结论");
+            self.reporter.warn("PM 没有写检查报告文件，仅有口头结论");
         }
 
         Ok(Some((round, verdict)))
@@ -1016,20 +1069,18 @@ impl Runner {
             bail!("打回意见不能为空");
         }
 
-        if self.state.pending_change.take().is_some() {
+        if self.state.suspend_pending_change() {
             let event = format!(
-                "{} 已打回，之前暂存的后续需求建议已取消。",
+                "{} 已打回，REQ 草稿已暂停。\n当前需求修复并通过检查后，草稿会恢复为待确认建议；你也可以现在明确说取消。",
                 self.ws.active_iteration_id()
             );
-            if let Err(err) = chat::append(
-                &self.ws.chat_path(),
-                &ChatMessage::new("event", &event),
-            ) {
-                self.reporter
-                    .warn(&format!("写入取消建议事件失败：{err}"));
+            if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", &event))
+            {
+                self.reporter.warn(&format!("写入暂停草稿事件失败：{err}"));
             }
-            self.reporter.info("打回当前需求，已清空暂存的后续需求建议");
+            self.reporter.info("打回当前需求，已暂停后续需求草稿");
         }
+        self.save()?;
 
         self.state.reject_count += 1;
         if self.state.reject_count > self.state.max_reject_count {
@@ -1042,8 +1093,7 @@ impl Runner {
 
         match target {
             RejectTarget::Docs => {
-                self.reporter
-                    .stage("用户验收打回：退回 PM 调整需求文档");
+                self.reporter.stage("用户验收打回：退回 PM 调整需求文档");
                 self.reporter.info(&format!("用户意见：{feedback}"));
                 self.generate_docs(Some(feedback), StageStatus::AwaitingDocConfirm)
                     .await
@@ -1051,10 +1101,9 @@ impl Runner {
             RejectTarget::Dev => {
                 // 验收打回也要留痕，PM 复审时能看到用户原始意见。
                 let chat_text = format!("【验收打回】\n{feedback}");
-                if let Err(err) = chat::append(
-                    &self.ws.chat_path(),
-                    &ChatMessage::new("user", &chat_text),
-                ) {
+                if let Err(err) =
+                    chat::append(&self.ws.chat_path(), &ChatMessage::new("user", &chat_text))
+                {
                     self.reporter
                         .warn(&format!("写入验收打回到聊天记录失败：{err}"));
                 }
@@ -1174,8 +1223,10 @@ impl Runner {
         self.save()?;
 
         self.reporter.stage("交付完成");
-        self.reporter
-            .info(&format!("任务：{}（{}）", self.state.task_id, self.state.title));
+        self.reporter.info(&format!(
+            "任务：{}（{}）",
+            self.state.task_id, self.state.title
+        ));
         self.reporter
             .info(&format!("任务目录：{}", self.ws.root.display()));
         self.reporter.info(&format!(
@@ -1185,8 +1236,10 @@ impl Runner {
             self.state.reject_count
         ));
         self.reporter.info(&format!("检查报告：{review_list}"));
-        self.reporter
-            .info(&format!("交付摘要：{}", self.ws.report_relative() + "/DELIVERY.md"));
+        self.reporter.info(&format!(
+            "交付摘要：{}",
+            self.ws.report_relative() + "/DELIVERY.md"
+        ));
         Ok(())
     }
 }

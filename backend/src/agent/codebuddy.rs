@@ -31,7 +31,12 @@ pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan
         }
         Session::ContinueLatest => args.push("--continue".to_string()),
     }
-    if let Some(model) = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(model) = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         args.push("--model".to_string());
         args.push(model.to_string());
     }
@@ -54,7 +59,8 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                     }
                 }
                 "task_started" => {
-                    let description = json_str(value, &["description", "name"]).unwrap_or("后台任务");
+                    let description =
+                        json_str(value, &["description", "name"]).unwrap_or("后台任务");
                     actions.push(format!("启动后台任务：{description}"));
                 }
                 "task_notification" => {
@@ -94,7 +100,10 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                     if item.get("type").and_then(|t| t.as_str()) != Some("tool_result") {
                         continue;
                     }
-                    let is_error = item.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let is_error = item
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if is_error {
                         let content = item
                             .get("content")
@@ -114,7 +123,10 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                     acc.final_text = result.to_string();
                 }
             }
-            let subtype = value.get("subtype").and_then(|s| s.as_str()).unwrap_or("success");
+            let subtype = value
+                .get("subtype")
+                .and_then(|s| s.as_str())
+                .unwrap_or("success");
             let is_error = value
                 .get("is_error")
                 .and_then(|v| v.as_bool())

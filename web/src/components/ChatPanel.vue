@@ -20,6 +20,7 @@ const readonlyBusy = computed(
 )
 const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
 const change = computed(() => props.task?.pendingChange ?? null)
+const suspendedChange = computed(() => props.task?.suspendedChange ?? null)
 const changeKindLabel = computed(() => {
   const labels = {
     patch: '补丁',
@@ -128,6 +129,18 @@ function onKeydown(event: KeyboardEvent) {
             {{ createableChange ? '暂不处理' : '知道了' }}
           </button>
         </div>
+      </div>
+
+      <div v-else-if="suspendedChange" class="change-card paused">
+        <div class="change-head">
+          REQ 草稿已暂停
+          <span class="change-kind">{{ changeKindLabel }}</span>
+        </div>
+        <strong class="change-title">{{ suspendedChange.title }}</strong>
+        <p class="change-reason">{{ suspendedChange.reason }}</p>
+        <p class="change-hint">
+          当前 REQ 已打回。修复并通过检查后，这份草稿会恢复为待确认建议；你也可以现在明确说取消。
+        </p>
       </div>
 
       <div v-if="sending" class="msg pm">

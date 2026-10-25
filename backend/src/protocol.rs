@@ -94,7 +94,10 @@ mod tests {
     fn parses_verdict_from_tail() {
         let text = "## 逐条判定\n- AC-1 通过\n\nCHECK: PASS\n";
         assert_eq!(parse_check_verdict(text), Some(CheckVerdict::Pass));
-        assert_eq!(parse_check_verdict("结论：CHECK: FAIL"), Some(CheckVerdict::Fail));
+        assert_eq!(
+            parse_check_verdict("结论：CHECK: FAIL"),
+            Some(CheckVerdict::Fail)
+        );
         assert_eq!(parse_check_verdict("没有结论"), None);
     }
 

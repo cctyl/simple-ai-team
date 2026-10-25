@@ -141,12 +141,18 @@ pub async fn run(
     let started = Instant::now();
     std::fs::create_dir_all(&invocation.log_dir).ok();
 
-    let prompt_path = invocation.log_dir.join(format!("{}.prompt.md", invocation.stage));
+    let prompt_path = invocation
+        .log_dir
+        .join(format!("{}.prompt.md", invocation.stage));
     std::fs::write(&prompt_path, &invocation.prompt)
         .with_context(|| format!("写入提示词存档失败：{}", prompt_path.display()))?;
 
-    let stdout_log = invocation.log_dir.join(format!("{}.jsonl", invocation.stage));
-    let stderr_log = invocation.log_dir.join(format!("{}.stderr.log", invocation.stage));
+    let stdout_log = invocation
+        .log_dir
+        .join(format!("{}.jsonl", invocation.stage));
+    let stderr_log = invocation
+        .log_dir
+        .join(format!("{}.stderr.log", invocation.stage));
 
     reporter.info(&format!(
         "启动 {}（{}）",
@@ -161,9 +167,13 @@ pub async fn run(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动 {} 失败：{}", invocation.kind.label(), plan.resolved.display()))?;
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "启动 {} 失败：{}",
+            invocation.kind.label(),
+            plan.resolved.display()
+        )
+    })?;
 
     // 提示词走 stdin，规避命令行长度与引号转义问题。
     if let Some(mut stdin) = child.stdin.take() {
@@ -182,9 +192,10 @@ pub async fn run(
     let cli = invocation.cli;
     let stdout_log_for_task = stdout_log.clone();
     let tx_for_task = tx.clone();
-    let parse_handle = tokio::spawn(async move {
-        parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await
-    });
+    let parse_handle =
+        tokio::spawn(
+            async move { parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await },
+        );
 
     let stderr_log_for_task = stderr_log.clone();
     let stderr_handle = tokio::spawn(async move {
@@ -271,7 +282,10 @@ pub async fn run(
     let mut error = accumulator.error.clone();
 
     if timed_out {
-        error = Some(format!("执行超时（超过 {} 分钟，已终止）", invocation.timeout_minutes));
+        error = Some(format!(
+            "执行超时（超过 {} 分钟，已终止）",
+            invocation.timeout_minutes
+        ));
     } else if let Some(reason) = abnormal_exit {
         error = Some(reason);
     } else if error.is_none() {
@@ -423,7 +437,11 @@ pub fn extract_content_text(content: &Value) -> Option<String> {
                     out.push_str(text);
                 }
             }
-            if out.trim().is_empty() { None } else { Some(out) }
+            if out.trim().is_empty() {
+                None
+            } else {
+                Some(out)
+            }
         }
         _ => None,
     }
@@ -481,7 +499,8 @@ mod tests {
 
     #[test]
     fn extracts_text_blocks() {
-        let content = json!([{"type": "text", "text": "hello"}, {"type": "tool_use", "name": "Read"}]);
+        let content =
+            json!([{"type": "text", "text": "hello"}, {"type": "tool_use", "name": "Read"}]);
         assert_eq!(extract_content_text(&content).as_deref(), Some("hello"));
     }
 

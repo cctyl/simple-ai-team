@@ -21,7 +21,12 @@ pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan
             args.push(id.to_string());
         }
     }
-    if let Some(model) = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(model) = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         args.push("--model".to_string());
         args.push(model.to_string());
     }
@@ -42,7 +47,8 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
         }
         "tool_execution_start" => {
             let call_id = json_str(value, &["toolCallId", "tool_call_id", "id"]).unwrap_or("");
-            let name = json_str(value, &["toolName", "tool_name", "name", "tool"]).unwrap_or("工具");
+            let name =
+                json_str(value, &["toolName", "tool_name", "name", "tool"]).unwrap_or("工具");
             acc.tool_names.insert(call_id.to_string(), name.to_string());
             let input = value
                 .get("args")
@@ -103,7 +109,9 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .and_then(|m| m.as_str())
                 .map(|m| one_line(m, 120))
                 .unwrap_or_default();
-            actions.push(format!("模型调用失败，自动重试（第 {attempt} 次）{message}"));
+            actions.push(format!(
+                "模型调用失败，自动重试（第 {attempt} 次）{message}"
+            ));
         }
         "agent_settled" => {
             let aborted = value

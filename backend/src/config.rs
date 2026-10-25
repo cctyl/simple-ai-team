@@ -45,14 +45,8 @@ impl CliKind {
     /// PATH 找不到时，npm 全局目录回退要找的包与 bin 名。
     pub fn npm_fallback(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            CliKind::Pi => (
-                &["pi"],
-                &["@earendil-works/pi-coding-agent"],
-            ),
-            CliKind::Codebuddy => (
-                &["codebuddy", "cbc"],
-                &["@tencent-ai/codebuddy-code"],
-            ),
+            CliKind::Pi => (&["pi"], &["@earendil-works/pi-coding-agent"]),
+            CliKind::Codebuddy => (&["codebuddy", "cbc"], &["@tencent-ai/codebuddy-code"]),
         }
     }
 
@@ -329,8 +323,7 @@ mod tests {
 
     #[test]
     fn cli_field_round_trips_in_json() {
-        let cfg: AgentConfig =
-            serde_json::from_str(r#"{"cli":"codebuddy","model":"m1"}"#).unwrap();
+        let cfg: AgentConfig = serde_json::from_str(r#"{"cli":"codebuddy","model":"m1"}"#).unwrap();
         assert_eq!(cfg.cli, Some(CliKind::Codebuddy));
         assert_eq!(cfg.cli_kind(CliKind::Pi), CliKind::Codebuddy);
 

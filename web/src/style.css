@@ -661,6 +661,12 @@ button {
   background: #f0f9ff;
 }
 
+.change-card.paused {
+  border-color: var(--border);
+  border-left-color: #94a3b8;
+  background: #f8fafc;
+}
+
 .change-head {
   display: flex;
   align-items: center;

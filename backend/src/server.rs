@@ -1,7 +1,7 @@
 //! Web 服务：REST API + SSE 实时事件 + 静态页面托管。
 
 use crate::chat::{self, ChatMessage};
-use crate::config::{CliKind, normalize, LoadedConfig};
+use crate::config::{CliKind, LoadedConfig, normalize};
 use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
 use crate::timeline::EventBus;
@@ -41,17 +41,11 @@ pub struct AppState {
 impl AppState {
     /// 取当前配置快照（克隆开销可忽略：仅路径与少量标量）。
     fn cfg(&self) -> LoadedConfig {
-        self.cfg
-            .read()
-            .expect("配置读取锁不应中毒")
-            .clone()
+        self.cfg.read().expect("配置读取锁不应中毒").clone()
     }
 
     fn store_cfg(&self, loaded: LoadedConfig) {
-        *self
-            .cfg
-            .write()
-            .expect("配置写入锁不应中毒") = loaded;
+        *self.cfg.write().expect("配置写入锁不应中毒") = loaded;
     }
 }
 
@@ -137,6 +131,7 @@ struct TaskDto {
     iteration_id: Option<String>,
     iterations: Vec<crate::state::Iteration>,
     pending_change: Option<crate::state::ChangeProposal>,
+    suspended_change: Option<crate::state::ChangeProposal>,
     created_at: String,
     updated_at: String,
     last_error: Option<String>,
@@ -170,6 +165,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
             .map(|iteration| iteration.id.clone()),
         iterations: state.project.iterations.clone(),
         pending_change: state.pending_change.clone(),
+        suspended_change: state.suspended_change.clone(),
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         last_error: state.last_error.clone(),
@@ -184,7 +180,8 @@ fn open_ws(app: &AppState, id: &str) -> Result<TaskWorkspace, ApiError> {
 }
 
 fn load_state(ws: &TaskWorkspace) -> Result<TaskState, ApiError> {
-    TaskState::load(&ws.state_path()).map_err(|err| ApiError::internal(format!("读取状态失败：{err:#}")))
+    TaskState::load(&ws.state_path())
+        .map_err(|err| ApiError::internal(format!("读取状态失败：{err:#}")))
 }
 
 fn ensure_status(state: &TaskState, allowed: &[StageStatus]) -> Result<(), ApiError> {
@@ -251,10 +248,7 @@ async fn create_iteration(
 ) -> Result<Json<TaskDto>, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    ensure_status(
-        &state,
-        &[StageStatus::Accepted, StageStatus::Delivered],
-    )?;
+    ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
     let title = req.title.trim().to_string();
     if title.is_empty() {
         return Err(ApiError::bad_request("需求标题不能为空"));
@@ -273,10 +267,12 @@ async fn create_iteration(
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner
         .start_iteration(&title, &requirement, kind)
         .map_err(ApiError::internal)?;
+    runner.kickoff_iteration(&requirement).await;
     Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
@@ -335,10 +331,12 @@ async fn confirm_change(
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner
         .start_iteration(&proposal.title, &proposal.requirement, kind)
         .map_err(ApiError::internal)?;
+    runner.kickoff_iteration(&proposal.requirement).await;
     Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
@@ -409,7 +407,8 @@ async fn send_chat(
         )
     };
 
-    let mut runner = Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     let reply = if readonly {
         runner
             .chat_readonly(&req.message)
@@ -704,7 +703,11 @@ struct ConfigUpdate {
     dev: AgentSettings,
 }
 
-fn agent_settings_dto(cfg: &crate::config::AgentConfig, fallback: CliKind, default_timeout: u64) -> AgentSettings {
+fn agent_settings_dto(
+    cfg: &crate::config::AgentConfig,
+    fallback: CliKind,
+    default_timeout: u64,
+) -> AgentSettings {
     AgentSettings {
         cli: cfg.cli_kind(fallback).as_str().to_string(),
         model: cfg
@@ -740,7 +743,10 @@ fn apply_agent_settings(
     settings: &AgentSettings,
 ) -> std::result::Result<(), String> {
     let cli = CliKind::parse(&settings.cli).ok_or_else(|| {
-        format!("{role} 的 CLI 类型不合法：{}（只能是 pi 或 codebuddy）", settings.cli)
+        format!(
+            "{role} 的 CLI 类型不合法：{}（只能是 pi 或 codebuddy）",
+            settings.cli
+        )
     })?;
     let model = settings
         .model
@@ -842,10 +848,7 @@ async fn put_config(
         .and_then(|()| std::fs::rename(&tmp, &path))
         .map_err(|err| {
             let _ = std::fs::remove_file(&tmp);
-            ApiError::internal(format!(
-                "写入配置文件失败：{}（{err}）",
-                path.display()
-            ))
+            ApiError::internal(format!("写入配置文件失败：{}（{err}）", path.display()))
         })?;
     loaded.existed = true;
 
@@ -861,8 +864,8 @@ async fn accept_task(
     let state = load_state(&ws)?;
     ensure_status(&state, &[StageStatus::AwaitingAcceptance])?;
 
-    let mut runner = Runner::open(&app.cfg(), ws.clone(), Some(app.bus.clone()))
-        .map_err(ApiError::internal)?;
+    let mut runner =
+        Runner::open(&app.cfg(), ws.clone(), Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner.accept().await.map_err(ApiError::internal)?;
     Ok(Json(task_dto(&runner.state, &ws)))
 }
@@ -959,9 +962,8 @@ pub async fn serve(
     match dir.filter(|path| path.is_dir()) {
         Some(dir) => {
             let index = dir.join("index.html");
-            app = app.fallback_service(
-                ServeDir::new(&dir).not_found_service(ServeFile::new(index)),
-            );
+            app =
+                app.fallback_service(ServeDir::new(&dir).not_found_service(ServeFile::new(index)));
             println!("[服务] 前端目录：{}", dir.display());
         }
         None => {
@@ -996,7 +998,9 @@ pub async fn serve(
 
     println!("[服务] http://127.0.0.1:{port}");
     println!("[服务] 工作区：{}", root.display());
-    axum::serve(listener, app).await.context("HTTP 服务异常退出")?;
+    axum::serve(listener, app)
+        .await
+        .context("HTTP 服务异常退出")?;
     Ok(())
 }
 
@@ -1023,8 +1027,7 @@ mod tests {
     #[test]
     fn apply_settings_trims_model_and_updates_cli() {
         let mut agent = AgentConfig::default();
-        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("  m1  "), Some(15)))
-            .unwrap();
+        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("  m1  "), Some(15))).unwrap();
         assert_eq!(agent.cli, Some(CliKind::Pi));
         assert_eq!(agent.model.as_deref(), Some("m1"));
         assert_eq!(agent.timeout_minutes, Some(15));

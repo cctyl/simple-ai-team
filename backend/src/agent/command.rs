@@ -70,7 +70,10 @@ pub fn resolve(agent: &AgentConfig, cli: CliKind) -> Result<ResolvedCommand> {
 }
 
 fn looks_like_path(value: &str) -> bool {
-    value.contains('/') || value.contains('\\') || value.ends_with(".cmd") || value.ends_with(".exe")
+    value.contains('/')
+        || value.contains('\\')
+        || value.ends_with(".cmd")
+        || value.ends_with(".exe")
 }
 
 /// 找到了可执行文件：能解析出 JS 入口就用 node 直连，否则返回原样（.cmd 交给 cmd /C）。
@@ -98,7 +101,10 @@ fn build_from_found(found: PathBuf, prefix: Vec<String>, via_fallback: bool) -> 
 
 fn is_cmd_script(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
         Some("cmd") | Some("bat")
     )
 }
@@ -107,7 +113,9 @@ fn is_cmd_script(path: &Path) -> bool {
 fn js_entry_from_shim(shim: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(shim).ok()?;
     let base = shim.parent()?;
-    for token in text.split(|c: char| matches!(c, '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '(' | ')')) {
+    for token in
+        text.split(|c: char| matches!(c, '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '(' | ')'))
+    {
         let token = token.trim();
         if !token.contains("node_modules") {
             continue;
@@ -230,7 +238,11 @@ fn package_bin_script(package_dir: &Path, bin_name: &str) -> Option<PathBuf> {
 fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     if !cfg!(windows) {
         let candidate = dir.join(name);
-        return if candidate.is_file() { Some(candidate) } else { None };
+        return if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        };
     }
     // Windows 上优先带扩展名的可执行文件：npm 目录里常见同名的无扩展名 shell 脚本，
     // 直接执行会得到 "不是有效的 Win32 应用程序"。
@@ -347,7 +359,11 @@ pub async fn probe_version(resolved: &ResolvedCommand, extra: &[String]) -> Resu
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let summary = if !stdout.is_empty() { stdout } else { stderr };
     if !output.status.success() {
-        bail!("退出码 {:?}：{}", output.status.code(), crate::protocol::one_line(&summary, 200));
+        bail!(
+            "退出码 {:?}：{}",
+            output.status.code(),
+            crate::protocol::one_line(&summary, 200)
+        );
     }
     Ok(crate::protocol::one_line(&summary, 120))
 }

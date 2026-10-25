@@ -247,7 +247,10 @@ impl TaskWorkspace {
         let Ok(text) = std::fs::read_to_string(path) else {
             return "暂无进度记录。".to_string();
         };
-        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
         if lines.is_empty() {
             return "暂无进度记录。".to_string();
         }
@@ -311,8 +314,7 @@ impl TaskWorkspace {
         }
         content.push_str(entry.trim());
         content.push('\n');
-        std::fs::write(&path, content)
-            .with_context(|| format!("写入 {} 失败", path.display()))?;
+        std::fs::write(&path, content).with_context(|| format!("写入 {} 失败", path.display()))?;
         Ok(())
     }
 
@@ -413,8 +415,8 @@ impl TaskWorkspace {
         let meta = std::fs::metadata(&path)
             .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
         let mut truncated = false;
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("读取文件失败：{}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("读取文件失败：{}", path.display()))?;
         let slice = if bytes.len() > max_bytes {
             truncated = true;
             &bytes[..max_bytes]
@@ -464,8 +466,16 @@ impl TaskWorkspace {
         let mut report = DocsValidation::default();
         let dir = self.docs_relative();
         let checks = [
-            (format!("{dir}/REQUIREMENT.md"), self.requirement_doc(), 80usize),
-            (format!("{dir}/ACCEPTANCE.md"), self.acceptance_doc(), 80usize),
+            (
+                format!("{dir}/REQUIREMENT.md"),
+                self.requirement_doc(),
+                80usize,
+            ),
+            (
+                format!("{dir}/ACCEPTANCE.md"),
+                self.acceptance_doc(),
+                80usize,
+            ),
             (format!("{dir}/HANDOFF.md"), self.handoff_doc(), 80usize),
         ];
         for (name, path, min_bytes) in checks {
@@ -566,7 +576,10 @@ fn collect_files(dir: &Path, root: &Path, depth: usize, summary: &mut CodeSummar
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), "node_modules" | ".git" | "dist" | "target" | ".venv" | "__pycache__") {
+        if matches!(
+            name.as_str(),
+            "node_modules" | ".git" | "dist" | "target" | ".venv" | "__pycache__"
+        ) {
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
@@ -635,10 +648,7 @@ fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
         let Some(rest) = upper.strip_prefix("AC-") else {
             continue;
         };
-        let number: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
+        let number: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if number.is_empty() {
             continue;
         }
@@ -687,9 +697,10 @@ mod tests {
         assert!(ws.docs_dir().is_dir());
         assert_eq!(ws.report_relative(), "report/iterations/REQ-001");
         assert!(ws.report_dir().is_dir());
-        assert!(ws
-            .review_path(1)
-            .ends_with("report/iterations/REQ-001/REVIEW-1.md"));
+        assert!(
+            ws.review_path(1)
+                .ends_with("report/iterations/REQ-001/REVIEW-1.md")
+        );
         let mixed = format!(
             "{}/report/iterations/REQ-001/REVIEW-1.md",
             ws.root.display().to_string().replace('\\', "/")
@@ -721,7 +732,8 @@ mod tests {
         let content = std::fs::read_to_string(ws.changelog_path()).unwrap();
         assert_eq!(content.matches("## REQ-001").count(), 1);
         assert!(content.starts_with("# 变更记录"));
-        ws.append_changelog("REQ-002", "## REQ-002「第二个需求」\n").unwrap();
+        ws.append_changelog("REQ-002", "## REQ-002「第二个需求」\n")
+            .unwrap();
         let content = std::fs::read_to_string(ws.changelog_path()).unwrap();
         assert!(content.contains("\n\n## REQ-002「第二个需求」"));
         let _ = std::fs::remove_dir_all(&base);
@@ -732,9 +744,10 @@ mod tests {
         let base = std::env::temp_dir().join(format!("ai-team-dev-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        assert!(ws
-            .dev_report_archive_path()
-            .ends_with("report/iterations/REQ-001/REPORT.md"));
+        assert!(
+            ws.dev_report_archive_path()
+                .ends_with("report/iterations/REQ-001/REPORT.md")
+        );
         assert_eq!(
             ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
             "report/iterations/REQ-001/REPORT.md"
@@ -764,12 +777,14 @@ mod tests {
 
         assert_eq!(ws.report_relative(), "report/iterations/REQ-002");
         assert_eq!(ws.next_review_round(), 1);
-        assert!(ws
-            .delivery_path()
-            .ends_with("report/iterations/REQ-002/DELIVERY.md"));
-        assert!(ws
-            .review_path(1)
-            .ends_with("report/iterations/REQ-002/REVIEW-1.md"));
+        assert!(
+            ws.delivery_path()
+                .ends_with("report/iterations/REQ-002/DELIVERY.md")
+        );
+        assert!(
+            ws.review_path(1)
+                .ends_with("report/iterations/REQ-002/REVIEW-1.md")
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
