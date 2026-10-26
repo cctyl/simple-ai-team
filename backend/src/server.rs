@@ -182,6 +182,7 @@ struct TaskDto {
     iterations: Vec<crate::state::Iteration>,
     pending_change: Option<crate::state::ChangeProposal>,
     suspended_change: Option<crate::state::ChangeProposal>,
+    change_phase: Option<String>,
     paused_from: Option<String>,
     created_at: String,
     updated_at: String,
@@ -217,6 +218,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         iterations: state.project.iterations.clone(),
         pending_change: state.pending_change.clone(),
         suspended_change: state.suspended_change.clone(),
+        change_phase: state.change_phase.clone(),
         paused_from: state
             .paused_from()
             .map(|status| status_key(status))
@@ -374,11 +376,12 @@ async fn dismiss_change(
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut state = load_state(&ws)?;
-    state.pending_change = None;
-    state.updated_at = crate::state::timestamp();
-    state.save(&ws.state_path()).map_err(ApiError::internal)?;
-    Ok(Json(task_dto(&state, &ws)))
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner
+        .finish_pending_change(crate::state::ChangeStatus::Rejected, "用户忽略该变更建议")
+        .map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&runner.state, &runner.ws)))
 }
 
 async fn confirm_change(
@@ -397,16 +400,6 @@ async fn confirm_change(
         .pending_change
         .clone()
         .ok_or_else(|| ApiError::bad_request("当前没有待确认的变更建议"))?;
-    if !proposal.kind.can_create_iteration() {
-        return Err(ApiError::bad_request(format!(
-            "{}暂不能自动创建 REQ",
-            proposal.kind.label()
-        )));
-    }
-    let kind = match proposal.kind {
-        crate::state::ChangeKind::Module => IterationKind::Module,
-        _ => IterationKind::Feature,
-    };
     let _guard = app
         .locks
         .try_acquire(&id)
@@ -414,12 +407,58 @@ async fn confirm_change(
     let mut runner =
         Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
     runner.set_cancel(app.register_pause(&id));
-    runner
-        .start_iteration(&proposal.title, &proposal.requirement, kind)
-        .map_err(ApiError::internal)?;
-    runner.kickoff_iteration(&proposal.requirement).await;
-    app.clear_pause(&id);
-    Ok(Json(task_dto(&runner.state, &runner.ws)))
+
+    match proposal.kind {
+        crate::state::ChangeKind::Patch => {
+            runner
+                .begin_change(StageStatus::PatchRunning, "patchDocs", "开始执行补丁")
+                .map_err(ApiError::internal)?;
+            let snapshot = task_dto(&runner.state, &runner.ws);
+            let app_bg = app.clone();
+            tokio::spawn(async move {
+                let _guard = _guard;
+                if let Err(err) = runner.run_patch(proposal).await {
+                    eprintln!("[补丁] 执行失败：{err:#}");
+                }
+                app_bg.clear_pause(&id);
+            });
+            Ok(Json(snapshot))
+        }
+        crate::state::ChangeKind::Ops => {
+            runner
+                .begin_change(StageStatus::OpsRunning, "ops", "开始处理运维任务")
+                .map_err(ApiError::internal)?;
+            let snapshot = task_dto(&runner.state, &runner.ws);
+            let app_bg = app.clone();
+            tokio::spawn(async move {
+                let _guard = _guard;
+                if let Err(err) = runner.run_ops(proposal).await {
+                    eprintln!("[运维] 执行失败：{err:#}");
+                }
+                app_bg.clear_pause(&id);
+            });
+            Ok(Json(snapshot))
+        }
+        _ => {
+            let kind = match proposal.kind {
+                crate::state::ChangeKind::Module => IterationKind::Module,
+                _ => IterationKind::Feature,
+            };
+            let next_id = runner.state.next_iteration_id();
+            runner
+                .finish_pending_change(
+                    crate::state::ChangeStatus::Done,
+                    &format!("已创建 {next_id}"),
+                )
+                .map_err(ApiError::internal)?;
+            runner
+                .start_iteration(&proposal.title, &proposal.requirement, kind)
+                .map_err(ApiError::internal)?;
+            runner.kickoff_iteration(&proposal.requirement).await;
+            app.clear_pause(&id);
+            Ok(Json(task_dto(&runner.state, &runner.ws)))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

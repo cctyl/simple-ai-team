@@ -28,6 +28,8 @@ const pausedFromLabel = computed(() => {
     devRunning: '开发',
     reviewing: 'PM 复审',
     devFixing: '开发修复',
+    patchRunning: '补丁',
+    opsRunning: '运维任务',
     awaitingAcceptance: '验收',
   }
   return labels[pausedFrom.value ?? ''] ?? '上一阶段'

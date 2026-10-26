@@ -10,7 +10,9 @@ use crate::config::{
 };
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict};
-use crate::state::{ChangeKind, ChangeProposal, IterationKind, StageStatus, TaskState, timestamp};
+use crate::state::{
+    ChangeKind, ChangeProposal, ChangeStatus, IterationKind, StageStatus, TaskState, timestamp,
+};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
@@ -305,6 +307,39 @@ impl Runner {
         Ok(())
     }
 
+    /// 把变更单写入 `changes/CHG-xxx.md`，便于事后追溯分类与执行结果。
+    fn save_change_record(&self, change: &ChangeProposal) -> Result<()> {
+        let dir = self.ws.changes_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建变更单目录失败：{}", dir.display()))?;
+        let path = self.ws.change_path(&change.id);
+        let result = change.result.as_deref().unwrap_or("（尚未执行）");
+        let content = format!(
+            "# {} {}\n\n\
+             - 类型：{}\n\
+             - 状态：{}\n\
+             - 目标 REQ：{}\n\
+             - 提交 git：{}\n\
+             - 创建时间：{}\n\n\
+             ## 用户要求\n\n{}\n\n\
+             ## PM 判断理由\n\n{}\n\n\
+             ## 执行结果\n\n{}\n",
+            change.id,
+            change.title,
+            change.kind.label(),
+            change.status.label(),
+            self.ws.active_iteration_id(),
+            if change.commit { "是" } else { "否" },
+            change.created_at,
+            change.requirement,
+            change.reason,
+            result
+        );
+        std::fs::write(&path, content)
+            .with_context(|| format!("写入变更单失败：{}", path.display()))?;
+        Ok(())
+    }
+
     /// 写入一条应用事件。失败只告警，不阻断主流程。
     fn append_event(&mut self, text: &str) {
         if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", text)) {
@@ -355,6 +390,40 @@ impl Runner {
     async fn run_pm(&mut self, stage: &str, prompt: String) -> Result<AgentRunResult> {
         let cli = self.pm_cli();
         let plan = self.pm_plan(cli)?;
+        self.run_pm_plan(cli, stage, plan, prompt).await
+    }
+
+    /// Ops 只允许文件工具，不允许 shell，避免 PM 自己执行 git 或危险命令。
+    async fn run_pm_without_shell(
+        &mut self,
+        stage: &str,
+        prompt: String,
+    ) -> Result<AgentRunResult> {
+        let cli = self.pm_cli();
+        let mut plan = self.pm_plan(cli)?;
+        match cli {
+            // pi 的 find/grep/ls 默认关闭；显式启用文件工具，但不给 shell。
+            CliKind::Pi => plan.args.extend(
+                ["--tools", "read,write,edit,grep,find,ls"]
+                    .iter()
+                    .map(|item| item.to_string()),
+            ),
+            CliKind::Codebuddy => plan.args.extend(
+                ["--disallowedTools", "Bash,PowerShell"]
+                    .iter()
+                    .map(|item| item.to_string()),
+            ),
+        }
+        self.run_pm_plan(cli, stage, plan, prompt).await
+    }
+
+    async fn run_pm_plan(
+        &mut self,
+        cli: CliKind,
+        stage: &str,
+        plan: AgentCommandPlan,
+        prompt: String,
+    ) -> Result<AgentRunResult> {
         let invocation = AgentInvocation {
             kind: AgentKind::Pm,
             cli,
@@ -517,16 +586,16 @@ impl Runner {
 
 `kind` 只能取：
 
-- `patch`：不改 AC/API/数据结构，只修 bug、改文案、调样式；
-- `feature`：新增用户能力或修改 AC，仍在同一产品；
-- `module`：新增模块、领域模型、依赖或明显架构边界；
-- `project`：独立产品、独立仓库或独立发布对象；
-- `ops`：改 README、CHANGELOG、文档整理、git 提交。
+- `patch`：不新增 REQ，但需要补当前 REQ 文档，修 bug、改文案、调样式或做小范围增强；
+- `feature`：新增用户能力或修改 AC，需要新建 REQ；
+- `module`：新增模块、领域模型、依赖或明显架构边界，需要新建 REQ；
+- `ops`：只改 README、CHANGELOG、文档整理或提交 git，不启动开发。
 
 规则：
 
 - `title` 用一句话写清楚需求，不超过 24 个字；
 - `reason` 说明判断依据和影响面，一句话；
+- 只有用户明确说“提交/commit”且类型是 `ops` 时，在 JSON 里加 `"commit":true`；
 - 只有用户确实提出变更时才输出 `change` 块；
 - 如果用户只是问问题、聊天、确认或否定，不要输出 `change` 块；
 - 不要修改任何文件，不要声称已经创建需求。
@@ -587,18 +656,28 @@ impl Runner {
             raw_reply.clone()
         };
         let reply = if reply.is_empty() {
-            "我判断这是后续变更，请在下方确认是否创建新需求。".to_string()
+            "我判断这是后续变更，请在下方确认处理方式。".to_string()
         } else {
             reply
         };
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
-        if let Some(proposal) = proposal {
+        if let Some(mut proposal) = proposal {
+            // 同一轮里 PM 改判时，旧建议保留为 superseded，新建议重新编号。
+            if let Some(mut old) = self.state.pending_change.take() {
+                old.status = ChangeStatus::Superseded;
+                old.result = Some("PM 重新判断，已由新的变更单替代".to_string());
+                let _ = self.save_change_record(&old);
+            }
+            proposal.id = self.state.next_change_id();
+            proposal.status = ChangeStatus::Proposed;
+            self.state.pending_change = Some(proposal.clone());
+            self.save_change_record(&proposal)?;
             self.reporter.info(&format!(
-                "PM 变更建议：{}「{}」",
+                "PM 变更建议：{} {}「{}」",
+                proposal.id,
                 proposal.kind.label(),
                 proposal.title
             ));
-            self.state.pending_change = Some(proposal);
         }
 
         if !readonly
@@ -875,6 +954,267 @@ impl Runner {
         Ok(true)
     }
 
+    /// 开始补丁/Ops：记录完成后要回到的交付状态和当前子阶段。
+    pub fn begin_change(&mut self, to: StageStatus, phase: &str, reason: &str) -> Result<()> {
+        if matches!(
+            self.state.status,
+            StageStatus::Accepted | StageStatus::Delivered
+        ) {
+            self.state.change_return_status = Some(self.state.status);
+        }
+        self.state.change_phase = Some(phase.to_string());
+        self.set_status(to, reason)
+    }
+
+    /// 标记当前变更单的最终结果；用于新 REQ 已创建或用户忽略建议。
+    pub fn finish_pending_change(&mut self, status: ChangeStatus, result: &str) -> Result<()> {
+        if let Some(mut change) = self.state.pending_change.take() {
+            if change.id.trim().is_empty() {
+                change.id = self.state.next_change_id();
+            }
+            change.status = status;
+            change.result = Some(result.to_string());
+            self.save_change_record(&change)?;
+        }
+        self.state.change_phase = None;
+        self.state.updated_at = timestamp();
+        self.save()?;
+        Ok(())
+    }
+
+    /// 补丁完成或失败后，回到补丁前的交付状态。
+    fn finish_change(&mut self, reason: &str) -> Result<()> {
+        let back = self
+            .state
+            .change_return_status
+            .take()
+            .unwrap_or(StageStatus::Accepted);
+        self.state.change_phase = None;
+        self.set_status(back, reason)
+    }
+
+    /// 执行补丁：PM 先补文档，再由开发在原 REQ 的会话里修改代码。
+    pub async fn run_patch(&mut self, mut change: ChangeProposal) -> Result<()> {
+        if change.id.trim().is_empty() {
+            change.id = self.state.next_change_id();
+            self.state.pending_change = Some(change.clone());
+            self.save()?;
+        }
+        if self.state.status != StageStatus::PatchRunning {
+            self.set_status(StageStatus::PatchRunning, "开始执行补丁")?;
+        }
+        let resume_dev = self.state.change_phase.as_deref() == Some("patchDev");
+        self.state.change_phase = Some("patchDocs".to_string());
+        change.status = ChangeStatus::Running;
+        change.result = Some("PM 正在补充文档，随后开发在原会话修改".to_string());
+        self.state.pending_change = Some(change.clone());
+        self.save_change_record(&change)?;
+        self.save()?;
+
+        let pm_guide = if resume_dev {
+            "补丁文档已在上一轮完成；请先读取 docs 中的补丁说明，继续完成开发。".to_string()
+        } else {
+            let docs_before = self.docs_fingerprint();
+            let doc_prompt = prompts::render(
+                prompts::PM_PATCH,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("DOCS_DIR", &self.ws.docs_relative()),
+                    ("REQ_ID", &self.ws.active_iteration_id()),
+                    ("CHANGE_ID", &change.id),
+                    ("TITLE", &change.title),
+                    ("REASON", &change.reason),
+                    ("REQUIREMENT", &change.requirement),
+                ],
+            );
+            let pm = match self.run_pm_without_shell("patch-docs", doc_prompt).await {
+                Ok(result) => result,
+                Err(err) => {
+                    self.pause(format!("调用 PM 补充补丁文档失败：{err:#}"))?;
+                    return Ok(());
+                }
+            };
+            if pm.cancelled {
+                self.manual_pause("")?;
+                return Ok(());
+            }
+            if let Some(err) = &pm.error {
+                self.pause(format!("PM 补充补丁文档失败：{err}"))?;
+                return Ok(());
+            }
+            if docs_before == self.docs_fingerprint() {
+                self.pause("PM 没有更新补丁文档，无法确认这次补丁的要求")?;
+                return Ok(());
+            }
+            self.state.artifacts.requirement_doc =
+                Some(self.ws.requirement_doc().display().to_string());
+            self.state.artifacts.acceptance_doc =
+                Some(self.ws.acceptance_doc().display().to_string());
+            self.state.artifacts.handoff_doc = Some(self.ws.handoff_doc().display().to_string());
+            pm.final_text.trim().to_string()
+        };
+        self.state.change_phase = Some("patchDev".to_string());
+        self.save()?;
+
+        let session_id = self
+            .state
+            .dev_session_id
+            .clone()
+            .filter(|id| !id.trim().is_empty());
+        let session = session_id
+            .as_deref()
+            .map(Session::Resume)
+            .unwrap_or(Session::New);
+        let dev_prompt = prompts::render(
+            prompts::DEV_PATCH,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("DOCS_DIR", &self.ws.docs_relative()),
+                ("REQ_ID", &self.ws.active_iteration_id()),
+                ("CHANGE_ID", &change.id),
+                ("TITLE", &change.title),
+                ("REASON", &change.reason),
+                ("PM_GUIDE", &pm_guide),
+            ],
+        );
+        if let Some(parent) = self.ws.change_report_path(&change.id).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dev = match self.run_dev("patch", dev_prompt, session).await {
+            Ok(result) => result,
+            Err(err) => {
+                self.pause(format!("调用开发执行补丁失败：{err:#}"))?;
+                return Ok(());
+            }
+        };
+        if let Some(id) = &dev.session_id {
+            self.state.set_dev_session(Some(id.clone()));
+        }
+        if dev.cancelled {
+            self.manual_pause("")?;
+            return Ok(());
+        }
+        if let Some(err) = &dev.error {
+            self.pause(format!(
+                "开发执行补丁失败：{}（{err}）",
+                dev.describe_failure()
+            ))?;
+            return Ok(());
+        }
+        if !crate::workspace::file_is_non_empty(&self.ws.change_report_path(&change.id), 20) {
+            self.pause(format!(
+                "开发没有产出 {}，无法确认补丁完成",
+                self.ws.change_report_path(&change.id).display()
+            ))?;
+            return Ok(());
+        }
+
+        let entry = format!(
+            "## {}\n\n- 类型：补丁\n- 标题：{}\n- 日期：{}\n- 报告：`report/changes/{}.md`\n\n",
+            change.id,
+            change.title,
+            timestamp(),
+            change.id
+        );
+        self.ws.append_changelog(&change.id, &entry)?;
+        let mut done = change.clone();
+        done.status = ChangeStatus::Done;
+        done.result = Some(format!(
+            "已由开发会话完成，补丁报告：report/changes/{}.md",
+            change.id
+        ));
+        self.save_change_record(&done)?;
+        self.state.pending_change = None;
+        self.state.updated_at = timestamp();
+        self.save()?;
+        self.finish_change("补丁完成")?;
+        self.reporter
+            .info(&format!("{} 补丁完成：{}", change.id, change.title));
+        Ok(())
+    }
+
+    /// 执行运维小任务：PM 直接改文档，不启动开发。
+    pub async fn run_ops(&mut self, mut change: ChangeProposal) -> Result<()> {
+        if change.id.trim().is_empty() {
+            change.id = self.state.next_change_id();
+            self.state.pending_change = Some(change.clone());
+            self.save()?;
+        }
+        if self.state.status != StageStatus::OpsRunning {
+            self.set_status(StageStatus::OpsRunning, "开始处理运维任务")?;
+        }
+        self.state.change_phase = Some("ops".to_string());
+        change.status = ChangeStatus::Running;
+        change.result = Some("PM 正在处理文档类小任务".to_string());
+        self.state.pending_change = Some(change.clone());
+        self.save_change_record(&change)?;
+        self.save()?;
+        let prompt = prompts::render(
+            prompts::PM_OPS,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("REQ_ID", &self.ws.active_iteration_id()),
+                ("CHANGE_ID", &change.id),
+                ("TITLE", &change.title),
+                ("REASON", &change.reason),
+                ("REQUIREMENT", &change.requirement),
+            ],
+        );
+        let pm = match self.run_pm_without_shell("ops", prompt).await {
+            Ok(result) => result,
+            Err(err) => {
+                self.pause(format!("调用 PM 处理运维任务失败：{err:#}"))?;
+                return Ok(());
+            }
+        };
+        if pm.cancelled {
+            self.manual_pause("")?;
+            return Ok(());
+        }
+        if let Some(err) = &pm.error {
+            self.pause(format!("PM 处理运维任务失败：{err}"))?;
+            return Ok(());
+        }
+
+        let entry = format!(
+            "## {}\n\n- 类型：运维小任务\n- 标题：{}\n- 日期：{}\n- 说明：{}\n\n",
+            change.id,
+            change.title,
+            timestamp(),
+            pm.final_text.trim()
+        );
+        self.ws.append_changelog(&change.id, &entry)?;
+        let mut done = change.clone();
+        done.status = ChangeStatus::Done;
+        let mut result = format!("PM 已完成：{}", pm.final_text.trim());
+        if change.commit {
+            result.push_str("；已要求调度器提交 git");
+        }
+        done.result = Some(result);
+        // 先写变更单和 CHANGELOG，再提交，保证提交内容包含这次记录。
+        self.save_change_record(&done)?;
+        if change.commit {
+            match self.ws.commit_delivery(&change.id, &change.title) {
+                Ok(hash) => {
+                    self.reporter
+                        .info(&format!("{} 已提交 git：{hash}", change.id));
+                    self.append_event(&format!("{} 运维任务已提交 git：{hash}", change.id));
+                }
+                Err(err) => {
+                    self.pause(format!("运维文档已修改，但 git 提交失败：{err:#}"))?;
+                    return Ok(());
+                }
+            }
+        }
+        self.state.pending_change = None;
+        self.state.updated_at = timestamp();
+        self.save()?;
+        self.finish_change("运维任务完成")?;
+        self.reporter
+            .info(&format!("{} 运维任务完成：{}", change.id, change.title));
+        Ok(())
+    }
+
     /// 把开发报告复制到当前 REQ 的归档目录；同一 REQ 返工时更新同一份。
     fn archive_dev_report(&self) -> Result<PathBuf> {
         self.ws
@@ -941,6 +1281,22 @@ impl Runner {
                     return Ok(());
                 }
                 self.review_loop(StageStatus::AwaitingAcceptance).await
+            }
+            StageStatus::PatchRunning => {
+                let change = self
+                    .state
+                    .pending_change
+                    .clone()
+                    .context("补丁暂停后找不到变更单")?;
+                self.run_patch(change).await
+            }
+            StageStatus::OpsRunning => {
+                let change = self
+                    .state
+                    .pending_change
+                    .clone()
+                    .context("运维任务暂停后找不到变更单")?;
+                self.run_ops(change).await
             }
             StageStatus::Chatting | StageStatus::AwaitingDocConfirm => {
                 self.set_status(from, "从暂停继续")?;
@@ -1475,6 +1831,8 @@ struct RawChange {
     title: String,
     #[serde(default)]
     reason: String,
+    #[serde(default)]
+    commit: bool,
 }
 
 /// 只接受明确标记的 `change` 代码块，避免把普通回答里的 JSON 当动作。
@@ -1501,11 +1859,21 @@ fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposa
     } else {
         raw.reason.trim().to_string()
     };
+    // 用户不再需要单独的 Project 类型；旧建议统一并回新需求。
+    let kind = if raw.kind == ChangeKind::Project {
+        ChangeKind::Feature
+    } else {
+        raw.kind
+    };
     Some(ChangeProposal {
-        kind: raw.kind,
+        id: String::new(),
+        kind,
         title,
         reason,
         requirement: requirement.to_string(),
+        status: ChangeStatus::Proposed,
+        result: None,
+        commit: raw.commit,
         created_at: timestamp(),
     })
 }
@@ -1554,14 +1922,28 @@ fn stage_event_text(
                 format!("{req_id} PM 复审未通过，开发开始修复。")
             }
         }
+        StageStatus::PatchRunning => {
+            format!("{req_id} 开始执行补丁，PM 先补充文档，再由开发在原会话修改。")
+        }
+        StageStatus::OpsRunning => {
+            format!("{req_id} 开始处理运维小任务，PM 直接修改文档。")
+        }
         StageStatus::AwaitingAcceptance => {
             format!("{req_id} PM 复审通过，请验收。")
         }
         StageStatus::Delivered => {
-            format!("{req_id} PM 复审通过，已交付。")
+            if from == StageStatus::PatchRunning {
+                format!("{req_id} 补丁已完成，回到已交付状态。")
+            } else {
+                format!("{req_id} PM 复审通过，已交付。")
+            }
         }
         StageStatus::Accepted => {
-            format!("{req_id} 验收通过，本需求已完成。")
+            if from == StageStatus::PatchRunning || from == StageStatus::OpsRunning {
+                format!("{req_id} 后续变更已完成，回到已完成状态。")
+            } else {
+                format!("{req_id} 验收通过，本需求已完成。")
+            }
         }
         StageStatus::Paused => {
             format!("{req_id} 流程已暂停：{reason}")
@@ -1696,6 +2078,14 @@ mod tests {
         let proposal = parse_change_proposal(reply, "按钮文字改一下").unwrap();
         assert_eq!(proposal.kind, ChangeKind::Patch);
         assert!(!proposal.kind.can_create_iteration());
+    }
+
+    #[test]
+    fn project_proposal_is_normalized_to_feature() {
+        let reply = "```change\n{\"kind\":\"project\",\"title\":\"另一个产品\"}\n```";
+        let proposal = parse_change_proposal(reply, "再做一个新产品").unwrap();
+        assert_eq!(proposal.kind, ChangeKind::Feature);
+        assert!(proposal.kind.can_create_iteration());
     }
 
     #[test]

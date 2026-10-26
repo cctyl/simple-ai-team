@@ -6,8 +6,11 @@ pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
+pub const PM_PATCH: &str = include_str!("../prompts/pm_patch.md");
+pub const PM_OPS: &str = include_str!("../prompts/pm_ops.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
+pub const DEV_PATCH: &str = include_str!("../prompts/dev_patch.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {

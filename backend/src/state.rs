@@ -25,6 +25,10 @@ pub enum StageStatus {
     Reviewing,
     /// 开发正在按检查报告修复
     DevFixing,
+    /// 已验收后正在按补丁修改文档和代码
+    PatchRunning,
+    /// PM 正在直接处理 README、文档、CHANGELOG 等小任务
+    OpsRunning,
     /// 检查通过，已交付（CLI 终态）
     Delivered,
     /// 检查通过，等待用户验收（Web）
@@ -46,6 +50,8 @@ impl StageStatus {
             StageStatus::DevRunning => "开发中",
             StageStatus::Reviewing => "检查中",
             StageStatus::DevFixing => "打回修复中",
+            StageStatus::PatchRunning => "补丁执行中",
+            StageStatus::OpsRunning => "PM 处理中",
             StageStatus::Delivered => "已交付",
             StageStatus::AwaitingAcceptance => "待验收",
             StageStatus::Accepted => "已完成",
@@ -61,6 +67,8 @@ impl StageStatus {
                 | StageStatus::DevRunning
                 | StageStatus::Reviewing
                 | StageStatus::DevFixing
+                | StageStatus::PatchRunning
+                | StageStatus::OpsRunning
         )
     }
 
@@ -72,6 +80,8 @@ impl StageStatus {
             StageStatus::AwaitingDocConfirm => "你",
             StageStatus::DevRunning | StageStatus::DevFixing => "开发",
             StageStatus::Reviewing => "PM",
+            StageStatus::PatchRunning => "PM + 开发",
+            StageStatus::OpsRunning => "PM",
             StageStatus::AwaitingAcceptance | StageStatus::Paused => "你",
             StageStatus::Accepted | StageStatus::Delivered => "无",
             StageStatus::InputReady | StageStatus::DocsReady => "无",
@@ -151,14 +161,43 @@ impl ChangeKind {
             ChangeKind::Patch => "补丁",
             ChangeKind::Feature => "新需求",
             ChangeKind::Module => "模块扩展",
-            ChangeKind::Project => "新项目",
+            // 不再单独创建“新项目”；旧数据里的 project 统一按新需求处理。
+            ChangeKind::Project => "新需求",
             ChangeKind::Ops => "运维小任务",
         }
     }
 
-    /// 当前阶段只有新需求/模块扩展可以直接落成 REQ。
+    /// 新需求/模块扩展（以及旧 project 建议）都可以落成当前项目下的 REQ。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_create_iteration(self) -> bool {
-        matches!(self, ChangeKind::Feature | ChangeKind::Module)
+        matches!(
+            self,
+            ChangeKind::Feature | ChangeKind::Module | ChangeKind::Project
+        )
+    }
+}
+
+/// 变更单的生命周期。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeStatus {
+    #[default]
+    Proposed,
+    Running,
+    Done,
+    Rejected,
+    Superseded,
+}
+
+impl ChangeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proposed => "待确认",
+            Self::Running => "执行中",
+            Self::Done => "已完成",
+            Self::Rejected => "已忽略",
+            Self::Superseded => "已改判",
+        }
     }
 }
 
@@ -166,12 +205,21 @@ impl ChangeKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeProposal {
+    #[serde(default)]
+    pub id: String,
     pub kind: ChangeKind,
     pub title: String,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
     pub requirement: String,
+    #[serde(default)]
+    pub status: ChangeStatus,
+    #[serde(default)]
+    pub result: Option<String>,
+    /// 用户明确说“提交一下”时，Ops 完成后由调度器提交文档。
+    #[serde(default)]
+    pub commit: bool,
     pub created_at: String,
 }
 
@@ -237,6 +285,15 @@ pub struct TaskState {
     /// 当前 REQ 被打回时暂停的后续需求草稿；重新待验收后恢复为待确认建议。
     #[serde(default)]
     pub suspended_change: Option<ChangeProposal>,
+    /// 已用到的变更单序号，用于生成 CHG-001、CHG-002。
+    #[serde(default)]
+    pub change_seq: u32,
+    /// 补丁/Ops 完成后要恢复的交付状态（Accepted 或 Delivered）。
+    #[serde(default)]
+    pub change_return_status: Option<StageStatus>,
+    /// 补丁/Ops 的当前子阶段：patchDocs / patchDev / ops。
+    #[serde(default)]
+    pub change_phase: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -277,9 +334,19 @@ impl TaskState {
             },
             pending_change: None,
             suspended_change: None,
+            change_seq: 0,
+            change_return_status: None,
+            change_phase: None,
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+
+    /// 生成下一张变更单编号，并递增序号。
+    pub fn next_change_id(&mut self) -> String {
+        self.change_seq += 1;
+        self.updated_at = timestamp();
+        format!("CHG-{:03}", self.change_seq)
     }
 
     /// 记录一次状态迁移（相同状态只更新原因，不重复入历史）。
@@ -387,6 +454,8 @@ impl TaskState {
         self.last_error = None;
         self.pending_change = None;
         self.suspended_change = None;
+        self.change_return_status = None;
+        self.change_phase = None;
         self.transition(StageStatus::Chatting, format!("新建需求 {id}"));
         id
     }
@@ -563,6 +632,13 @@ mod tests {
     }
 
     #[test]
+    fn change_ids_are_sequential() {
+        let mut state = TaskState::new("task-new", "新任务", 5);
+        assert_eq!(state.next_change_id(), "CHG-001");
+        assert_eq!(state.next_change_id(), "CHG-002");
+    }
+
+    #[test]
     fn begin_iteration_keeps_previous_requirement() {
         let mut state = TaskState::new("task-new", "新任务", 5);
         state.transition(StageStatus::Accepted, "验收通过");
@@ -590,10 +666,14 @@ mod tests {
     fn suspended_change_pauses_and_resumes() {
         let mut state = TaskState::new("task-new", "新任务", 5);
         state.pending_change = Some(ChangeProposal {
+            id: "CHG-001".to_string(),
             kind: ChangeKind::Feature,
             title: "增加导出".to_string(),
             reason: "新增 AC".to_string(),
             requirement: "增加导出".to_string(),
+            status: ChangeStatus::Proposed,
+            result: None,
+            commit: false,
             created_at: timestamp(),
         });
 

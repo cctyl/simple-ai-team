@@ -4,21 +4,53 @@ import type { Status, Task } from '../api'
 
 const props = defineProps<{ task: Task }>()
 
-const steps = [
+const normalSteps = [
   { key: 'chat', label: '讨论' },
   { key: 'docs', label: '文档' },
   { key: 'dev', label: '开发' },
   { key: 'review', label: '复审' },
   { key: 'accept', label: '验收' },
 ]
+const patchSteps = [
+  { key: 'patchDocs', label: '补丁文档' },
+  { key: 'patchDev', label: '开发修改' },
+]
+const opsSteps = [
+  { key: 'ops', label: 'PM 处理文档' },
+  { key: 'opsDone', label: '完成' },
+]
+
+const isPatch = computed(
+  () =>
+    props.task.status === 'patchRunning' ||
+    (props.task.status === 'paused' && props.task.pausedFrom === 'patchRunning'),
+)
+const isOps = computed(
+  () =>
+    props.task.status === 'opsRunning' ||
+    (props.task.status === 'paused' && props.task.pausedFrom === 'opsRunning'),
+)
+const steps = computed(() => (isPatch.value ? patchSteps : isOps.value ? opsSteps : normalSteps))
 
 const currentStep = computed(() => {
+  if (isPatch.value) return props.task.changePhase === 'patchDev' ? 1 : 0
+  if (isOps.value) return 0
   const status = props.task.status as Status
-  if (status === 'awaitingAcceptance' || status === 'accepted' || status === 'delivered') return 4
+  if (status === 'accepted' || status === 'delivered') return steps.value.length
+  if (status === 'awaitingAcceptance') return 4
   if (status === 'reviewing') return 3
   if (status === 'devRunning' || status === 'devFixing' || status === 'docsReady') return 2
   if (status === 'docsGenerating' || status === 'awaitingDocConfirm') return 1
   return 0
+})
+
+const actorLabel = computed(() => {
+  if (isPatch.value) {
+    if (props.task.changePhase === 'patchDev') return '开发'
+    if (props.task.changePhase === 'patchDocs') return 'PM'
+  }
+  if (isOps.value) return 'PM'
+  return props.task.actor
 })
 
 const tone = computed(() => {
@@ -36,7 +68,7 @@ const tone = computed(() => {
     <div class="status-line">
       <span class="status-pill">{{ task.statusLabel }}</span>
       <span class="actor">
-        当前：<strong>{{ task.actor }}</strong>
+        当前：<strong>{{ actorLabel }}</strong>
         <template v-if="task.busy"> 正在干活…</template>
       </span>
       <span class="spacer"></span>

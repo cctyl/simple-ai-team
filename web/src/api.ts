@@ -7,6 +7,8 @@ export type Status =
   | 'devRunning'
   | 'reviewing'
   | 'devFixing'
+  | 'patchRunning'
+  | 'opsRunning'
   | 'delivered'
   | 'awaitingAcceptance'
   | 'accepted'
@@ -45,10 +47,14 @@ export interface Iteration {
 export type ChangeKind = 'patch' | 'feature' | 'module' | 'project' | 'ops'
 
 export interface ChangeProposal {
+  id: string
   kind: ChangeKind
   title: string
   reason: string
   requirement: string
+  status?: 'proposed' | 'running' | 'done' | 'rejected' | 'superseded'
+  result?: string | null
+  commit?: boolean
   createdAt: string
 }
 
@@ -68,6 +74,7 @@ export interface Task {
   iterations: Iteration[]
   pendingChange?: ChangeProposal | null
   suspendedChange?: ChangeProposal | null
+  changePhase?: 'patchDocs' | 'patchDev' | 'ops' | null
   pausedFrom?: Status | null
   createdAt: string
   updatedAt: string

@@ -26,9 +26,14 @@ const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || read
 const canPause = computed(
   () =>
     props.sending ||
-    ['docsGenerating', 'devRunning', 'reviewing', 'devFixing'].includes(
-      props.task?.status ?? '',
-    ),
+    [
+      'docsGenerating',
+      'devRunning',
+      'reviewing',
+      'devFixing',
+      'patchRunning',
+      'opsRunning',
+    ].includes(props.task?.status ?? ''),
 )
 const canRetry = computed(() => {
   const lastConversation = [...props.messages]
@@ -48,14 +53,38 @@ const changeKindLabel = computed(() => {
     patch: '补丁',
     feature: '新需求',
     module: '模块扩展',
-    project: '新项目',
+    project: '新需求',
     ops: '运维小任务',
   }
   return change.value ? labels[change.value.kind] : ''
 })
 const createableChange = computed(
-  () => change.value?.kind === 'feature' || change.value?.kind === 'module',
+  () =>
+    change.value?.kind === 'feature' ||
+    change.value?.kind === 'module' ||
+    change.value?.kind === 'project',
 )
+const actionableChange = computed(
+  () => Boolean(change.value) && ['patch', 'ops'].includes(change.value?.kind ?? ''),
+)
+const changeActionLabel = computed(() => {
+  if (change.value?.kind === 'patch') return '按补丁执行'
+  if (change.value?.kind === 'ops') return '交给 PM 处理'
+  return awaitingAcceptance.value ? '先验收当前需求' : `创建 ${nextIterationId.value}`
+})
+const changeHint = computed(() => {
+  if (!change.value) return ''
+  if (awaitingAcceptance.value) return '当前需求还未验收，验收通过后才能处理这次变更。'
+  if (change.value.kind === 'patch') {
+    return 'PM 会先补充当前 REQ 文档，再让开发在原来的会话里修改。'
+  }
+  if (change.value.kind === 'ops') {
+    return change.value.commit
+      ? 'PM 直接处理文档，完成后由调度器提交 git。'
+      : 'PM 直接处理 README、文档或 CHANGELOG，不启动开发。'
+  }
+  return `会创建 ${nextIterationId.value}，旧需求文档保持不变。`
+})
 const awaitingAcceptance = computed(() => props.task?.status === 'awaitingAcceptance')
 const nextIterationId = computed(() => {
   const max = (props.task?.iterations ?? []).reduce((value, item) => {
@@ -141,24 +170,23 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <strong class="change-title">{{ change.title }}</strong>
         <p class="change-reason">{{ change.reason }}</p>
-        <p v-if="createableChange && awaitingAcceptance" class="change-hint">
-          当前需求还未验收，验收通过后即可创建 {{ nextIterationId }}。
-        </p>
-        <p v-else-if="!createableChange" class="change-hint">
-          这类变更暂未自动执行。可以先忽略，后续版本会接入补丁和运维任务。
-        </p>
+        <p class="change-hint">{{ changeHint }}</p>
         <div class="change-actions">
           <button
-            v-if="createableChange"
+            v-if="createableChange || actionableChange"
             type="button"
             class="btn primary small"
-            :disabled="awaitingAcceptance"
+            :disabled="
+              awaitingAcceptance ||
+              Boolean(task?.busy) ||
+              !['accepted', 'delivered'].includes(task?.status ?? '')
+            "
             @click="emit('confirmChange')"
           >
-            {{ awaitingAcceptance ? '先验收当前需求' : `创建 ${nextIterationId}` }}
+            {{ changeActionLabel }}
           </button>
           <button type="button" class="btn ghost small" @click="emit('dismissChange')">
-            {{ createableChange ? '暂不处理' : '知道了' }}
+            暂不处理
           </button>
         </div>
       </div>

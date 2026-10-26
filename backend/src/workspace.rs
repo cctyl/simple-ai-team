@@ -4,6 +4,7 @@ use crate::state::TaskState;
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub const DIRS: [&str; 5] = ["input", "docs", "code", "report", "logs"];
 
@@ -302,6 +303,95 @@ impl TaskWorkspace {
         self.root.join("docs/CHANGELOG.md")
     }
 
+    /// 变更单目录：每次 Patch/Ops 都留一份可追溯记录。
+    pub fn changes_dir(&self) -> PathBuf {
+        self.root.join("changes")
+    }
+
+    pub fn change_path(&self, id: &str) -> PathBuf {
+        self.changes_dir().join(format!("{id}.md"))
+    }
+
+    /// 补丁开发报告单独归档，不覆盖原 REQ 的 REPORT.md。
+    pub fn change_report_path(&self, id: &str) -> PathBuf {
+        self.root.join("report/changes").join(format!("{id}.md"))
+    }
+
+    /// 执行受控 git 提交：只允许交付相关路径，不 push、不 force。
+    ///
+    /// 任务目录第一次提交时自动 `git init`，并使用本次命令的临时身份，
+    /// 不修改用户的全局 git 配置。
+    pub fn commit_delivery(&self, change_id: &str, title: &str) -> Result<String> {
+        if !self.root.join(".git").is_dir() {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&self.root)
+                .args(["init", "-q"])
+                .status()
+                .with_context(|| "执行 git init 失败")?;
+            if !status.success() {
+                bail!("git init 失败");
+            }
+        }
+
+        let allowed = ["README.md", "docs", "code", "changes", "report"];
+        let mut paths = Vec::new();
+        for path in allowed {
+            if self.root.join(path).exists() {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            bail!("没有可提交的交付文件");
+        }
+
+        let mut add = Command::new("git");
+        add.arg("-C").arg(&self.root).arg("add").arg("--");
+        add.args(&paths);
+        let status = add.status().with_context(|| "执行 git add 失败")?;
+        if !status.success() {
+            bail!("git add 失败");
+        }
+
+        let cached = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .with_context(|| "检查 git 暂存区失败")?;
+        if cached.success() {
+            bail!("没有可提交的改动");
+        }
+
+        let message = format!("{change_id}: {title}");
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=AI Team",
+                "-c",
+                "user.email=ai-team@local",
+                "-C",
+            ])
+            .arg(&self.root)
+            .args(["commit", "-q", "-m", &message])
+            .status()
+            .with_context(|| "执行 git commit 失败")?;
+        if !status.success() {
+            bail!("git commit 失败");
+        }
+
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .with_context(|| "读取 commit hash 失败")?;
+        if !output.status.success() {
+            bail!("读取 commit hash 失败");
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
     /// 追加一条已验收记录；同一个 REQ 重复验收时保持幂等。
     pub fn append_changelog(&self, iteration_id: &str, entry: &str) -> Result<()> {
         let path = self.changelog_path();
@@ -409,7 +499,7 @@ impl TaskWorkspace {
     /// 列出任务内可预览的文件（docs / report / code / logs / input）。
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
-        for sub in ["input", "docs", "report", "code", "logs"] {
+        for sub in ["input", "docs", "report", "code", "changes", "logs"] {
             collect_entries(&self.root.join(sub), &self.root, 0, &mut entries);
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -717,7 +807,11 @@ mod tests {
         }
         let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         let unique: std::collections::HashSet<&String> = ids.iter().collect();
-        assert_eq!(unique.len(), ids.len(), "并发创建出现了重复任务 ID：{ids:?}");
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "并发创建出现了重复任务 ID：{ids:?}"
+        );
         for id in &ids {
             assert!(base.join(id).join("docs/iterations/REQ-001").is_dir());
         }
@@ -772,6 +866,19 @@ mod tests {
             .unwrap();
         let content = std::fs::read_to_string(ws.changelog_path()).unwrap();
         assert!(content.contains("\n\n## REQ-002「第二个需求」"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_delivery_creates_repo_and_commits_allowed_files() {
+        let base = std::env::temp_dir().join(format!("ai-team-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(ws.root.join("README.md"), "# test\n").unwrap();
+        let hash = ws.commit_delivery("CHG-001", "测试提交").unwrap();
+        assert!(!hash.trim().is_empty());
+        assert!(ws.root.join(".git").is_dir());
+        assert!(ws.commit_delivery("CHG-002", "空提交").is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
