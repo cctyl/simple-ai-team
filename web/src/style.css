@@ -445,8 +445,18 @@ button {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  margin: 0 22px 10px;
-  min-height: 36px;
+  min-height: 0;
+}
+
+.chat-actions {
+  padding: 9px 14px;
+  border-top: 1px solid var(--border);
+  background: #fbfdff;
+}
+
+.chat-actions + .composer {
+  border-top: 0;
+  padding-top: 6px;
 }
 
 .btn {
@@ -885,10 +895,17 @@ button {
 
 .composer {
   display: flex;
+  align-items: flex-end;
   gap: 10px;
   padding: 12px 14px;
   border-top: 1px solid var(--border);
   background: #fbfdff;
+}
+
+.composer-tools {
+  display: flex;
+  flex: none;
+  gap: 8px;
 }
 
 .composer textarea {
@@ -909,8 +926,22 @@ button {
   color: #94a3b8;
 }
 
+.composer-pause {
+  height: 42px;
+  padding: 0 14px;
+  border: 1px solid #fecaca;
+  border-radius: 9px;
+  background: #fff1f2;
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.composer-pause:hover {
+  border-color: #fca5a5;
+  background: #ffe4e6;
+}
+
 .send {
-  align-self: flex-end;
   height: 42px;
   padding: 0 18px;
   border: 0;

@@ -10,7 +10,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   docs: []
   confirm: []
-  pause: []
   resume: []
   accept: []
   rejectAccept: []
@@ -20,11 +19,6 @@ const emit = defineEmits<{
 const status = computed(() => props.task?.status ?? null)
 const busy = computed(() => Boolean(props.task?.busy))
 const pausedFrom = computed(() => props.task?.pausedFrom ?? null)
-const canPause = computed(
-  () =>
-    Boolean(props.running) ||
-    ['docsGenerating', 'devRunning', 'reviewing', 'devFixing'].includes(status.value ?? ''),
-)
 const pausedFromLabel = computed(() => {
   const labels: Record<string, string> = {
     chatting: '需求讨论',
@@ -43,15 +37,6 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
 
 <template>
   <section v-if="task" class="action-bar">
-    <button
-      v-if="canPause"
-      type="button"
-      class="btn ghost danger"
-      @click="emit('pause')"
-    >
-      暂停
-    </button>
-
     <template v-if="status === 'chatting'">
       <button
         type="button"

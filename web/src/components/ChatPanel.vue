@@ -13,6 +13,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   send: [text: string]
   retry: []
+  pause: []
   confirmChange: []
   dismissChange: []
 }>()
@@ -22,6 +23,13 @@ const readonlyBusy = computed(
   () => Boolean(props.task?.busy) && ['devRunning', 'devFixing'].includes(props.task?.status ?? ''),
 )
 const canChat = computed(() => Boolean(props.task) && (!props.task?.busy || readonlyBusy.value))
+const canPause = computed(
+  () =>
+    props.sending ||
+    ['docsGenerating', 'devRunning', 'reviewing', 'devFixing'].includes(
+      props.task?.status ?? '',
+    ),
+)
 const canRetry = computed(() => {
   const lastConversation = [...props.messages]
     .reverse()
@@ -186,6 +194,10 @@ function onKeydown(event: KeyboardEvent) {
       </div>
     </div>
 
+    <div v-if="task && $slots.actions" class="chat-actions">
+      <slot name="actions" />
+    </div>
+
     <div class="composer">
       <textarea
         v-model="draft"
@@ -204,14 +216,24 @@ function onKeydown(event: KeyboardEvent) {
         "
         @keydown="onKeydown"
       ></textarea>
-      <button
-        type="button"
-        class="send"
-        :disabled="!draft.trim() || !canChat || sending"
-        @click="send"
-      >
-        发送
-      </button>
+      <div class="composer-tools">
+        <button
+          v-if="canPause"
+          type="button"
+          class="composer-pause"
+          @click="emit('pause')"
+        >
+          暂停
+        </button>
+        <button
+          type="button"
+          class="send"
+          :disabled="!draft.trim() || !canChat || sending"
+          @click="send"
+        >
+          发送
+        </button>
+      </div>
     </div>
   </section>
 </template>

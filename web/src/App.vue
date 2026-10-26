@@ -563,19 +563,6 @@ onUnmounted(() => {
 
       <StatusBar v-if="current" :task="current" />
 
-      <ActionBar
-        :task="current"
-        :running="sending"
-        :docs-ready="canGenerateDocs"
-        @docs="generateDocs"
-        @confirm="confirmDocs"
-        @pause="pauseTask"
-        @resume="resumeTask"
-        @accept="acceptTask"
-        @reject-accept="askReject"
-        @new-requirement="askNewRequirement"
-      />
-
       <ChatPanel
         :task="current"
         :messages="messages"
@@ -583,9 +570,24 @@ onUnmounted(() => {
         :sending="sending"
         @send="sendMessage"
         @retry="retryLastChat"
+        @pause="pauseTask"
         @confirm-change="confirmChange"
         @dismiss-change="dismissChange"
-      />
+      >
+        <template v-if="current" #actions>
+          <ActionBar
+            :task="current"
+            :running="sending"
+            :docs-ready="canGenerateDocs"
+            @docs="generateDocs"
+            @confirm="confirmDocs"
+            @resume="resumeTask"
+            @accept="acceptTask"
+            @reject-accept="askReject"
+            @new-requirement="askNewRequirement"
+          />
+        </template>
+      </ChatPanel>
     </main>
 
     <RightPanel
