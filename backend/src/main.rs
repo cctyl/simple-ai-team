@@ -11,6 +11,7 @@ mod prompts;
 mod protocol;
 mod server;
 mod state;
+mod store;
 mod timeline;
 mod workspace;
 

@@ -1,5 +1,9 @@
 //! 运行配置：模型、agent 启动命令、超时、打回上限。
+//!
+//! 两层来源：`config.json` 是静态配置（跟仓库走），设置库（SQLite，见 `store.rs`）存
+//! 运行期频繁调整的 CLI/模型/超时。加载时先读文件，再用库里的行覆盖同名项。
 
+use crate::store::{self, SettingsStore};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -108,7 +112,9 @@ pub struct AgentConfig {
     #[serde(default)]
     pub command: Option<CommandSpec>,
 
-    /// 模型标识。省略时不传 --model，由 CLI 自己决定。
+    /// 模型标识。模型平时存在设置库（`store.rs`），`config.json` 不写它；
+    /// 这里保留字段只为兼容旧配置：库里没有该角色的行时才用它，
+    /// 文件与库都没有就不传 `--model`，由 CLI 自己决定。
     #[serde(default)]
     pub model: Option<String>,
 
@@ -148,7 +154,84 @@ impl AgentConfig {
                 .unwrap_or(fallback)
         })
     }
+
+    /// 用设置库/设置面板的值覆盖：CLI 类型、模型、超时。
+    ///
+    /// `command` 指向另一个 CLI 时改回自动探测，避免把 pi 的参数喂给 codebuddy
+    /// （反之亦然）；自定义命令（node 直连等）无法识别时保持原样。
+    pub fn apply_settings(&mut self, settings: &AgentSettings) {
+        if let Some(head) = self.command.as_ref().and_then(|spec| spec.parts().into_iter().next()) {
+            if let Some(other) = CliKind::from_program(head.trim()) {
+                if other != settings.cli {
+                    self.command = None;
+                }
+            }
+        }
+        self.cli = Some(settings.cli);
+        self.model = settings.model.clone();
+        if settings.timeout_minutes.is_some() {
+            self.timeout_minutes = settings.timeout_minutes;
+        }
+    }
 }
+
+/// 角色：设置库按角色存一行，一个任务里 PM 与开发各一份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Pm,
+    Dev,
+}
+
+impl Role {
+    /// 落库标识（与 API、日志一致的小写形式）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Pm => "pm",
+            Role::Dev => "dev",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Pm => "PM",
+            Role::Dev => "开发",
+        }
+    }
+
+    /// 该角色未配置 CLI 时的兜底类型（与内置默认值一致）。
+    pub fn default_cli(self) -> CliKind {
+        match self {
+            Role::Pm => CliKind::Pi,
+            Role::Dev => CliKind::Codebuddy,
+        }
+    }
+
+    /// 该角色未配置超时时的兜底分钟数。
+    pub fn default_timeout_minutes(self) -> u64 {
+        match self {
+            Role::Pm => DEFAULT_PM_TIMEOUT_MINUTES,
+            Role::Dev => DEFAULT_DEV_TIMEOUT_MINUTES,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pm" => Some(Role::Pm),
+            "dev" => Some(Role::Dev),
+            _ => None,
+        }
+    }
+}
+
+/// 设置面板可编辑的三项，同时也是设置库 `agent_settings` 表的一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub cli: CliKind,
+    /// `None` 表示交给 CLI 自选模型。
+    pub model: Option<String>,
+    pub timeout_minutes: Option<u64>,
+}
+
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +250,10 @@ pub struct Config {
 
     #[serde(default = "default_artifact_retry")]
     pub artifact_retry: u32,
+
+    /// 设置库（SQLite）路径。省略时用 `data/ai-team.db`，相对配置文件目录解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_db: Option<String>,
 }
 
 impl Default for Config {
@@ -177,6 +264,16 @@ impl Default for Config {
             dev: default_dev_agent(),
             max_reject_count: default_max_reject(),
             artifact_retry: default_artifact_retry(),
+            settings_db: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn agent_mut(&mut self, role: Role) -> &mut AgentConfig {
+        match role {
+            Role::Pm => &mut self.pm,
+            Role::Dev => &mut self.dev,
         }
     }
 }
@@ -213,13 +310,15 @@ fn default_dev_agent() -> AgentConfig {
     }
 }
 
-/// 已加载的配置，同时记住配置文件所在目录（workspaceRoot 相对它解析）。
+/// 已加载的配置，同时记住配置文件所在目录（workspaceRoot 相对它解析）
+/// 与它的设置库（模型等运行期设置存 SQLite）。
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: Config,
     pub path: PathBuf,
     pub base_dir: PathBuf,
     pub existed: bool,
+    pub store: SettingsStore,
 }
 
 impl LoadedConfig {
@@ -230,7 +329,7 @@ impl LoadedConfig {
             _ => PathBuf::from("."),
         };
 
-        let config = if existed {
+        let mut config = if existed {
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
             let trimmed = raw.trim_start_matches('\u{feff}');
@@ -244,12 +343,37 @@ impl LoadedConfig {
             bail!("配置项 workspaceRoot 不能为空");
         }
 
+        let store = SettingsStore::new(settings_db_path(&config, &base_dir));
+        // 库里的行覆盖文件里的同名项；库不可用（首次运行、权限不足）就退回文件配置，
+        // 不能让设置面板的问题挡住整个调度器。
+        match store.load_all() {
+            Ok(items) => {
+                for (role, settings) in items {
+                    config.agent_mut(role).apply_settings(&settings);
+                }
+            }
+            Err(err) => {
+                eprintln!("[配置] 读取设置库失败，暂时沿用 config.json：{err:#}");
+            }
+        }
+
         Ok(Self {
             config,
             path: path.to_path_buf(),
             base_dir,
             existed,
+            store,
         })
+    }
+
+    /// 把设置写进设置库并同步内存（config.json 不再被改写）。
+    /// 整批落库成功后才更新内存，避免只生效一半。
+    pub fn save_settings(&mut self, items: &[(Role, AgentSettings)]) -> Result<()> {
+        self.store.save(items)?;
+        for (role, settings) in items {
+            self.config.agent_mut(*role).apply_settings(settings);
+        }
+        Ok(())
     }
 
     /// 工作区根目录：命令行覆盖 > 配置项；相对路径按配置文件所在目录解析。
@@ -266,6 +390,27 @@ impl LoadedConfig {
             }
         };
         normalize(path)
+    }
+}
+
+/// 设置库位置：配置项 `settingsDb` > 默认 `<base_dir>/data/ai-team.db`。
+/// 相对路径按配置文件所在目录解析（与 workspaceRoot 一致）。
+fn settings_db_path(config: &Config, base_dir: &Path) -> PathBuf {
+    let raw = config
+        .settings_db
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    match raw {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            normalize(if path.is_absolute() {
+                path
+            } else {
+                base_dir.join(path)
+            })
+        }
+        None => normalize(store::default_db_path(base_dir)),
     }
 }
 
@@ -331,5 +476,104 @@ mod tests {
         let legacy: AgentConfig = serde_json::from_str(r#"{"command":"pi"}"#).unwrap();
         assert_eq!(legacy.cli, None);
         assert_eq!(legacy.cli_kind(CliKind::Codebuddy), CliKind::Pi);
+    }
+
+    fn settings(cli: CliKind, model: Option<&str>, timeout: Option<u64>) -> AgentSettings {
+        AgentSettings {
+            cli,
+            model: model.map(str::to_string),
+            timeout_minutes: timeout,
+        }
+    }
+
+    #[test]
+    fn apply_settings_overrides_cli_model_and_timeout() {
+        let mut agent = AgentConfig::default();
+        agent.apply_settings(&settings(CliKind::Codebuddy, Some("m1"), Some(25)));
+        assert_eq!(agent.cli, Some(CliKind::Codebuddy));
+        assert_eq!(agent.model.as_deref(), Some("m1"));
+        assert_eq!(agent.timeout_minutes, Some(25));
+
+        // 空模型 = 交回 CLI 自选；未给超时则保留原值
+        agent.apply_settings(&settings(CliKind::Codebuddy, None, None));
+        assert_eq!(agent.model, None);
+        assert_eq!(agent.timeout_minutes, Some(25));
+    }
+
+    #[test]
+    fn apply_settings_resets_command_of_other_cli() {
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Single("codebuddy".to_string())),
+            ..Default::default()
+        };
+        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        assert_eq!(agent.command, None, "codebuddy→pi 应改回自动探测");
+
+        // 同 CLI 的命令、以及无法识别的自定义命令都保持不动
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Single("pi".to_string())),
+            ..Default::default()
+        };
+        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        assert!(agent.command.is_some());
+
+        let mut agent = AgentConfig {
+            command: Some(CommandSpec::Many(vec![
+                "node".to_string(),
+                "C:/x/bin/codebuddy.js".to_string(),
+            ])),
+            ..Default::default()
+        };
+        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        assert!(agent.command.is_some(), "node 直连的自定义命令不应被重置");
+    }
+
+    #[test]
+    fn settings_db_path_follows_config_dir_or_explicit_value() {
+        let base = Path::new("backend");
+        assert_eq!(
+            settings_db_path(&Config::default(), base),
+            PathBuf::from("backend/data/ai-team.db")
+        );
+
+        let cfg = Config {
+            settings_db: Some("store/settings.db".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(
+            settings_db_path(&cfg, base),
+            PathBuf::from("backend/store/settings.db")
+        );
+    }
+
+    #[test]
+    fn load_merges_settings_db_over_file() {
+        let dir = std::env::temp_dir().join(format!("ai-team-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"workspaceRoot":"../ws","pm":{"model":"file-pm"},"dev":{"model":"file-dev"}}"#,
+        )
+        .unwrap();
+
+        let loaded = LoadedConfig::load(&path).unwrap();
+        assert_eq!(loaded.config.pm.model.as_deref(), Some("file-pm"));
+
+        // 库里只存了 PM：PM 被覆盖，开发继续用配置文件里的值。
+        let store = SettingsStore::new(settings_db_path(&Config::default(), &dir));
+        store
+            .save(&[(
+                Role::Pm,
+                settings(CliKind::Codebuddy, Some("db-pm"), Some(33)),
+            )])
+            .unwrap();
+
+        let loaded = LoadedConfig::load(&path).unwrap();
+        assert_eq!(loaded.config.pm.model.as_deref(), Some("db-pm"));
+        assert_eq!(loaded.config.pm.cli, Some(CliKind::Codebuddy));
+        assert_eq!(loaded.config.pm.timeout_minutes, Some(33));
+        assert_eq!(loaded.config.dev.model.as_deref(), Some("file-dev"));
     }
 }

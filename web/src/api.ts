@@ -110,7 +110,10 @@ export interface AgentSettings {
 }
 
 export interface AppConfig {
+  /** config.json：静态配置（工作区、命令、打回上限等）。 */
   path: string
+  /** 设置库（SQLite）：CLI/模型/超时的实际存储。 */
+  settingsDb: string
   pm: AgentSettings
   dev: AgentSettings
 }

@@ -36,7 +36,12 @@ npm run build          # vue-tsc -b（类型检查）+ vite build，产物在 we
 
 ### 配置
 
-`backend/config.json`（相对配置文件目录解析 `workspaceRoot`）：`pm`/`dev` 各自可配 `cli`（`pi` / `codebuddy`，省略时从 `command` 首参数推断，再兜底角色默认值）、`command`（字符串或数组）、`model`、`timeoutMinutes`（默认 20/60）、`extraArgs`；`maxRejectCount`（默认 5）、`artifactRetry`（默认 2）。命令行可覆盖：`--config 其他.json --workspace D:\目录 --max-reject 3`。Web 端有 `GET/PUT /api/config`（设置面板），保存后热加载，执行中的操作持旧快照。
+两层，职责不同：
+
+- **`backend/config.json`（静态配置，跟仓库走）**：相对配置文件目录解析 `workspaceRoot`；`pm`/`dev` 各自可配 `cli`（`pi` / `codebuddy`，省略时从 `command` 首参数推断，再兜底角色默认值）、`command`（字符串或数组，`null` = 自动探测）、`timeoutMinutes`（默认 20/60）、`extraArgs`；`maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`（设置库位置，默认 `data/ai-team.db`）。**不放模型**（`model` 键仅为兼容旧配置保留，库里有行时以库为准）。命令行可覆盖：`--config 其他.json --workspace D:\目录 --max-reject 3`。
+- **设置库 SQLite（`backend/data/ai-team.db`，已 gitignore）**：设置面板里改的 CLI 类型、模型、超时存这里，一个角色一行。加载时先读 `config.json`，再用库里的行逐项覆盖；库里没有该角色的行就沿用文件值，库读不出来只打警告、退回文件配置。**保存设置不再改写 `config.json`**，所以改模型不会让版本库里的文件变脏。
+
+Web 端有 `GET/PUT /api/config`（设置面板），保存前校验、单事务写设置库、热加载进内存，执行中的操作持旧快照。
 
 ## 架构
 
@@ -83,7 +88,7 @@ Web:  Chatting → DocsGenerating → AwaitingDocConfirm → DevRunning → Revi
 - `agent/`：进程适配层。`mod.rs` 启动子进程、**提示词一律走 stdin**（规避命令行长度/转义）、并发解析 stdout JSONL 并落盘、超时杀进程树（Windows `taskkill /PID /T /F`）。`pi.rs` / `codebuddy.rs` 构造命令行并解析事件流（pi 用 `--mode json`；codebuddy 用 `-p -y --permission-mode bypassPermissions --output-format stream-json`），按 `CliKind` 选择，与角色无关；会话续接统一走 `agent::Session`（`New`/`Resume`/`ContinueLatest`）。`command.rs` 解析启动命令：显式路径 → `PATH` → npm 全局目录回退；Windows `.cmd` shim 尽量解析 JS 入口用 `node` 直连，否则 `cmd /C` 包一层并加 `CREATE_NO_WINDOW`。
 - `prompts.rs` + `prompts/*.md`：模板编译期内嵌（`include_str!`），运行时只替换占位符（`{{TASK_DIR}}`、`{{DOCS_DIR}}`、`{{HISTORY}}`、`{{MESSAGE}}`、`{{REGRESSION}}`、`{{REVIEW_NO}}`、`{{REVIEW_FILE}}`、`{{REJECT_COUNT}}`）。agent 的行为规则（端口分配、禁批量杀进程、文档格式、AC 写法）全在这些 md 里，属提示词软约束；Rust 测试里有对模板内容的断言。
 - `server.rs`：axum REST + SSE。每任务一把内存锁（重复触发 409）；长操作校验状态后 `tokio::spawn` 后台执行、立即返回 202，进度走 SSE；聊天同步等 PM 回复。CORS 只放行 Vite 源（8788），只绑 `127.0.0.1`。
-- `timeline.rs` / `protocol.rs` / `chat.rs` / `doctor.rs` / `config.rs`：`Reporter` 三路输出（控制台 / `timeline.md` / `scheduler.log`）并向 `EventBus`（broadcast + 800 条环形缓冲，SSE 新连接补发 300 条）发事件；`CHECK` 结论行解析；`chat.jsonl` 读写（`transcript` 排除 `event`）；环境自检；配置加载与默认值。
+- `timeline.rs` / `protocol.rs` / `chat.rs` / `doctor.rs` / `config.rs` / `store.rs`：`Reporter` 三路输出（控制台 / `timeline.md` / `scheduler.log`）并向 `EventBus`（broadcast + 800 条环形缓冲，SSE 新连接补发 300 条）发事件；`CHECK` 结论行解析；`chat.jsonl` 读写（`transcript` 排除 `event`）；环境自检；配置加载与默认值；设置库（SQLite，表 `agent_settings(role, cli, model, timeout_minutes, updated_at)`，用 `PRAGMA user_version` 做 schema 版本，连接短开短关，不放进 axum 共享状态）。
 
 ### 前端（web/src）
 

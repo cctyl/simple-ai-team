@@ -199,25 +199,33 @@ npm run dev
 | POST | `/api/tasks/{id}/accept` | 验收通过 |
 | POST | `/api/tasks/{id}/reject` | 验收打回（202，body 可带 `target=dev/docs`） |
 
-## 6. 配置（`backend/config.json`）
+## 6. 配置（`backend/config.json` + 设置库 SQLite）
+
+配置分两层，职责不同：
+
+- **`config.json`：静态配置**，跟仓库一起走，只放"装环境时才改"的东西（工作区、启动命令、额外参数、打回上限）。**它不存模型**。
+- **设置库（SQLite）：运行期设置**，放设置面板里频繁调整的 CLI 类型、模型、超时。文件在 `<配置文件目录>/data/ai-team.db`（可用 `settingsDb` 改位置），已 gitignore，本地各自一份，不进版本库。
+
+`config.json` 示例：
 
 ```json
 {
   "workspaceRoot": "../workspace",
   "pm": {
-    "command": "pi",
-    "model": "shangtang/glm-5.2",
+    "cli": "pi",
+    "command": null,
     "timeoutMinutes": 20,
     "extraArgs": []
   },
   "dev": {
-    "command": "codebuddy",
-    "model": "deepseek-v4.1-flash",
+    "cli": "pi",
+    "command": null,
     "timeoutMinutes": 60,
     "extraArgs": []
   },
   "maxRejectCount": 5,
-  "artifactRetry": 2
+  "artifactRetry": 2,
+  "settingsDb": "data/ai-team.db"
 }
 ```
 
@@ -225,16 +233,20 @@ npm run dev
 |---|---|
 | `workspaceRoot` | 任务根目录，相对配置文件所在目录解析 |
 | `pm.cli` / `dev.cli` | CLI 类型：`pi` 或 `codebuddy`。省略时从 `command` 首参数推断，再兜底角色默认值（PM=pi、开发=codebuddy）。四种组合都支持，会话策略跟 CLI 走 |
-| `pm.command` / `dev.command` | 启动命令，可写字符串（`"pi"`）或数组（`["node", "C:/.../bin/codebuddy"]`） |
-| `pm.model` / `dev.model` | 每次调用显式传 `--model`，留空则用 CLI 自己的默认模型 |
-| `timeoutMinutes` | 单次调用超时，超时杀进程树并暂停 |
+| `pm.command` / `dev.command` | 启动命令，可写字符串（`"pi"`）或数组（`["node", "C:/.../bin/codebuddy"]`）；`null` 表示自动探测 |
+| `timeoutMinutes` | 单次调用超时，超时杀进程树并暂停（设置库里没有该角色时生效） |
 | `extraArgs` | 追加到命令行的额外参数（高级用法） |
 | `maxRejectCount` | 打回上限，超过进入「已暂停」 |
 | `artifactRetry` | 文档不合格时的补齐重试次数 |
+| `settingsDb` | 设置库位置，相对配置文件所在目录解析；省略时用 `data/ai-team.db`。留空或写错不影响运行，只是退回文件里的设置 |
+
+模型（`pm.model` / `dev.model`）不写在 `config.json` 里：它为每个角色存一行于设置库，由设置面板维护。解析器仍能识别 `model` 键（兼容旧配置），但设置库里有该角色的行时一律以库为准。
 
 命令行还能临时覆盖：`--config 另一个配置.json --workspace D:\其他目录 --max-reject 3`。
 
-Web 界面顶栏的「⚙ 设置」面板可以在线修改 PM/开发的 CLI 类型、模型与超时：走 `GET/PUT /api/config`，保存前校验（非法 CLI 类型、空模型串会被拒绝且不落盘），tmp+rename 原子写回 `config.json` 并热加载进内存；执行中的操作持旧快照，新任务/新阶段即用新配置。
+Web 界面顶栏的「⚙ 设置」面板可以在线修改 PM/开发的 CLI 类型、模型与超时：走 `GET/PUT /api/config`，保存前校验（非法 CLI 类型、越界超时会被拒绝且不落盘），校验通过后单事务写入设置库并热加载进内存；执行中的操作持旧快照，新任务/新阶段即用新配置。**保存不会改写 `config.json`**——改模型这类高频操作只动本地的 SQLite，不会让版本库里的文件变脏。
+
+加载顺序：读 `config.json`（得到启动命令、`cli`、超时等）→ 读设置库里各角色的行，逐项覆盖 `cli` / `model` / `timeoutMinutes`。库里没有该角色的行就沿用文件里的值；模型在文件里没有、库里也没有时，调用不带 `--model`，由 CLI 用自己的默认模型。库读不出来（首次运行、权限问题）打一行警告后继续用文件配置，不会因此卡住调度。`command` 指向另一个 CLI 时（如库里把 CLI 从 codebuddy 改成 pi）自动改回自动探测，避免把参数喂给不匹配的 CLI。
 
 ## 7. 判断规则（为什么它不会"听 AI 说自己做完了"）
 

@@ -3,14 +3,12 @@
   "pm": {
     "cli": "pi",
     "command": null,
-    "model": "shangtang/deepseek-v4-flash",
     "timeoutMinutes": 20,
     "extraArgs": []
   },
   "dev": {
-    "cli": "codebuddy",
+    "cli": "pi",
     "command": null,
-    "model": "hy3",
     "timeoutMinutes": 60,
     "extraArgs": []
   },

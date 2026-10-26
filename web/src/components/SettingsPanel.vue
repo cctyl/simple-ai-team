@@ -18,6 +18,7 @@ const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
 const configPath = ref('')
+const settingsDb = ref('')
 
 const pm = reactive<RoleForm>({ cli: 'pi', model: '', timeoutMinutes: 20 })
 const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '', timeoutMinutes: 60 })
@@ -126,6 +127,7 @@ async function load() {
     fill(pm, config.pm)
     fill(dev, config.dev)
     configPath.value = config.path
+    settingsDb.value = config.settingsDb
     applyStored()
   } catch (err) {
     error.value = (err as Error).message
@@ -272,7 +274,8 @@ onUnmounted(() => {
           <p class="settings-hint">{{ hint('dev') }}</p>
         </section>
 
-        <p class="settings-path" :title="configPath">配置文件：{{ configPath }}</p>
+        <p class="settings-path" :title="settingsDb">设置存储：{{ settingsDb }}（SQLite）</p>
+        <p class="settings-path" :title="configPath">静态配置：{{ configPath }}</p>
         <p v-if="modelsHint" class="settings-models-hint">{{ modelsHint }}</p>
       </template>
 

@@ -1,7 +1,7 @@
 //! Web 服务：REST API + SSE 实时事件 + 静态页面托管。
 
 use crate::chat::{self, ChatMessage};
-use crate::config::{CliKind, LoadedConfig, normalize};
+use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
 use crate::timeline::EventBus;
@@ -815,10 +815,10 @@ async fn reject_docs(
 
 // ---------- 配置 API（设置面板） ----------
 
-/// 单个角色的可编辑设置。
+/// 单个角色的可编辑设置（设置面板提交的形状）。
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentSettings {
+struct AgentSettingsDto {
     /// `pi` 或 `codebuddy`。
     cli: String,
     /// 空串/None 表示由 CLI 自行决定模型。
@@ -828,98 +828,84 @@ struct AgentSettings {
     timeout_minutes: Option<u64>,
 }
 
+impl AgentSettingsDto {
+    /// 校验并转成设置库里的形状；失败返回给前端看的错误信息。
+    fn validate(&self, role: &str) -> std::result::Result<AgentSettings, String> {
+        let cli = CliKind::parse(&self.cli).ok_or_else(|| {
+            format!(
+                "{role} 的 CLI 类型不合法：{}（只能是 pi 或 codebuddy）",
+                self.cli
+            )
+        })?;
+        if let Some(timeout) = self.timeout_minutes {
+            if timeout < 1 {
+                return Err(format!("{role} 的单次超时至少为 1 分钟"));
+            }
+            if timeout > 24 * 60 {
+                return Err(format!("{role} 的单次超时不能超过 1440 分钟"));
+            }
+        }
+        Ok(AgentSettings {
+            cli,
+            model: self
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            timeout_minutes: self.timeout_minutes,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigDto {
+    /// `config.json`（静态配置：工作区、命令、打回上限等）。
     path: String,
-    pm: AgentSettings,
-    dev: AgentSettings,
+    /// 设置库（SQLite，CLI/模型/超时的实际存储）。
+    settings_db: String,
+    pm: AgentSettingsDto,
+    dev: AgentSettingsDto,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConfigUpdate {
-    pm: AgentSettings,
-    dev: AgentSettings,
+    pm: AgentSettingsDto,
+    dev: AgentSettingsDto,
 }
 
-fn agent_settings_dto(
-    cfg: &crate::config::AgentConfig,
-    fallback: CliKind,
-    default_timeout: u64,
-) -> AgentSettings {
-    AgentSettings {
-        cli: cfg.cli_kind(fallback).as_str().to_string(),
+fn agent_settings_dto(cfg: &crate::config::AgentConfig, role: Role) -> AgentSettingsDto {
+    AgentSettingsDto {
+        cli: cfg.cli_kind(role.default_cli()).as_str().to_string(),
         model: cfg
             .model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string),
-        timeout_minutes: Some(cfg.timeout_minutes(default_timeout)),
+        timeout_minutes: Some(cfg.timeout_minutes(role.default_timeout_minutes())),
     }
 }
 
 fn config_dto(loaded: &LoadedConfig) -> ConfigDto {
     ConfigDto {
         path: loaded.path.display().to_string(),
-        pm: agent_settings_dto(
-            &loaded.config.pm,
-            CliKind::Pi,
-            crate::config::DEFAULT_PM_TIMEOUT_MINUTES,
-        ),
-        dev: agent_settings_dto(
-            &loaded.config.dev,
-            CliKind::Codebuddy,
-            crate::config::DEFAULT_DEV_TIMEOUT_MINUTES,
-        ),
+        settings_db: loaded.store.path().display().to_string(),
+        pm: agent_settings_dto(&loaded.config.pm, Role::Pm),
+        dev: agent_settings_dto(&loaded.config.dev, Role::Dev),
     }
 }
 
-/// 把面板提交的设置合并进配置；校验失败返回错误信息，不改动原配置。
+/// 校验面板提交的设置并写进内存里的副本；校验失败返回错误信息，不改动原配置。
 fn apply_agent_settings(
     agent: &mut crate::config::AgentConfig,
-    role: &str,
-    settings: &AgentSettings,
-) -> std::result::Result<(), String> {
-    let cli = CliKind::parse(&settings.cli).ok_or_else(|| {
-        format!(
-            "{role} 的 CLI 类型不合法：{}（只能是 pi 或 codebuddy）",
-            settings.cli
-        )
-    })?;
-    let model = settings
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string);
-    if let Some(timeout) = settings.timeout_minutes {
-        if timeout < 1 {
-            return Err(format!("{role} 的单次超时至少为 1 分钟"));
-        }
-        if timeout > 24 * 60 {
-            return Err(format!("{role} 的单次超时不能超过 1440 分钟"));
-        }
-    }
-
-    // command 指向另一个 CLI 时改回自动探测，避免 pi 的参数喂给 codebuddy（反之亦然）；
-    // 自定义命令（node 直连等）无法识别时保持原样，不擅自破坏高级配置。
-    if let Some(spec) = &agent.command {
-        if let Some(head) = spec.parts().first() {
-            if let Some(other) = CliKind::from_program(head.trim()) {
-                if other != cli {
-                    agent.command = None;
-                }
-            }
-        }
-    }
-
-    agent.cli = Some(cli);
-    agent.model = model;
-    if settings.timeout_minutes.is_some() {
-        agent.timeout_minutes = settings.timeout_minutes;
-    }
-    Ok(())
+    role: Role,
+    dto: &AgentSettingsDto,
+) -> std::result::Result<AgentSettings, String> {
+    let settings = dto.validate(role.label())?;
+    agent.apply_settings(&settings);
+    Ok(settings)
 }
 
 async fn get_config(State(app): State<Arc<AppState>>) -> Json<ConfigDto> {
@@ -958,7 +944,8 @@ async fn list_models(
     Ok(Json(models))
 }
 
-/// 校验 + 原子落盘（tmp+rename，与 state.json 同一套写法），随后热加载进内存。
+/// 校验 + 写入设置库（SQLite，单事务），随后热加载进内存。
+/// `config.json` 不参与写入：它只放静态配置，模型这类高频改动不应让文件变脏。
 async fn put_config(
     State(app): State<Arc<AppState>>,
     Json(req): Json<ConfigUpdate>,
@@ -967,29 +954,14 @@ async fn put_config(
 
     let mut pm = loaded.config.pm.clone();
     let mut dev = loaded.config.dev.clone();
-    apply_agent_settings(&mut pm, "PM", &req.pm).map_err(ApiError::bad_request)?;
-    apply_agent_settings(&mut dev, "开发", &req.dev).map_err(ApiError::bad_request)?;
+    let pm_settings = apply_agent_settings(&mut pm, Role::Pm, &req.pm).map_err(ApiError::bad_request)?;
+    let dev_settings = apply_agent_settings(&mut dev, Role::Dev, &req.dev).map_err(ApiError::bad_request)?;
+
+    loaded
+        .save_settings(&[(Role::Pm, pm_settings), (Role::Dev, dev_settings)])
+        .map_err(|err| ApiError::internal(format!("写入设置库失败：{err:#}")))?;
     loaded.config.pm = pm;
     loaded.config.dev = dev;
-
-    let text = serde_json::to_string_pretty(&loaded.config)
-        .map_err(|err| ApiError::internal(format!("序列化配置失败：{err}")))?;
-    let path = loaded.path.clone();
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &text)
-        .and_then(|()| {
-            if path.exists() {
-                std::fs::remove_file(&path)
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            ApiError::internal(format!("写入配置文件失败：{}（{err}）", path.display()))
-        })?;
-    loaded.existed = true;
 
     app.store_cfg(loaded);
     Ok(Json(config_dto(&app.cfg())))
@@ -1189,10 +1161,10 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, CommandSpec};
+    use crate::config::AgentConfig;
 
-    fn settings(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettings {
-        AgentSettings {
+    fn dto(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettingsDto {
+        AgentSettingsDto {
             cli: cli.to_string(),
             model: model.map(str::to_string),
             timeout_minutes: timeout,
@@ -1200,53 +1172,40 @@ mod tests {
     }
 
     #[test]
-    fn apply_settings_rejects_bad_cli_and_timeout() {
-        let mut agent = AgentConfig::default();
-        assert!(apply_agent_settings(&mut agent, "PM", &settings("claude", None, None)).is_err());
-        assert!(apply_agent_settings(&mut agent, "PM", &settings("pi", None, Some(0))).is_err());
+    fn settings_dto_rejects_bad_cli_and_timeout() {
+        assert!(dto("claude", None, None).validate("PM").is_err());
+        assert!(dto("pi", None, Some(0)).validate("PM").is_err());
+        assert!(dto("pi", None, Some(24 * 60 + 1)).validate("PM").is_err());
     }
 
     #[test]
     fn apply_settings_trims_model_and_updates_cli() {
         let mut agent = AgentConfig::default();
-        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("  m1  "), Some(15))).unwrap();
+        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("  m1  "), Some(15))).unwrap();
         assert_eq!(agent.cli, Some(CliKind::Pi));
         assert_eq!(agent.model.as_deref(), Some("m1"));
         assert_eq!(agent.timeout_minutes, Some(15));
 
         // 空模型 = 交给 CLI 自选
-        apply_agent_settings(&mut agent, "PM", &settings("pi", Some("   "), None)).unwrap();
+        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("   "), None)).unwrap();
         assert_eq!(agent.model, None);
     }
 
     #[test]
-    fn apply_settings_resets_command_pointing_to_other_cli() {
-        let mut agent = AgentConfig {
-            command: Some(CommandSpec::Single("codebuddy".to_string())),
-            ..Default::default()
-        };
-        apply_agent_settings(&mut agent, "PM", &settings("pi", None, None)).unwrap();
-        assert_eq!(agent.command, None, "codebuddy→pi 应改回自动探测");
-
-        // 同 CLI 的命令保持不动
-        let mut agent = AgentConfig {
-            command: Some(CommandSpec::Single("pi".to_string())),
-            ..Default::default()
-        };
-        apply_agent_settings(&mut agent, "PM", &settings("pi", None, None)).unwrap();
-        assert!(agent.command.is_some());
-    }
-
-    #[test]
-    fn apply_settings_keeps_custom_node_command() {
-        let mut agent = AgentConfig {
-            command: Some(CommandSpec::Many(vec![
-                "node".to_string(),
-                "C:/x/bin/codebuddy.js".to_string(),
-            ])),
-            ..Default::default()
-        };
-        apply_agent_settings(&mut agent, "开发", &settings("codebuddy", None, None)).unwrap();
-        assert!(agent.command.is_some(), "node 直连的自定义命令不应被重置");
+    fn config_dto_reports_both_paths() {
+        let dir = std::env::temp_dir().join(format!("ai-team-server-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loaded = LoadedConfig::load(&dir.join("config.json"))
+            .expect("配置文件缺失时应使用内置默认值");
+        let dto = config_dto(&loaded);
+        assert!(
+            dto.settings_db.ends_with("ai-team.db"),
+            "设置库应落在配置文件旁：{}",
+            dto.settings_db
+        );
+        assert!(dto.settings_db.starts_with(&dir.display().to_string()));
+        assert_eq!(dto.pm.cli, "pi");
+        assert_eq!(dto.dev.cli, "codebuddy");
     }
 }

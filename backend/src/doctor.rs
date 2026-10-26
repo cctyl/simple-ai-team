@@ -13,6 +13,7 @@ pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
     if !loaded.existed {
         reporter.warn("配置文件不存在，当前使用内置默认值（不会自动创建文件）");
     }
+    reporter.info(&format!("设置库：{}", loaded.store.path().display()));
     reporter.info(&format!("工作区目录：{}", workspace_root.display()));
     reporter.info(&format!(
         "打回上限：{} 次；产物补齐重试：{} 次",
