@@ -126,6 +126,13 @@ button {
   border-color: rgba(148, 163, 184, 0.55);
 }
 
+.new-session:disabled {
+  opacity: 0.6;
+  cursor: progress;
+  background: rgba(148, 163, 184, 0.1);
+  border-color: rgba(148, 163, 184, 0.3);
+}
+
 .plus {
   font-size: 16px;
   line-height: 1;

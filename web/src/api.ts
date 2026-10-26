@@ -154,8 +154,9 @@ export const api = {
   listModels: (cli: CliKind, refresh = false) =>
     request<ModelInfo[]>(`/models?cli=${cli}${refresh ? '&refresh=true' : ''}`),
   listTasks: () => request<Task[]>('/tasks'),
-  createTask: (title?: string) =>
-    request<Task>('/tasks', { method: 'POST', body: JSON.stringify({ title }) }),
+  /** requestId 用于幂等：同一次点击重复提交时后端只建一个会话。 */
+  createTask: (title?: string, requestId?: string) =>
+    request<Task>('/tasks', { method: 'POST', body: JSON.stringify({ title, requestId }) }),
   getTask: (id: string) => request<Task>(`/tasks/${id}`),
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),

@@ -43,6 +43,7 @@ const truncated = ref(false)
 const loadingFile = ref(false)
 const showFilePreview = ref(false)
 const loadingTasks = ref(true)
+const creating = ref(false)
 const sending = ref(false)
 const pendingMessage = ref('')
 const toast = ref('')
@@ -135,25 +136,32 @@ async function loadTask(id: string) {
 
 async function loadActivity(id: string) {
   try {
-    events.value = await api.activity(id)
+    const list = await api.activity(id)
+    // 请求在途时用户可能已经切到别的会话，过期的响应不能覆盖当前面板。
+    if (currentId.value !== id) return
+    events.value = list
   } catch {
-    events.value = []
+    if (currentId.value === id) events.value = []
   }
 }
 
 async function loadChat(id: string) {
   try {
-    messages.value = await api.chat(id)
+    const list = await api.chat(id)
+    if (currentId.value !== id) return
+    messages.value = list
   } catch {
-    messages.value = []
+    if (currentId.value === id) messages.value = []
   }
 }
 
 async function loadFiles(id: string) {
   try {
-    files.value = await api.files(id)
+    const list = await api.files(id)
+    if (currentId.value !== id) return
+    files.value = list
   } catch {
-    files.value = []
+    if (currentId.value === id) files.value = []
   }
 }
 
@@ -191,14 +199,24 @@ async function selectTask(id: string) {
   if ((current.value as Task | null)?.status === 'chatting') tab.value = 'activity'
 }
 
+function newRequestId(): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  return uuid ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
 async function createTask() {
+  // 建会话期间锁住入口：点击无响应时再点一次不会变成两个会话。
+  if (creating.value) return
+  creating.value = true
   try {
-    const task = await api.createTask()
-    tasks.value.unshift(task)
+    const task = await api.createTask(undefined, newRequestId())
+    if (!tasks.value.some((item) => item.id === task.id)) tasks.value.unshift(task)
     notify('会话已创建')
     await selectTask(task.id)
   } catch (error) {
     notify((error as Error).message)
+  } finally {
+    creating.value = false
   }
 }
 
@@ -291,6 +309,10 @@ async function resumeTask() {
 
 async function generateDocs() {
   if (!currentId.value) return
+  if (sending.value || current.value?.busy) {
+    notify('PM 还在回复，请等回复完成后再生成文档')
+    return
+  }
   try {
     await api.generateDocs(currentId.value)
     notify('已开始生成文档，稍后右侧「文件」里可以查看')
@@ -302,6 +324,10 @@ async function generateDocs() {
 
 async function confirmDocs() {
   if (!currentId.value) return
+  if (sending.value || current.value?.busy) {
+    notify('PM 还在处理消息，请完成后再确认文档')
+    return
+  }
   try {
     await api.confirmDocs(currentId.value)
     notify('已开始开发，进度会实时显示')
@@ -495,6 +521,7 @@ onUnmounted(() => {
       :tasks="tasks"
       :current-id="currentId"
       :loading="loadingTasks"
+      :creating="creating"
       @select="selectTask"
       @create="createTask"
       @rename="renameTask"

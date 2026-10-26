@@ -47,14 +47,29 @@ impl TaskWorkspace {
             .with_context(|| format!("创建工作区根目录失败：{}", base.display()))?;
 
         let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let mut task_id = format!("task-{stamp}");
-        let mut seq = 2;
-        while base.join(&task_id).exists() {
-            task_id = format!("task-{stamp}-{seq}");
-            seq += 1;
-        }
+        // 用 create_dir 的原子性占位，而不是先 exists() 再 create_dir_all：
+        // 后者在两次创建并发时会同时通过存在性检查、选中同一个目录，
+        // 导致两个会话共用 state.json 并互相清空 chat.jsonl。
+        let mut seq = 1u32;
+        let (task_id, root) = loop {
+            let task_id = if seq == 1 {
+                format!("task-{stamp}")
+            } else {
+                format!("task-{stamp}-{seq}")
+            };
+            let root = base.join(&task_id);
+            match std::fs::create_dir(&root) {
+                Ok(()) => break (task_id, root),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    seq += 1;
+                    if seq > 999 {
+                        bail!("同一秒内创建的任务过多，请稍后再试");
+                    }
+                }
+                Err(err) => bail!("创建任务目录失败：{}（{err}）", root.display()),
+            }
+        };
 
-        let root = base.join(&task_id);
         for dir in DIRS {
             std::fs::create_dir_all(root.join(dir))
                 .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
@@ -685,6 +700,28 @@ mod tests {
         .unwrap();
         assert_eq!(count_ac_items(&file), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_create_gets_distinct_task_dirs() {
+        let base = std::env::temp_dir().join(format!("ai-team-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let base = base.clone();
+            handles.push(std::thread::spawn(move || {
+                TaskWorkspace::create(&base, None).unwrap().task_id
+            }));
+        }
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "并发创建出现了重复任务 ID：{ids:?}");
+        for id in &ids {
+            assert!(base.join(id).join("docs/iterations/REQ-001").is_dir());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

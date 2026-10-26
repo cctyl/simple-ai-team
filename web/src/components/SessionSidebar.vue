@@ -5,6 +5,7 @@ defineProps<{
   tasks: Task[]
   currentId: string | null
   loading: boolean
+  creating: boolean
 }>()
 
 const emit = defineEmits<{
@@ -43,8 +44,8 @@ function rename(task: Task) {
       </div>
     </div>
 
-    <button class="new-session" type="button" @click="emit('create')">
-      <span class="plus">+</span> 新建会话
+    <button class="new-session" type="button" :disabled="creating" @click="emit('create')">
+      <span class="plus">+</span> {{ creating ? '创建中…' : '新建会话' }}
     </button>
 
     <div class="session-head">

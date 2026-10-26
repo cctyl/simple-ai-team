@@ -37,12 +37,36 @@ pub struct AppState {
     locks: Locks,
     chat_locks: Locks,
     pause_signals: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// 建会话串行化：同一秒内的并发请求不能再挑到同一个任务目录。
+    create_gate: tokio::sync::Mutex<()>,
+    /// 客户端幂等键 → 已建任务 ID，短时间内重复提交直接复用。
+    created: Mutex<HashMap<String, (String, std::time::Instant)>>,
 }
 
 impl AppState {
     /// 取当前配置快照（克隆开销可忽略：仅路径与少量标量）。
     fn cfg(&self) -> LoadedConfig {
         self.cfg.read().expect("配置读取锁不应中毒").clone()
+    }
+
+    /// 幂等键对应的已建任务（十分钟内有效）。
+    fn cached_create(&self, key: &str) -> Option<String> {
+        let cache = self.created.lock().ok()?;
+        cache
+            .get(key)
+            .filter(|(_, at)| at.elapsed().as_secs() < 600)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn remember_create(&self, key: &str, task_id: &str) {
+        let Ok(mut cache) = self.created.lock() else {
+            return;
+        };
+        cache.retain(|_, (_, at)| at.elapsed().as_secs() < 600);
+        cache.insert(
+            key.to_string(),
+            (task_id.to_string(), std::time::Instant::now()),
+        );
     }
 
     fn store_cfg(&self, loaded: LoadedConfig) {
@@ -245,6 +269,9 @@ async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto
 struct CreateTask {
     #[serde(default)]
     title: Option<String>,
+    /// 客户端为一次点击生成的幂等键：重复提交（双击、自动重试）只建一个会话。
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 async fn create_task(
@@ -256,10 +283,30 @@ async fn create_task(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "新会话".to_string());
+    let request_id = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string);
+
+    // 建会话整体串行：并发请求排队进来，后到者要么命中幂等键，要么拿到下一个目录编号。
+    let _gate = app.create_gate.lock().await;
+    if let Some(key) = request_id.as_deref() {
+        if let Some(task_id) = app.cached_create(key) {
+            let ws = TaskWorkspace::open(&app.root, &task_id).map_err(ApiError::internal)?;
+            let state = load_state(&ws)?;
+            return Ok(Json(task_dto(&state, &ws)));
+        }
+    }
+
     let ws = TaskWorkspace::create(&app.root, Some(&title)).map_err(ApiError::internal)?;
     std::fs::write(ws.chat_path(), "").map_err(ApiError::internal)?;
     let runner = Runner::start_session(&app.cfg(), ws.clone(), &title, Some(app.bus.clone()))
         .map_err(ApiError::internal)?;
+    if let Some(key) = request_id.as_deref() {
+        app.remember_create(key, &ws.task_id);
+    }
     Ok(Json(task_dto(&runner.state, &ws)))
 }
 
@@ -720,6 +767,17 @@ async fn generate_docs(
     {
         return Err(ApiError::bad_request("先和 PM 聊聊需求，再生成文档"));
     }
+    if matches!(
+        state.status,
+        StageStatus::Chatting | StageStatus::AwaitingDocConfirm
+    ) {
+        let messages = crate::chat::load(&ws.chat_path());
+        if crate::chat::last_pending_user(&messages).is_some() {
+            return Err(ApiError::conflict(
+                "PM 还在回复最后一条消息，请等回复完成后再生成文档",
+            ));
+        }
+    }
     let guard = app
         .locks
         .try_acquire(&id)
@@ -954,8 +1012,10 @@ async fn put_config(
 
     let mut pm = loaded.config.pm.clone();
     let mut dev = loaded.config.dev.clone();
-    let pm_settings = apply_agent_settings(&mut pm, Role::Pm, &req.pm).map_err(ApiError::bad_request)?;
-    let dev_settings = apply_agent_settings(&mut dev, Role::Dev, &req.dev).map_err(ApiError::bad_request)?;
+    let pm_settings =
+        apply_agent_settings(&mut pm, Role::Pm, &req.pm).map_err(ApiError::bad_request)?;
+    let dev_settings =
+        apply_agent_settings(&mut dev, Role::Dev, &req.dev).map_err(ApiError::bad_request)?;
 
     loaded
         .save_settings(&[(Role::Pm, pm_settings), (Role::Dev, dev_settings)])
@@ -1083,6 +1143,8 @@ pub async fn serve(
         locks: Locks::default(),
         chat_locks: Locks::default(),
         pause_signals: Mutex::new(HashMap::new()),
+        create_gate: tokio::sync::Mutex::new(()),
+        created: Mutex::new(HashMap::new()),
     });
 
     let api = Router::new()
@@ -1196,8 +1258,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ai-team-server-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let loaded = LoadedConfig::load(&dir.join("config.json"))
-            .expect("配置文件缺失时应使用内置默认值");
+        let loaded =
+            LoadedConfig::load(&dir.join("config.json")).expect("配置文件缺失时应使用内置默认值");
         let dto = config_dto(&loaded);
         assert!(
             dto.settings_db.ends_with("ai-team.db"),

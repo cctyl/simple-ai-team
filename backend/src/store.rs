@@ -147,10 +147,8 @@ mod tests {
     }
 
     fn temp_store(tag: &str) -> SettingsStore {
-        let dir = std::env::temp_dir().join(format!(
-            "ai-team-store-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ai-team-store-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         SettingsStore::new(dir.join("data").join("ai-team.db"))
     }

@@ -49,13 +49,39 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
     </button>
 
     <template v-if="status === 'chatting'">
-      <button type="button" class="btn primary" @click="emit('docs')">生成文档</button>
-      <span class="hint">PM 会把讨论结论落成需求、验收标准、交接说明三份文档。</span>
+      <button
+        type="button"
+        class="btn primary"
+        :disabled="running || busy"
+        @click="emit('docs')"
+      >
+        生成文档
+      </button>
+      <span class="hint">
+        {{
+          running
+            ? 'PM 正在回复，等回复完成后再生成文档。'
+            : 'PM 会把讨论结论落成需求、验收标准、交接说明三份文档。'
+        }}
+      </span>
     </template>
 
     <template v-else-if="status === 'awaitingDocConfirm'">
-      <button type="button" class="btn primary" @click="emit('confirm')">确认并开始开发</button>
-      <span class="hint">要改文档直接在左侧聊天里告诉 PM，PM 会改完并说明；确认前会自动校验文档。</span>
+      <button
+        type="button"
+        class="btn primary"
+        :disabled="running || busy"
+        @click="emit('confirm')"
+      >
+        确认并开始开发
+      </button>
+      <span class="hint">
+        {{
+          running
+            ? 'PM 正在处理消息，完成后可以确认文档。'
+            : '要改文档直接在左侧聊天里告诉 PM，PM 会改完并说明；确认前会自动校验文档。'
+        }}
+      </span>
     </template>
 
     <template v-else-if="status === 'docsReady'">

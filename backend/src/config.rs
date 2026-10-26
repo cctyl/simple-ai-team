@@ -160,7 +160,11 @@ impl AgentConfig {
     /// `command` 指向另一个 CLI 时改回自动探测，避免把 pi 的参数喂给 codebuddy
     /// （反之亦然）；自定义命令（node 直连等）无法识别时保持原样。
     pub fn apply_settings(&mut self, settings: &AgentSettings) {
-        if let Some(head) = self.command.as_ref().and_then(|spec| spec.parts().into_iter().next()) {
+        if let Some(head) = self
+            .command
+            .as_ref()
+            .and_then(|spec| spec.parts().into_iter().next())
+        {
             if let Some(other) = CliKind::from_program(head.trim()) {
                 if other != settings.cli {
                     self.command = None;
@@ -231,7 +235,6 @@ pub struct AgentSettings {
     pub model: Option<String>,
     pub timeout_minutes: Option<u64>,
 }
-
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
