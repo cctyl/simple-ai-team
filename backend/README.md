@@ -193,8 +193,8 @@ npm run dev
 | POST | `/api/tasks/{id}/iterations` | 已交付后手动开启下一需求，新建 `REQ-002` |
 | POST | `/api/tasks/{id}/change/confirm` | 按变更单类型执行：补丁、Ops 或新建 REQ |
 | DELETE | `/api/tasks/{id}/change` | 忽略当前变更单 |
-| POST | `/api/tasks/{id}/change/confirm` | 按 PM 的变更建议创建新 REQ |
-| DELETE | `/api/tasks/{id}/change` | 忽略当前变更建议 |
+| POST | `/api/tasks/{id}/action/confirm` | 确认当前阶段动作（生成文档、开始开发、验收、打回） |
+| DELETE | `/api/tasks/{id}/action` | 取消当前动作提案 |
 | GET | `/api/tasks/{id}/chat` | 聊天记录 |
 | POST | `/api/tasks/{id}/chat` | 给 PM 发消息（同步返回回复） |
 | GET | `/api/tasks/{id}/events` | SSE 实时事件 |

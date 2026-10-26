@@ -201,6 +201,59 @@ impl ChangeStatus {
     }
 }
 
+/// 当前阶段可由 PM 提议、用户最终确认的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActionKind {
+    GenerateDocs,
+    StartDev,
+    Accept,
+    RejectAcceptance,
+}
+
+impl ActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GenerateDocs => "生成文档",
+            Self::StartDev => "开始开发",
+            Self::Accept => "验收通过",
+            Self::RejectAcceptance => "打回修改",
+        }
+    }
+
+    pub fn allowed_in(self, status: StageStatus) -> bool {
+        match self {
+            Self::GenerateDocs => status == StageStatus::Chatting,
+            Self::StartDev => matches!(
+                status,
+                StageStatus::AwaitingDocConfirm | StageStatus::DocsReady
+            ),
+            Self::Accept | Self::RejectAcceptance => status == StageStatus::AwaitingAcceptance,
+        }
+    }
+}
+
+/// PM 对当前阶段下一步给出的建议；用户确认前不执行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionProposal {
+    #[serde(default)]
+    pub id: String,
+    pub kind: ActionKind,
+    #[serde(default)]
+    pub reason: String,
+    /// 仅打回动作使用：dev / docs。
+    #[serde(default)]
+    pub target: Option<String>,
+    /// 仅打回动作使用：不通过的 AC 编号。
+    #[serde(default)]
+    pub acs: Vec<String>,
+    /// 仅打回动作使用：补充说明。
+    #[serde(default)]
+    pub note: Option<String>,
+    pub created_at: String,
+}
+
 /// PM 对用户后续输入给出的变更建议，等待用户确认或改判。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,12 +335,18 @@ pub struct TaskState {
     /// 已交付后，PM 对最近一条用户消息给出的变更建议；确认或忽略后清空。
     #[serde(default)]
     pub pending_change: Option<ChangeProposal>,
+    /// 当前阶段 PM 提出、等待用户最终确认的动作。
+    #[serde(default)]
+    pub pending_action: Option<ActionProposal>,
     /// 当前 REQ 被打回时暂停的后续需求草稿；重新待验收后恢复为待确认建议。
     #[serde(default)]
     pub suspended_change: Option<ChangeProposal>,
     /// 已用到的变更单序号，用于生成 CHG-001、CHG-002。
     #[serde(default)]
     pub change_seq: u32,
+    /// 已用到的动作提案序号，用于生成 ACT-001、ACT-002。
+    #[serde(default)]
+    pub action_seq: u32,
     /// 补丁/Ops 完成后要恢复的交付状态（Accepted 或 Delivered）。
     #[serde(default)]
     pub change_return_status: Option<StageStatus>,
@@ -333,8 +392,10 @@ impl TaskState {
                 iterations: vec![iteration],
             },
             pending_change: None,
+            pending_action: None,
             suspended_change: None,
             change_seq: 0,
+            action_seq: 0,
             change_return_status: None,
             change_phase: None,
             created_at: now.clone(),
@@ -347,6 +408,13 @@ impl TaskState {
         self.change_seq += 1;
         self.updated_at = timestamp();
         format!("CHG-{:03}", self.change_seq)
+    }
+
+    /// 生成下一个动作提案编号。
+    pub fn next_action_id(&mut self) -> String {
+        self.action_seq += 1;
+        self.updated_at = timestamp();
+        format!("ACT-{:03}", self.action_seq)
     }
 
     /// 记录一次状态迁移（相同状态只更新原因，不重复入历史）。
@@ -453,6 +521,7 @@ impl TaskState {
         self.artifacts = Artifacts::default();
         self.last_error = None;
         self.pending_change = None;
+        self.pending_action = None;
         self.suspended_change = None;
         self.change_return_status = None;
         self.change_phase = None;
@@ -636,6 +705,8 @@ mod tests {
         let mut state = TaskState::new("task-new", "新任务", 5);
         assert_eq!(state.next_change_id(), "CHG-001");
         assert_eq!(state.next_change_id(), "CHG-002");
+        assert_eq!(state.next_action_id(), "ACT-001");
+        assert_eq!(state.next_action_id(), "ACT-002");
     }
 
     #[test]

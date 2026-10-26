@@ -6,6 +6,7 @@ const props = defineProps<{
   task: Task | null
   running?: boolean
   docsReady?: boolean
+  pendingAction?: boolean
 }>()
 const emit = defineEmits<{
   docs: []
@@ -38,7 +39,7 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
 </script>
 
 <template>
-  <section v-if="task" class="action-bar">
+  <section v-if="task && !pendingAction" class="action-bar">
     <template v-if="status === 'chatting'">
       <button
         type="button"

@@ -11,7 +11,8 @@ use crate::config::{
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict};
 use crate::state::{
-    ChangeKind, ChangeProposal, ChangeStatus, IterationKind, StageStatus, TaskState, timestamp,
+    ActionKind, ActionProposal, ChangeKind, ChangeProposal, ChangeStatus, IterationKind,
+    StageStatus, TaskState, timestamp,
 };
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
@@ -294,6 +295,8 @@ impl Runner {
 
     fn set_status(&mut self, to: StageStatus, reason: &str) -> Result<()> {
         let from = self.state.status;
+        // 阶段一旦变化，旧的动作提案就失效，避免卡片跨阶段误执行。
+        self.state.pending_action = None;
         self.state.transition(to, reason);
         self.save()?;
         if from != to {
@@ -575,6 +578,26 @@ impl Runner {
             "当前是「需求讨论」阶段。不要写任何文件、不要运行修改工作区的命令，只负责把需求聊清楚。"
                 .to_string()
         };
+        let can_propose_action = !readonly
+            && matches!(
+                self.state.status,
+                StageStatus::Chatting
+                    | StageStatus::AwaitingDocConfirm
+                    | StageStatus::AwaitingAcceptance
+            );
+        let action_rule = if can_propose_action {
+            let allowed = match self.state.status {
+                StageStatus::Chatting => "generate_docs",
+                StageStatus::AwaitingDocConfirm => "start_dev",
+                StageStatus::AwaitingAcceptance => "accept / reject_acceptance",
+                _ => "",
+            };
+            format!(
+                "# 动作提案\n\n当前阶段只允许这些动作：`{allowed}`。\n\n用户用自然语言要求推进阶段时，不要直接执行，也不要说已经执行；在回复末尾追加一个 `action` 代码块，等待用户确认：\n\n```action\n{{\"action\":\"start_dev\",\"reason\":\"文档已确认，没有待修改项\"}}\n```\n\n打回动作的格式：\n\n```action\n{{\"action\":\"reject_acceptance\",\"target\":\"dev\",\"acs\":[\"AC-2\"],\"note\":\"AC-2 的错误提示没有实现\",\"reason\":\"用户确认 AC-2 不通过\"}}\n```\n\n规则：\n\n- `action` 只能是当前阶段允许的动作；\n- 打回的 `target` 只能是 `dev` 或 `docs`；\n- 打回的 `acs` 只能写用户明确指出的 AC 编号，不要编造；\n- 不要声称动作已经执行；不要输出多个动作；\n- 如果用户只是提问、聊天或没有要求推进阶段，不要输出 `action` 块。\n"
+            )
+        } else {
+            String::new()
+        };
         let mut change_rule = if !readonly && can_propose_change {
             r#"# 变更判断
 
@@ -617,6 +640,7 @@ impl Runner {
                 ("STATUS", self.state.status.label()),
                 ("DOCS_DIR", &docs_dir),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
+                ("ACTION_RULE", &action_rule),
                 ("CHANGE_RULE", &change_rule),
                 ("RECENT", &recent),
                 ("HISTORY", &chat::transcript(&messages, 24)),
@@ -650,13 +674,24 @@ impl Runner {
         } else {
             None
         };
-        let reply = if proposal.is_some() {
-            strip_change_block(&raw_reply)
+        let action = if can_propose_action {
+            parse_action_proposal(&raw_reply, self.state.status, &self.ws.acceptance_items())
         } else {
-            raw_reply.clone()
+            None
         };
+        let mut reply = raw_reply.clone();
+        if proposal.is_some() {
+            reply = strip_change_block(&reply);
+        }
+        if action.is_some() {
+            reply = strip_action_block(&reply);
+        }
         let reply = if reply.is_empty() {
-            "我判断这是后续变更，请在下方确认处理方式。".to_string()
+            if action.is_some() {
+                "我准备好了，请确认后执行。".to_string()
+            } else {
+                "我判断这是后续变更，请在下方确认处理方式。".to_string()
+            }
         } else {
             reply
         };
@@ -678,6 +713,18 @@ impl Runner {
                 proposal.kind.label(),
                 proposal.title
             ));
+        }
+        if let Some(mut action) = action {
+            // 同一阶段只保留最后一个动作提案；用户继续聊天时以最新意图为准。
+            action.id = self.state.next_action_id();
+            self.state.pending_action = Some(action.clone());
+            let text = format!(
+                "PM 动作建议：{}「{}」，等待用户确认",
+                action.kind.label(),
+                action.reason
+            );
+            self.reporter.info(&text);
+            self.append_event(&text);
         }
 
         if !readonly
@@ -964,6 +1011,89 @@ impl Runner {
         }
         self.state.change_phase = Some(phase.to_string());
         self.set_status(to, reason)
+    }
+
+    /// 用户取消当前动作提案。
+    pub fn dismiss_action(&mut self) -> Result<()> {
+        self.state.pending_action = None;
+        self.state.updated_at = timestamp();
+        self.save()
+    }
+
+    /// 用户确认动作提案后，复用现有阶段方法执行。
+    pub async fn confirm_action(&mut self, action: ActionProposal) -> Result<()> {
+        let current = self
+            .state
+            .pending_action
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("当前没有待确认的动作"))?;
+        if current.id != action.id {
+            bail!("动作提案已变化，请刷新后重试");
+        }
+        if !action.kind.allowed_in(self.state.status) {
+            bail!(
+                "当前状态不允许「{}」：{}",
+                action.kind.label(),
+                self.state.status.label()
+            );
+        }
+
+        if action.kind == ActionKind::StartDev {
+            let validation = self.ws.validate_docs();
+            if !validation.ok {
+                bail!("文档校验未通过：{}", validation.describe());
+            }
+        }
+
+        self.state.pending_action = None;
+        self.state.updated_at = timestamp();
+        self.save()?;
+
+        match action.kind {
+            ActionKind::GenerateDocs => {
+                self.sync_input_from_chat()?;
+                self.generate_docs(None, StageStatus::AwaitingDocConfirm)
+                    .await
+            }
+            ActionKind::StartDev => self.dev_and_review(StageStatus::AwaitingAcceptance).await,
+            ActionKind::Accept => self.accept().await,
+            ActionKind::RejectAcceptance => {
+                let target = match action.target.as_deref().unwrap_or("dev") {
+                    "docs" => RejectTarget::Docs,
+                    _ => RejectTarget::Dev,
+                };
+                let mut parts = Vec::new();
+                if !action.acs.is_empty() {
+                    parts.push("用户验收打回，以下验收项不通过：".to_string());
+                    for id in &action.acs {
+                        let text = self
+                            .ws
+                            .acceptance_items()
+                            .into_iter()
+                            .find(|item| item.id == *id)
+                            .map(|item| item.text)
+                            .unwrap_or_default();
+                        parts.push(format!(
+                            "- {id}{}",
+                            if text.is_empty() {
+                                String::new()
+                            } else {
+                                format!("：{text}")
+                            }
+                        ));
+                    }
+                }
+                if let Some(note) = action
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    parts.push(format!("补充说明：\n{note}"));
+                }
+                self.reject_acceptance(parts.join("\n"), target).await
+            }
+        }
     }
 
     /// 标记当前变更单的最终结果；用于新 REQ 已创建或用户忽略建议。
@@ -1835,6 +1965,87 @@ struct RawChange {
     commit: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawAction {
+    action: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    acs: Vec<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// 只接受明确标记的 `action` 代码块；解析后仍要由用户确认才会执行。
+fn parse_action_proposal(
+    reply: &str,
+    status: StageStatus,
+    acceptance_items: &[crate::workspace::AcceptanceItem],
+) -> Option<ActionProposal> {
+    let start = reply.rfind("```action")?;
+    let rest = &reply[start + "```action".len()..];
+    let end = rest.find("```")?;
+    let raw: RawAction = serde_json::from_str(rest[..end].trim()).ok()?;
+    let kind = match raw.action.trim() {
+        "generate_docs" => ActionKind::GenerateDocs,
+        "start_dev" => ActionKind::StartDev,
+        "accept" => ActionKind::Accept,
+        "reject_acceptance" => ActionKind::RejectAcceptance,
+        _ => return None,
+    };
+    if !kind.allowed_in(status) {
+        return None;
+    }
+
+    let reason = if raw.reason.trim().is_empty() {
+        format!("PM 建议{}", kind.label())
+    } else {
+        raw.reason.trim().to_string()
+    };
+    if kind != ActionKind::RejectAcceptance {
+        return Some(ActionProposal {
+            id: String::new(),
+            kind,
+            reason,
+            target: None,
+            acs: Vec::new(),
+            note: None,
+            created_at: timestamp(),
+        });
+    }
+
+    let target = raw.target.as_deref().unwrap_or("dev").trim().to_string();
+    if target != "dev" && target != "docs" {
+        return None;
+    }
+    let mut acs = Vec::new();
+    for id in raw.acs {
+        let id = id.trim().to_string();
+        if !id.is_empty() && acceptance_items.iter().any(|item| item.id == id) && !acs.contains(&id)
+        {
+            acs.push(id);
+        }
+    }
+    let note = raw
+        .note
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if acs.is_empty() && note.is_none() {
+        return None;
+    }
+    Some(ActionProposal {
+        id: String::new(),
+        kind,
+        reason,
+        target: Some(target),
+        acs,
+        note,
+        created_at: timestamp(),
+    })
+}
+
 /// 只接受明确标记的 `change` 代码块，避免把普通回答里的 JSON 当动作。
 fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposal> {
     let start = reply.rfind("```change")?;
@@ -2033,14 +2244,23 @@ fn is_pass_cell(value: &str) -> bool {
 }
 
 fn strip_change_block(reply: &str) -> String {
-    let Some(start) = reply.rfind("```change") else {
+    strip_marked_block(reply, "change")
+}
+
+fn strip_action_block(reply: &str) -> String {
+    strip_marked_block(reply, "action")
+}
+
+fn strip_marked_block(reply: &str, marker: &str) -> String {
+    let opening = format!("```{marker}");
+    let Some(start) = reply.rfind(&opening) else {
         return reply.trim().to_string();
     };
-    let rest = &reply[start + "```change".len()..];
+    let rest = &reply[start + opening.len()..];
     let Some(end) = rest.find("```") else {
         return reply.trim().to_string();
     };
-    let end = start + "```change".len() + end + 3;
+    let end = start + opening.len() + end + 3;
     format!("{}{}", &reply[..start], &reply[end..])
         .trim()
         .to_string()
@@ -2086,6 +2306,33 @@ mod tests {
         let proposal = parse_change_proposal(reply, "再做一个新产品").unwrap();
         assert_eq!(proposal.kind, ChangeKind::Feature);
         assert!(proposal.kind.can_create_iteration());
+    }
+
+    #[test]
+    fn parses_action_only_in_allowed_status() {
+        let reply = "好的，准备开始开发。\n\n```action\n{\"action\":\"start_dev\",\"reason\":\"文档已确认\"}\n```";
+        let action = parse_action_proposal(reply, StageStatus::AwaitingDocConfirm, &[]).unwrap();
+        assert_eq!(action.kind, ActionKind::StartDev);
+        assert_eq!(action.reason, "文档已确认");
+        assert_eq!(strip_action_block(reply), "好的，准备开始开发。");
+        assert!(
+            parse_action_proposal(reply, StageStatus::Chatting, &[]).is_none(),
+            "聊天阶段不能直接提出开始开发"
+        );
+    }
+
+    #[test]
+    fn parses_reject_action_with_valid_ac() {
+        let items = vec![crate::workspace::AcceptanceItem {
+            id: "AC-2".to_string(),
+            text: "错误提示可见".to_string(),
+        }];
+        let reply = "```action\n{\"action\":\"reject_acceptance\",\"target\":\"dev\",\"acs\":[\"AC-2\",\"AC-9\"],\"note\":\"请修复\"}\n```";
+        let action = parse_action_proposal(reply, StageStatus::AwaitingAcceptance, &items).unwrap();
+        assert_eq!(action.kind, ActionKind::RejectAcceptance);
+        assert_eq!(action.target.as_deref(), Some("dev"));
+        assert_eq!(action.acs, vec!["AC-2"]);
+        assert_eq!(action.note.as_deref(), Some("请修复"));
     }
 
     #[test]

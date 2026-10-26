@@ -435,6 +435,34 @@ async function dismissChange() {
   }
 }
 
+async function confirmPendingAction() {
+  if (!currentId.value || !current.value?.pendingAction) return
+  sending.value = true
+  try {
+    await api.confirmAction(currentId.value)
+    notify('已确认，调度器开始执行')
+    await loadTask(currentId.value)
+    await loadChat(currentId.value)
+  } catch (error) {
+    notify((error as Error).message)
+  } finally {
+    sending.value = false
+  }
+}
+
+async function dismissPendingAction() {
+  if (!currentId.value) return
+  try {
+    const task = await api.dismissAction(currentId.value)
+    current.value = task
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) tasks.value[index] = task
+    notify('已取消这次动作')
+  } catch (error) {
+    notify((error as Error).message)
+  }
+}
+
 function onSettingsSaved() {
   notify('配置已保存，对新任务、新阶段生效')
 }
@@ -571,6 +599,8 @@ onUnmounted(() => {
         @send="sendMessage"
         @retry="retryLastChat"
         @pause="pauseTask"
+        @confirm-action="confirmPendingAction"
+        @dismiss-action="dismissPendingAction"
         @confirm-change="confirmChange"
         @dismiss-change="dismissChange"
       >
@@ -579,6 +609,7 @@ onUnmounted(() => {
             :task="current"
             :running="sending"
             :docs-ready="canGenerateDocs"
+            :pending-action="Boolean(current.pendingAction)"
             @docs="generateDocs"
             @confirm="confirmDocs"
             @resume="resumeTask"

@@ -14,6 +14,8 @@ const emit = defineEmits<{
   send: [text: string]
   retry: []
   pause: []
+  confirmAction: []
+  dismissAction: []
   confirmChange: []
   dismissChange: []
 }>()
@@ -46,6 +48,35 @@ const canRetry = computed(() => {
     ['chatting', 'awaitingDocConfirm'].includes(props.task?.status ?? '')
   )
 })
+const pendingAction = computed(() => props.task?.pendingAction ?? null)
+const actionLabel = computed(() => {
+  const labels = {
+    generateDocs: '生成文档',
+    startDev: '开始开发',
+    accept: '验收通过',
+    rejectAcceptance: '打回修改',
+  }
+  return pendingAction.value ? labels[pendingAction.value.kind] : ''
+})
+const actionHint = computed(() => {
+  if (!pendingAction.value) return ''
+  if (pendingAction.value.kind === 'generateDocs') {
+    return '确认后 PM 会根据当前讨论生成三份需求文档。'
+  }
+  if (pendingAction.value.kind === 'startDev') {
+    return '确认后调度器会校验文档并启动开发。'
+  }
+  if (pendingAction.value.kind === 'accept') {
+    return '确认后会写入交付摘要，并进入已完成状态。'
+  }
+  const target =
+    pendingAction.value.target === 'docs' ? 'PM 调整文档' : '开发修复'
+  const acs = pendingAction.value.acs?.length
+    ? `不通过项：${pendingAction.value.acs.join('、')}。`
+    : ''
+  return `确认后打回${target}。${acs}`
+})
+
 const change = computed(() => props.task?.pendingChange ?? null)
 const suspendedChange = computed(() => props.task?.suspendedChange ?? null)
 const changeKindLabel = computed(() => {
@@ -162,6 +193,39 @@ function onKeydown(event: KeyboardEvent) {
           </div>
         </div>
       </template>
+
+      <div v-if="pendingAction" class="change-card action-card">
+        <div class="change-head">
+          PM 动作提案
+          <span class="change-kind">{{ actionLabel }}</span>
+        </div>
+        <p class="change-reason">{{ pendingAction.reason }}</p>
+        <p v-if="pendingAction.kind === 'rejectAcceptance'" class="change-hint">
+          {{ actionHint }}
+        </p>
+        <p
+          v-if="pendingAction.kind === 'rejectAcceptance' && pendingAction.note"
+          class="change-reason"
+        >
+          {{ pendingAction.note }}
+        </p>
+        <p class="change-hint">
+          确认后才会执行；取消不会改变当前状态。
+        </p>
+        <div class="change-actions">
+          <button
+            type="button"
+            class="btn primary small"
+            :disabled="Boolean(task?.busy)"
+            @click="emit('confirmAction')"
+          >
+            确认执行
+          </button>
+          <button type="button" class="btn ghost small" @click="emit('dismissAction')">
+            取消
+          </button>
+        </div>
+      </div>
 
       <div v-if="change" class="change-card">
         <div class="change-head">

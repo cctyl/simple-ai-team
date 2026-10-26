@@ -181,6 +181,7 @@ struct TaskDto {
     iteration_id: Option<String>,
     iterations: Vec<crate::state::Iteration>,
     pending_change: Option<crate::state::ChangeProposal>,
+    pending_action: Option<crate::state::ActionProposal>,
     suspended_change: Option<crate::state::ChangeProposal>,
     change_phase: Option<String>,
     paused_from: Option<String>,
@@ -217,6 +218,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
             .map(|iteration| iteration.id.clone()),
         iterations: state.project.iterations.clone(),
         pending_change: state.pending_change.clone(),
+        pending_action: state.pending_action.clone(),
         suspended_change: state.suspended_change.clone(),
         change_phase: state.change_phase.clone(),
         paused_from: state
@@ -382,6 +384,84 @@ async fn dismiss_change(
         .finish_pending_change(crate::state::ChangeStatus::Rejected, "用户忽略该变更建议")
         .map_err(ApiError::internal)?;
     Ok(Json(task_dto(&runner.state, &runner.ws)))
+}
+
+async fn dismiss_action(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let _guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+    let mut runner =
+        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
+    runner.dismiss_action().map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&runner.state, &runner.ws)))
+}
+
+async fn confirm_action(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    let action = state
+        .pending_action
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("当前没有待确认的动作"))?;
+    if !action.kind.allowed_in(state.status) {
+        return Err(ApiError::bad_request(format!(
+            "当前状态不允许「{}」：{}",
+            action.kind.label(),
+            state.status.label()
+        )));
+    }
+    if action.kind == crate::state::ActionKind::StartDev {
+        let validation = ws.validate_docs();
+        if !validation.ok {
+            return Err(ApiError::bad_request(format!(
+                "文档校验未通过：{}",
+                validation.describe()
+            )));
+        }
+    }
+    if action.kind == crate::state::ActionKind::RejectAcceptance {
+        let target = action.target.as_deref().unwrap_or("dev");
+        if target != "dev" && target != "docs" {
+            return Err(ApiError::bad_request("打回对象只能是 dev 或 docs"));
+        }
+        if action.acs.is_empty()
+            && action
+                .note
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(ApiError::bad_request("打回需要至少一个 AC 或补充说明"));
+        }
+    }
+
+    let guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let pause_rx = app.register_pause(&id);
+    tokio::spawn(async move {
+        let _guard = guard;
+        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
+            runner.set_cancel(pause_rx);
+            if let Err(err) = runner.confirm_action(action).await {
+                eprintln!("[动作] 执行失败：{err:#}");
+            }
+        }
+        app.clear_pause(&id);
+    });
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn confirm_change(
@@ -1195,6 +1275,8 @@ pub async fn serve(
         .route("/tasks/{id}/iterations", post(create_iteration))
         .route("/tasks/{id}/change", delete(dismiss_change))
         .route("/tasks/{id}/change/confirm", post(confirm_change))
+        .route("/tasks/{id}/action", delete(dismiss_action))
+        .route("/tasks/{id}/action/confirm", post(confirm_action))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/chat/retry", post(retry_chat))
         .route("/tasks/{id}/events", get(task_events))

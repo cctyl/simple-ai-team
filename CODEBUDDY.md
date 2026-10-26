@@ -77,6 +77,8 @@ Web:  Chatting → DocsGenerating → AwaitingDocConfirm → DevRunning → Revi
 7. **打回与返工**。FAIL → `reject_count + 1`，超过 `maxRejectCount`（默认 5）→ `Paused` 等人工仲裁；否则 `DevFixing`，拿最新 `REVIEW-n.md` 当返工单，`--resume` 原开发会话续聊，修真实原因、更新 `REPORT.md`，门槛同首次开发，修完回到 `Reviewing` 生成下一份检查报告，循环直到 PASS、超限或出错。
 8. **交付与验收**。PASS 后：CLI → `Delivered`；Web → `AwaitingAcceptance`。`DELIVERY.md`（任务信息、打回次数、代码文件数与体积、检查报告列表、如何验收）和 `docs/CHANGELOG.md` 条目由调度器统计后自己写，不让模型写以免夸大；同一 REQ 重复验收时 CHANGELOG 幂等。Web 验收通过 → `Accepted`；验收打回二选一：**打回开发**（意见写成一份结论为 FAIL 的新 `REVIEW-n.md`，开发在原会话修复后重新复审）或**退回 PM 调整文档**（重写三份文档 → 重新确认 → 开发 → 复审），两者都计入打回次数；待验收时暂存的后续建议会先挂起，修复并重新通过后恢复。
 9. **后续变更**。`Accepted`/`Delivered` 后 PM 输出 `change` 块，调度器落 `CHG-xxx` 并给卡片：
+
+阶段动作另走 `action` 块：PM 只提案，写入 `state.pendingAction`（`ACT-xxx`），用户点「确认执行」后才调用 `generate_docs` / `dev_and_review` / `accept` / `reject_acceptance`。当前支持 `generate_docs`、`start_dev`、`accept`、`reject_acceptance`；动作必须匹配当前状态，取消只清空提案。
    - `patch`：不新建 REQ；PM 先补当前 REQ 文档，开发沿用原 REQ 会话修改，写 `report/changes/CHG-xxx.md`，追加 CHANGELOG；进度为 `patchDocs → patchDev`。
    - `ops`：不启动开发；PM 只改 README/docs/CHANGELOG，禁用 shell；用户明确要求提交时由调度器在任务目录独立 git 仓库提交，不允许 PM 自己跑 git。
    - `feature`/`module`：创建 `REQ-00x+1`，新文档/报告目录、新开发会话，旧 REQ 冻结。
@@ -88,16 +90,16 @@ Web:  Chatting → DocsGenerating → AwaitingDocConfirm → DevRunning → Revi
 ### 后端模块（backend/src）
 
 - `orchestrator.rs`：状态机主循环。`run()` 是 CLI 闭环；`Runner` 面向 Web，旅程的第 3～9 步分别对应 `generate_docs` / `dev_and_review` / `fix_round` / `chat` / `accept` / `reject_acceptance` / `start_iteration`。每阶段先落状态再干活，异常统一 `pause()` 并写 `lastError`。
-- `state.rs`：`StageStatus` 状态枚举（`is_busy()` = `DocsGenerating`/`DevRunning`/`Reviewing`/`DevFixing`/`PatchRunning`/`OpsRunning`，前端据此锁输入框；`actor()` 驱动状态条）、`TaskState`（`state.json` 台账）、`Project`/`Iteration`、`ChangeProposal`/`ChangeStatus`。`change_phase` 记录补丁子阶段（`patchDocs`/`patchDev`/`ops`）。一个任务 = 一个项目、只有一个活动迭代 `REQ-00x`；`begin_iteration` 开新 REQ，`regression_context()` 收集已验收旧 AC。
+- `state.rs`：`StageStatus` 状态枚举（`is_busy()` = `DocsGenerating`/`DevRunning`/`Reviewing`/`DevFixing`/`PatchRunning`/`OpsRunning`，前端据此锁输入框；`actor()` 驱动状态条）、`TaskState`（`state.json` 台账）、`Project`/`Iteration`、`ChangeProposal`/`ChangeStatus`、`ActionProposal`/`ActionKind`。`pending_action` 存当前动作卡，`change_phase` 记录补丁子阶段（`patchDocs`/`patchDev`/`ops`）。一个任务 = 一个项目、只有一个活动迭代 `REQ-00x`；`begin_iteration` 开新 REQ，`regression_context()` 收集已验收旧 AC。
 - `workspace.rs`：目录约定 + 产物校验 + 路径安全。`resolve_inside()` 拒绝绝对路径和 `..`；`file_entries()` 过滤 `state.json`、`*.jsonl`、`*.prompt.md`、`node_modules`/`target`/`dist`；`next_review_round()` 扫描报告目录取 max+1。
 - `agent/`：进程适配层。`mod.rs` 启动子进程、**提示词一律走 stdin**（规避命令行长度/转义）、并发解析 stdout JSONL 并落盘、超时杀进程树（Windows `taskkill /PID /T /F`）。`pi.rs` / `codebuddy.rs` 构造命令行并解析事件流（pi 用 `--mode json`；codebuddy 用 `-p -y --permission-mode bypassPermissions --output-format stream-json`），按 `CliKind` 选择，与角色无关；会话续接统一走 `agent::Session`（`New`/`Resume`/`ContinueLatest`）。`command.rs` 解析启动命令：显式路径 → `PATH` → npm 全局目录回退；Windows `.cmd` shim 尽量解析 JS 入口用 `node` 直连，否则 `cmd /C` 包一层并加 `CREATE_NO_WINDOW`。
-- `prompts.rs` + `prompts/*.md`：模板编译期内嵌（`include_str!`），运行时只替换占位符（`{{TASK_DIR}}`、`{{DOCS_DIR}}`、`{{HISTORY}}`、`{{MESSAGE}}`、`{{REGRESSION}}`、`{{REVIEW_NO}}`、`{{REVIEW_FILE}}`、`{{REJECT_COUNT}}`、`{{CHANGE_ID}}`、`{{TITLE}}`、`{{REASON}}`、`{{PM_GUIDE}}`）。agent 的行为规则（端口分配、禁批量杀进程、文档格式、AC 写法、补丁/Ops 边界）全在这些 md 里，属提示词软约束；Rust 测试里有对模板内容的断言。
+- `prompts.rs` + `prompts/*.md`：模板编译期内嵌（`include_str!`），运行时只替换占位符（`{{TASK_DIR}}`、`{{DOCS_DIR}}`、`{{HISTORY}}`、`{{MESSAGE}}`、`{{REGRESSION}}`、`{{REVIEW_NO}}`、`{{REVIEW_FILE}}`、`{{REJECT_COUNT}}`、`{{CHANGE_ID}}`、`{{TITLE}}`、`{{REASON}}`、`{{PM_GUIDE}}`、`{{ACTION_RULE}}`）。agent 的行为规则（端口分配、禁批量杀进程、文档格式、AC 写法、补丁/Ops 边界、动作提案）全在这些 md 里，属提示词软约束；Rust 测试里有对模板内容的断言。
 - `server.rs`：axum REST + SSE。每任务一把内存锁（重复触发 409）；长操作校验状态后 `tokio::spawn` 后台执行、立即返回 202，进度走 SSE；聊天同步等 PM 回复。CORS 只放行 Vite 源（8788），只绑 `127.0.0.1`。
 - `timeline.rs` / `protocol.rs` / `chat.rs` / `doctor.rs` / `config.rs` / `store.rs`：`Reporter` 三路输出（控制台 / `timeline.md` / `scheduler.log`）并向 `EventBus`（broadcast + 800 条环形缓冲，SSE 新连接补发 300 条）发事件；`CHECK` 结论行解析；`chat.jsonl` 读写（`transcript` 排除 `event`）；环境自检；配置加载与默认值；设置库（SQLite，表 `agent_settings(role, cli, model, timeout_minutes, updated_at)`，用 `PRAGMA user_version` 做 schema 版本，连接短开短关，不放进 axum 共享状态）。
 
 ### 前端（web/src）
 
-Vue 3 `<script setup>` 单页，三栏：`SessionSidebar` + 中间 `StatusBar`/`ChatPanel` + `RightPanel`（动态流水/文件列表），`ActionBar` 通过插槽放在输入框上方，暂停按钮在输入框右侧；真实文件预览在 `FilePreviewModal`，聊天/文档 Markdown 由 `markdown.ts`（marked + DOMPurify）渲染。顶栏「⚙ 设置」打开 `SettingsPanel` 弹层（读写 `/api/config`，模型输入框带 `/api/models` 候选列表）。`api.ts` 是全部 HTTP 的类型化客户端；`App.vue` 组合 SSE + 执行期间 2.5 秒轮询兜底。`Status` 联合类型与后端 `StageStatus` camelCase 一一对应；`StatusBar` 按 REQ/Patch/Ops 显示不同进度。组件不直连模型，一切经 `/api`。
+Vue 3 `<script setup>` 单页，三栏：`SessionSidebar` + 中间 `StatusBar`/`ChatPanel` + `RightPanel`（动态流水/文件列表），`ActionBar` 通过插槽放在输入框上方，有 `pendingAction` 时隐藏直接操作并显示动作卡，暂停按钮在输入框右侧；真实文件预览在 `FilePreviewModal`，聊天/文档 Markdown 由 `markdown.ts`（marked + DOMPurify）渲染。顶栏「⚙ 设置」打开 `SettingsPanel` 弹层（读写 `/api/config`，模型输入框带 `/api/models` 候选列表）。`api.ts` 是全部 HTTP 的类型化客户端；`App.vue` 组合 SSE + 执行期间 2.5 秒轮询兜底。`Status` 联合类型与后端 `StageStatus` camelCase 一一对应；`StatusBar` 按 REQ/Patch/Ops 显示不同进度。组件不直连模型，一切经 `/api`。
 
 ### 端口约定（三类不要混）
 

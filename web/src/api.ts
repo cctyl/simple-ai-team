@@ -58,6 +58,18 @@ export interface ChangeProposal {
   createdAt: string
 }
 
+export type ActionKind = 'generateDocs' | 'startDev' | 'accept' | 'rejectAcceptance'
+
+export interface ActionProposal {
+  id: string
+  kind: ActionKind
+  reason: string
+  target?: 'dev' | 'docs' | null
+  acs: string[]
+  note?: string | null
+  createdAt: string
+}
+
 export interface Task {
   id: string
   title: string
@@ -73,6 +85,7 @@ export interface Task {
   iterationId?: string | null
   iterations: Iteration[]
   pendingChange?: ChangeProposal | null
+  pendingAction?: ActionProposal | null
   suspendedChange?: ChangeProposal | null
   changePhase?: 'patchDocs' | 'patchDev' | 'ops' | null
   pausedFrom?: Status | null
@@ -179,6 +192,10 @@ export const api = {
     request<Task>(`/tasks/${id}/change/confirm`, { method: 'POST' }),
   dismissChange: (id: string) =>
     request<Task>(`/tasks/${id}/change`, { method: 'DELETE' }),
+  confirmAction: (id: string) =>
+    request<void>(`/tasks/${id}/action/confirm`, { method: 'POST' }),
+  dismissAction: (id: string) =>
+    request<Task>(`/tasks/${id}/action`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
   sendChat: (id: string, message: string) =>
     request<{ reply: string }>(`/tasks/${id}/chat`, {
