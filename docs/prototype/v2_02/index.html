@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Team · V2 界面原型导览</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#F7F6F2; --card:#FFFFFF; --ink:#16181D; --ink-2:#4C5361; --ink-3:#858D9C;
+  --line:#E5E2DA; --line-2:#D3CFC4;
+  --pm:#5346D9; --dev:#0C7F70; --amber:#B26A00;
+  --sans:'Inter','Noto Sans SC',-apple-system,'Segoe UI',sans-serif;
+  --serif:'Source Serif 4','Noto Sans SC',Georgia,serif;
+  --mono:'JetBrains Mono',monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.65;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+.i{width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.mono{font-family:var(--mono);font-size:11.5px;letter-spacing:-.2px}
+.wrap{max-width:1100px;margin:0 auto;padding:52px 28px 72px}
+
+.head{display:flex;align-items:flex-end;gap:18px;margin-bottom:8px}
+.brand{display:flex;align-items:center;gap:10px;padding:5px 11px 5px 6px;border:1px solid var(--line-2);border-radius:8px;background:var(--card)}
+.brand .mk{width:26px;height:26px;border-radius:7px;background:var(--ink);color:#F8F5EC;display:grid;place-items:center;font-family:var(--serif);font-size:14px;font-weight:600}
+.brand b{font-size:13px;font-weight:600}
+.brand span{font-family:var(--mono);font-size:9.5px;color:var(--ink-3)}
+h1{font-family:var(--serif);font-size:34px;font-weight:600;letter-spacing:-1.2px;line-height:1.2;margin:22px 0 8px}
+.lede{max-width:730px;color:var(--ink-2);font-size:14px;line-height:1.85}
+.lede b{color:var(--ink);font-weight:600}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:16px}
+.tag{font-family:var(--mono);font-size:10.5px;color:var(--ink-2);border:1px solid var(--line-2);background:var(--card);border-radius:20px;padding:3px 9px}
+
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:34px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;transition:box-shadow .2s,transform .2s,border-color .2s}
+.card:hover{box-shadow:0 20px 44px -28px rgba(22,24,29,.45);transform:translateY(-2px);border-color:var(--line-2)}
+.shot{height:196px;border-bottom:1px solid var(--line);position:relative;overflow:hidden;background:#F2EFE7}
+.shot .cap{position:absolute;left:10px;bottom:8px;font-family:var(--mono);font-size:9px;color:#fff;background:rgba(22,24,29,.72);border-radius:4px;padding:2px 6px;z-index:3}
+.meta{padding:14px 16px 16px;display:flex;flex-direction:column;flex:1}
+.meta .row{display:flex;align-items:center;gap:8px}
+.meta h2{font-size:15px;font-weight:700;letter-spacing:-.3px}
+.meta .no{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);border:1px solid var(--line);border-radius:3px;padding:0 4px}
+.meta .kind{margin-left:auto;font-size:9.5px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;color:var(--ink-3)}
+.meta p{font-size:12px;color:var(--ink-2);margin-top:6px;line-height:1.7;flex:1}
+.meta ul{list-style:none;margin-top:9px;display:flex;flex-direction:column;gap:3px}
+.meta li{display:flex;gap:6px;font-size:11px;color:var(--ink-3);line-height:1.55}
+.meta li i{width:4px;height:4px;border-radius:50%;background:var(--line-2);flex:none;margin-top:7px}
+.open{display:flex;align-items:center;gap:6px;margin-top:13px;font-size:12px;font-weight:600;color:var(--pm)}
+.open .arw{margin-left:auto;transition:transform .2s}
+.card:hover .open .arw{transform:translateX(3px)}
+
+/* 迷你示意图 */
+.mini{position:absolute;inset:0;display:flex;font-size:0}
+.m-relay{background:#FBFAF7}
+.m-relay .l{width:23%;background:#fff;border-right:1px solid #E5E1D8;padding:8px 6px}
+.m-relay .c{flex:1;padding:8px 8px 0}
+.m-relay .r{width:24%;background:#fff;border-left:1px solid #E5E1D8;padding:8px 6px}
+.bar{height:5px;border-radius:2px;background:#E7E3D9;margin-bottom:5px}
+.bar.w60{width:60%}.bar.w80{width:80%}.bar.w40{width:40%}.bar.w50{width:50%}
+.bar.dark{background:#23252B}.bar.pm{background:#5346D9}.bar.dev{background:#0C7F70}.bar.am{background:#C08A2E}
+.bubble{height:20px;border-radius:3px 7px 7px 7px;background:#fff;border:1px solid #E5E1D8;margin-bottom:5px}
+.bubble.me{background:#23252B;border-color:#23252B;margin-left:26px}
+.bubble.act{border-color:#C6C1F5;background:#F7F6FF}
+.track{display:flex;gap:2px;margin-bottom:8px}
+.track i{flex:1;height:3px;border-radius:2px;background:#E7E3D9;display:block}
+.track i.on{background:#23252B}.track i.act{background:#5346D9}
+
+.m-archive{background:#F4F0E6}
+.m-archive .l{width:22%;background:#FFFDF8;border-right:1px solid #DED6C4;padding:8px 6px}
+.m-archive .c{flex:1;padding:8px}
+.m-archive .r{width:26%;background:#FFFDF8;border-left:1px solid #DED6C4;padding:8px 6px}
+.evt{display:flex;align-items:center;gap:4px;margin-bottom:4px}
+.evt .k{width:9px;height:9px;border-radius:2px;background:#22674E;flex:none}
+.evt .k.p{background:#6B4BA3}
+.evt .t{flex:1;height:5px;background:#EDE7D9;border-radius:2px}
+.docs3{display:flex;gap:4px;margin:6px 0}
+.docs3 div{flex:1;height:30px;border:1px solid #DED6C4;border-radius:3px;background:#fff}
+.docs3 div.on{border-color:#6B4BA3;background:#FBF8FE}
+.acrow{display:flex;gap:4px;padding:3px 0;border-bottom:1px dashed #E7DFCE}
+.acrow .a{width:14px;height:5px;background:#6B4BA3;border-radius:2px}
+.acrow .t{flex:1;height:4px;background:#EDE7D9;border-radius:2px}
+.acrow .v{width:16px;height:6px;background:#CDE5D6;border-radius:2px}
+
+.m-timeline{background:#0B0C0E}
+.m-timeline .l{width:22%;background:#121417;border-right:1px solid #24282F;padding:8px 6px}
+.m-timeline .c{flex:1;padding:8px;position:relative}
+.m-timeline .r{width:24%;background:#121417;border-left:1px solid #24282F;padding:8px 6px}
+.m-timeline .tl{display:flex;gap:6px;margin-bottom:8px}
+.m-timeline .tl i{width:8px;height:8px;border-radius:2px;background:#24282F;display:block}
+.m-timeline .tl i.on{background:#4ADE80}.m-timeline .tl i.act{background:#F0B429}
+.m-timeline .ln{display:flex;gap:5px;margin-bottom:7px}
+.m-timeline .ln b{width:14px;height:7px;border-radius:2px;background:#A78BFA;flex:none;margin-top:1px}
+.m-timeline .ln b.d{background:#4ADE80}
+.m-timeline .ln b.a{background:#F0B429}
+.m-timeline .ln div{flex:1}
+.m-timeline .ln .t1{height:6px;background:#1F232A;border-radius:2px;margin-bottom:3px;border:1px solid #24282F}
+.m-timeline .ln .t2{height:4px;width:60%;background:#1A1D22;border-radius:2px}
+.m-timeline .card-b{border:1px solid #24282F;border-radius:5px;padding:5px;background:#121417;margin-top:4px}
+.m-timeline .card-b .r1{height:4px;background:#1F232A;border-radius:2px;margin-bottom:4px}
+.m-timeline .card-b .r2{height:4px;width:48%;background:#2A2E36;border-radius:2px}
+
+.m-fleet{background:#F5F6F9}
+.m-fleet .nav{width:7%;background:#0E1524;padding:8px 0}
+.m-fleet .nav i{display:block;width:12px;height:12px;border-radius:3px;background:#2A3548;margin:0 auto 6px}
+.m-fleet .nav i.on{background:#2563EB}
+.m-fleet .c{flex:1;padding:10px}
+.m-fleet .kpis{display:flex;gap:5px;margin-bottom:8px}
+.m-fleet .kpis div{flex:1;height:30px;background:#fff;border:1px solid #E6E9F0;border-radius:5px}
+.m-fleet .kpis div.on{background:#F4F8FF;border-color:#C9DAFF}
+.m-fleet .cards2{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.m-fleet .sc{height:52px;background:#fff;border:1px solid #E6E9F0;border-radius:5px;padding:5px;border-left:2px solid #2563EB}
+.m-fleet .sc.g{border-left-color:#0EA47A}
+.m-fleet .sc.y{border-left-color:#C77405}
+.m-fleet .sc .l1{height:5px;width:66%;background:#DDE2EB;border-radius:2px;margin-bottom:4px}
+.m-fleet .sc .l2{height:4px;width:88%;background:#EDF0F5;border-radius:2px;margin-bottom:4px}
+.m-fleet .sc .l3{height:4px;width:44%;background:#EDF0F5;border-radius:2px}
+
+.sec-t{display:flex;align-items:center;gap:10px;margin:46px 0 14px}
+.sec-t h2{font-family:var(--serif);font-size:20px;font-weight:600;letter-spacing:-.5px}
+.sec-t .ln{flex:1;height:1px;background:var(--line)}
+.sec-t span{font-size:11px;color:var(--ink-3);font-family:var(--mono)}
+
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);font-size:12px;vertical-align:top}
+th{background:#FAF9F5;font-size:10.5px;letter-spacing:.6px;text-transform:uppercase;color:var(--ink-3);font-weight:600}
+tr:last-child td{border-bottom:none}
+td b{font-weight:600}
+td .mono{font-size:10.5px;color:var(--ink-2)}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle}
+
+.notes{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+.note{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.note h3{font-size:12.5px;font-weight:700;display:flex;align-items:center;gap:7px;margin-bottom:6px}
+.note h3 .ic{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;background:#F0EEE7;color:var(--ink-2)}
+.note p{font-size:11.5px;color:var(--ink-2);line-height:1.75}
+.note p+p{margin-top:5px}
+.note p b{color:var(--ink)}
+.note code{font-family:var(--mono);font-size:10.5px;background:#F4F2EC;border:1px solid var(--line);border-radius:3px;padding:0 3px}
+
+footer{margin-top:46px;padding-top:18px;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px;color:var(--ink-3);font-size:11px}
+footer .mono{font-size:10px}
+footer .sp{flex:1}
+
+@media (max-width:820px){
+  .grid,.notes{grid-template-columns:1fr}
+  h1{font-size:27px}
+  .head{flex-direction:column;align-items:flex-start}
+  th:nth-child(3),td:nth-child(3){display:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="brand"><span class="mk">AT</span><b>AI Team</b><span>v2_02</span></div>
+    <span class="mono" style="color:var(--ink-3)">UI PROTOTYPE / 2026-10</span>
+  </div>
+
+  <h1>四套界面方案，四种看这件事的方式</h1>
+  <p class="lede">
+    这个产品的本体是一条接力：<b>你 → 调度器 → PM → 开发 → PM 复审 → 你验收</b>。PM 与开发之间没有对话通道，
+    一切交接发生在磁盘上的 <span class="mono">.ai-team/task-*</span>；完成与否只看文件证据，不看模型自称。
+    同一套状态机，必须有四种不同的界面重心：<b>对话</b>、<b>证据</b>、<b>实时流</b>、<b>多会话调度</b>。
+    以下四套原型都据此设计，每套都是独立的单文件 HTML，含完整交互与弹层。
+  </p>
+  <div class="tags">
+    <span class="tag">三栏改版</span>
+    <span class="tag">三类状态机</span>
+    <span class="tag">动作提案 ACT</span>
+    <span class="tag">AC 验收矩阵</span>
+    <span class="tag">文件双模预览</span>
+    <span class="tag">超前入口</span>
+  </div>
+
+  <div class="grid">
+    <!-- A -->
+    <a class="card" href="design-a-relay.html">
+      <div class="shot">
+        <div class="mini m-relay">
+          <div class="l">
+            <div class="bar dark w80"></div>
+            <div class="bar w60"></div><div class="bar w80"></div><div class="bar w50"></div>
+            <div class="bar w60"></div><div class="bar w40"></div><div class="bar w80"></div>
+            <div class="bar w50" style="margin-top:12px"></div>
+          </div>
+          <div class="c">
+            <div class="track"><i class="on"></i><i class="on"></i><i class="on"></i><i class="act"></i><i></i></div>
+            <div class="bubble" style="width:70%"></div>
+            <div class="bubble me"></div>
+            <div class="bubble" style="width:84%"></div>
+            <div class="bubble act" style="height:26px"></div>
+            <div class="bubble me" style="width:60%"></div>
+            <div class="bubble" style="width:76%;height:14px"></div>
+          </div>
+          <div class="r">
+            <div class="bar dark w60"></div>
+            <div class="bar w80"></div><div class="bar w80"></div><div class="bar w60"></div>
+            <div class="bar w80"></div><div class="bar w50"></div>
+            <div class="bar w80" style="margin-top:10px"></div><div class="bar w60"></div>
+          </div>
+        </div>
+        <span class="cap">明亮 · 编辑感 · 对话优先</span>
+      </div>
+      <div class="meta">
+        <div class="row"><h2>接力台 Relay</h2><span class="no">A</span><span class="kind">Chat-first</span></div>
+        <p>把状态机画成一条接力轨道，明确「现在棒在谁手上」。对话是主角，文档与动态退居右栏。适合日常高频使用。</p>
+        <ul>
+          <li>轨道 + 接力棒胶囊，区分 PM / 开发 / 你</li>
+          <li>动作卡嵌在对话流里，确认后原地变结果</li>
+          <li>产物 / 动态 / 改动 三页签，含 Diff 预留</li>
+          <li>演示开关可切换四种阶段，观察输入框锁定</li>
+        </ul>
+        <span class="open">打开原型 <svg class="i arw"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </div>
+    </a>
+
+    <!-- B -->
+    <a class="card" href="design-b-archive.html">
+      <div class="shot">
+        <div class="mini m-archive">
+          <div class="l">
+            <div class="bar dark w60"></div>
+            <div class="bar w80"></div><div class="bar w60"></div><div class="bar w80"></div>
+            <div class="bar w40" style="margin-top:10px"></div><div class="bar w60"></div>
+          </div>
+          <div class="c">
+            <div style="display:flex;gap:4px;margin-bottom:6px">
+              <div style="flex:1;height:9px;border:1px solid #DED6C4;border-radius:2px;background:#FFFDF8"></div>
+              <div style="flex:1;height:9px;border:1px solid #1C1A17;border-radius:2px;background:#1C1A17"></div>
+              <div style="flex:1;height:9px;border:1px dashed #CDC3AD;border-radius:2px"></div>
+            </div>
+            <div class="docs3"><div class="on"></div><div class="on"></div><div class="on"></div></div>
+            <div class="evt"><span class="k p"></span><span class="t"></span></div>
+            <div class="evt"><span class="k"></span><span class="t"></span></div>
+            <div class="acrow"><span class="a"></span><span class="t"></span><span class="v"></span></div>
+            <div class="acrow"><span class="a"></span><span class="t"></span><span class="v"></span></div>
+            <div class="acrow"><span class="a"></span><span class="t"></span><span class="v"></span></div>
+            <div class="acrow"><span class="a"></span><span class="t"></span><span class="v"></span></div>
+          </div>
+          <div class="r">
+            <div class="bubble" style="width:88%"></div>
+            <div class="bubble me" style="width:70%"></div>
+            <div class="bubble act" style="height:34px"></div>
+            <div class="bar w60" style="margin-top:8px"></div>
+            <div class="bar w80"></div>
+          </div>
+        </div>
+        <span class="cap">纸感 · 高密度 · 证据优先</span>
+      </div>
+      <div class="meta">
+        <div class="row"><h2>交付档案室 Archive</h2><span class="no">B</span><span class="kind">Evidence-first</span></div>
+        <p>以 REQ 迭代为中心组织界面：文档、AC 矩阵、复审报告、交付摘要各就各位。聊天收进右侧窄栏，适合审查与验收。</p>
+        <ul>
+          <li>迭代谱系条：旧 REQ 冻结、新 REQ 在建、回归清单</li>
+          <li>硬证据校验清单，逐条标注字节与 AC 数量</li>
+          <li>AC 矩阵带文件行号证据，打回抽屉可选对象</li>
+          <li>CHANGELOG 时间轴区分 PM / 开发 / 调度器</li>
+        </ul>
+        <span class="open">打开原型 <svg class="i arw"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </div>
+    </a>
+
+    <!-- C -->
+    <a class="card" href="design-c-timeline.html">
+      <div class="shot">
+        <div class="mini m-timeline">
+          <div class="l">
+            <div class="bar" style="background:#1F232A"></div>
+            <div class="bar" style="background:#1F232A;width:80%"></div>
+            <div class="bar" style="background:#2C313A;width:60%"></div>
+            <div class="bar" style="background:#1F232A;width:70%;margin-top:10px"></div>
+            <div class="bar" style="background:#2C313A;width:50%"></div>
+          </div>
+          <div class="c">
+            <div class="tl"><i class="on"></i><i class="on"></i><i class="on"></i><i class="act"></i><i></i></div>
+            <div class="ln"><b></b><div><div class="t1"></div><div class="t2"></div></div></div>
+            <div class="ln"><b class="a"></b><div><div class="t1"></div><div class="t2"></div></div></div>
+            <div class="ln"><b class="d"></b><div><div class="t1"></div><div class="t2"></div></div></div>
+            <div class="card-b"><div class="r1"></div><div class="r2"></div></div>
+          </div>
+          <div class="r">
+            <div class="bar" style="background:#1F232A;width:70%"></div>
+            <div class="bar" style="background:#2C313A;width:90%"></div>
+            <div class="bar" style="background:#2C313A;width:60%"></div>
+            <div class="card-b"><div class="r1"></div><div class="r2"></div></div>
+          </div>
+        </div>
+        <span class="cap">石墨 · 终端感 · 实时优先</span>
+      </div>
+      <div class="meta">
+        <div class="row"><h2>实时流 Live Timeline</h2><span class="no">C</span><span class="kind">Stream-first</span></div>
+        <p>对话、工具调用、阶段切换、复审结论合并成一条统一时间轴。谁在什么时候做了什么，一眼看完，适合盯执行。</p>
+        <ul>
+          <li>统一流 + 筛选（对话 / 动作 / 事件）与自动滚动</li>
+          <li>REQ / Patch / Ops 三套轨道一键切换</li>
+          <li>右栏遥测：Agent 状态、超时余量、端口健康</li>
+          <li>暂停即终止进程树，画面同步为「已暂停」</li>
+        </ul>
+        <span class="open">打开原型 <svg class="i arw"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </div>
+    </a>
+
+    <!-- D -->
+    <a class="card" href="design-d-fleet.html">
+      <div class="shot">
+        <div class="mini m-fleet">
+          <div class="nav"><i class="on"></i><i></i><i></i><i></i><i></i></div>
+          <div class="c">
+            <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px">
+              <div style="width:56px;height:8px;background:#DDE2EB;border-radius:2px"></div>
+              <div style="width:80px;height:8px;background:#EFF2F7;border-radius:2px"></div>
+              <div style="margin-left:auto;width:34px;height:9px;background:#2563EB;border-radius:2px"></div>
+            </div>
+            <div class="kpis"><div class="on"></div><div></div><div></div><div></div></div>
+            <div class="cards2">
+              <div class="sc"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+              <div class="sc y"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+              <div class="sc g"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+              <div class="sc" style="border-left-color:#DC2626"><div class="l1"></div><div class="l2"></div><div class="l3"></div></div>
+            </div>
+          </div>
+        </div>
+        <span class="cap">明亮 · 仪表盘 · 多会话优先</span>
+      </div>
+      <div class="meta">
+        <div class="row"><h2>多会话工作台 Fleet</h2><span class="no">D</span><span class="kind">Portfolio-first</span></div>
+        <p>先看全局：哪些在跑、哪些等你、哪些卡住。点卡片进入单个会话。为「多个工作区、多个会话并行」预留结构。</p>
+        <ul>
+          <li>四个 KPI：待你处理 / 执行中 / 今日验收 / 暂停</li>
+          <li>会话卡带五段进度条与执行者，可钻取详情</li>
+          <li>「需要你处理」队列，直接进入对应动作</li>
+          <li>命令面板（Ctrl K）、Agent 槽位与端口占用</li>
+        </ul>
+        <span class="open">打开原型 <svg class="i arw"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </div>
+    </a>
+  </div>
+
+  <div class="sec-t"><h2>怎么选</h2><span class="ln"></span><span>FUNCTION → LAYOUT</span></div>
+  <table>
+    <thead><tr><th style="width:150px">场景</th><th>推荐</th><th>理由</th><th style="width:170px">关键约束</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>每天提需求、聊着聊着就开工</b></td>
+        <td><span class="dot" style="background:#5346D9"></span>A 接力台</td>
+        <td>对话是输入主通道，轨道让你随时知道接力棒在谁手里；动作卡不离开上下文。</td>
+        <td><span class="mono">chat.jsonl / ACT</span></td>
+      </tr>
+      <tr>
+        <td><b>验收前逐条核 AC、翻报告</b></td>
+        <td><span class="dot" style="background:#6B4BA3"></span>B 档案室</td>
+        <td>证据是页面主体：字节数、AC 编号、行号、CHECK 结论同屏，不必在聊天里翻。</td>
+        <td><span class="mono">REQ / AC / REVIEW-n</span></td>
+      </tr>
+      <tr>
+        <td><b>盯 Agent 干活、排查卡住原因</b></td>
+        <td><span class="dot" style="background:#0EA47A"></span>C 实时流</td>
+        <td>工具调用与事件同轴，能看出「它读了吗、跑了吗、写了吗」；遥测直接给超时与端口。</td>
+        <td><span class="mono">SSE / timeline.md</span></td>
+      </tr>
+      <tr>
+        <td><b>同时维护多个工作区与会话</b></td>
+        <td><span class="dot" style="background:#2563EB"></span>D 工作台</td>
+        <td>以「等你处理」为第一视角排序，避免被正在跑的会话淹没；详情仍保留完整对话。</td>
+        <td><span class="mono">workspaces / 会话锁</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="sec-t"><h2>四套共同遵守的硬事实</h2><span class="ln"></span><span>NON-NEGOTIABLE</span></div>
+  <div class="notes">
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></span>完成判定只看文件</h3>
+      <p>文档三份各 <b>≥80 字节</b> 且能数出 <code>AC-数字</code>；开发报告 <b>≥50 字节</b> 且退出码 0；复审报告含 <code>CHECK: PASS/FAIL</code>。</p>
+      <p>所有方案里，这些数字都直接展示在界面上，而不是藏在日志里。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4"/></svg></span>两个 Agent，没有对话通道</h3>
+      <p>PM 与开发是临时子进程，交接靠 <code>docs/</code> 与 <code>report/</code>。界面必须始终标明<b>当前执行者</b>：PM、开发，还是你。</p>
+      <p>补丁阶段再细分 <code>patchDocs</code>（PM）与 <code>patchDev</code>（开发），不写成同时干活。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><circle cx="12" cy="12" r="9"/><path d="M12 8v.5M12 11v5"/></svg></span>动作先提案，再确认</h3>
+      <p><code>generate_docs</code> / <code>start_dev</code> / <code>accept</code> / <code>reject_acceptance</code> 由 PM 提出，写入 <code>pendingAction</code>，用户点确认才执行。</p>
+      <p>提案存在时隐藏 Bottom 的直接操作按钮，避免按钮与语言指令重复。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><path d="M3 8a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg></span>工作区是真实目录</h3>
+      <p>会话数据在 <code>&lt;项目&gt;/.ai-team/task-*</code>，代码由开发直接写在项目里。界面只展示会话数据，不展示整个仓库。</p>
+      <p>旧布局 <code>task-*</code>（代码在 <code>code/</code>）自动归入「旧会话」，只读保留。</p>
+    </div>
+  </div>
+
+  <div class="sec-t"><h2>为以后留的入口</h2><span class="ln"></span><span>BEYOND CURRENT SCOPE</span></div>
+  <div class="notes">
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg></span>代码改动 Diff</h3>
+      <p>开发直接改真实源码，验收前需要知道「到底改了什么」。A 的「改动」页签与 C 的报告卡已画出文件级 <code>+/-</code> 与片段预览。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0z"/><path d="M12 17v4"/></svg></span>端口与自测沙箱</h3>
+      <p>PM 从 10000 起分配端口。C 的遥测栏展示监听状态与响应时间，D 汇总多会话端口占用，为并行会话留位。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><path d="M3 12h4l2.5-7 4 14L16 12h5"/></svg></span>并行会话与槽位</h3>
+      <p>同一工作区可同时跑多个会话，调度器按会话锁隔离。D 用卡片 + 负载槽位表达这个模型，而不是单会话三栏。</p>
+    </div>
+    <div class="note">
+      <h3><span class="ic"><svg class="i"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></span>命令面板与用量</h3>
+      <p>D 的 <code>Ctrl K</code> 可跨会话、文档、命令跳转；用量统计（完成数、平均复审轮次、Agent 耗时）作为独立入口预留。</p>
+    </div>
+  </div>
+
+  <footer>
+    <span class="mono">docs/prototype/v2_02</span>
+    <span>·</span>
+    <span>四套原型均可直接双击在浏览器打开，无构建、无依赖、无外链脚本</span>
+    <span class="sp"></span>
+    <span class="mono">AI Team v2</span>
+  </footer>
+</div>
+</body>
+</html>

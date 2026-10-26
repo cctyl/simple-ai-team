@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Team · 交付档案室 Archive</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#F4F0E6; --card:#FFFDF8; --card-2:#F9F5EB; --card-3:#F0EADC;
+  --ink:#1C1A17; --ink-2:#4A463E; --ink-3:#857F72;
+  --rule:#DED6C4; --rule-2:#CDC3AD;
+  --pm:#6B4BA3; --pm-bg:#F1EBF8;
+  --dev:#22674E; --dev-bg:#E7F1EA;
+  --sched:#9C5F27; --sched-bg:#F8EEDF;
+  --bad:#A9362B; --bad-bg:#F8E9E5;
+  --ok:#22674E;
+  --serif:'Source Serif 4','Noto Sans SC',Georgia,serif;
+  --sans:'Inter','Noto Sans SC',-apple-system,'Segoe UI',sans-serif;
+  --mono:'IBM Plex Mono','JetBrains Mono',monospace;
+  --sh:0 1px 0 rgba(28,26,23,.04);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--paper);color:var(--ink);font-family:var(--sans);font-size:13px;line-height:1.65;overflow:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input,textarea,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--pm);outline-offset:2px}
+.i{width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.i.sm{width:13px;height:13px}
+.i.lg{width:18px;height:18px}
+.mono{font-family:var(--mono);font-size:11px;letter-spacing:-.2px}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#D5CBB6;border:3px solid transparent;background-clip:content-box;border-radius:8px}
+::-webkit-scrollbar-thumb:hover{background:#C0B49A;background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+.serif{font-family:var(--serif)}
+
+/* ---------- 顶栏 ---------- */
+.topbar{height:52px;background:var(--card);border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:14px;padding:0 16px;flex:none;z-index:5}
+.brand{display:flex;align-items:center;gap:9px;padding-right:14px;border-right:1px solid var(--rule)}
+.brand .mk{width:26px;height:26px;border-radius:4px;background:var(--ink);color:#F7F3E9;display:grid;place-items:center;font-family:var(--serif);font-size:14px;font-weight:700;letter-spacing:-1px}
+.brand b{font-family:var(--serif);font-size:15px;font-weight:600;letter-spacing:-.2px}
+.brand span{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);border:1px solid var(--rule);padding:0 4px;border-radius:3px}
+.ws-pill{display:flex;align-items:center;gap:7px;padding:4px 9px;border:1px solid var(--rule);border-radius:4px;background:var(--card-2);font-size:11.5px;color:var(--ink-2);cursor:pointer}
+.ws-pill:hover{border-color:var(--rule-2)}
+.ws-pill .p{font-family:var(--mono);font-size:10px;color:var(--ink-3)}
+.top-spacer{flex:1}
+.searchbox{display:flex;align-items:center;gap:6px;width:220px;height:30px;border:1px solid var(--rule);border-radius:4px;padding:0 9px;color:var(--ink-3);background:var(--card-2)}
+.searchbox input{flex:1;border:none;outline:none;background:transparent;font-size:11.5px}
+.searchbox kbd{font-family:var(--mono);font-size:9.5px;border:1px solid var(--rule);border-radius:3px;padding:0 3px;background:var(--card)}
+.tbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border-radius:4px;color:var(--ink-2);font-size:11.5px;border:1px solid transparent}
+.tbtn:hover{background:var(--card-2);border-color:var(--rule)}
+.tbtn.on{background:var(--pm-bg);border-color:#DCCFEE;color:var(--pm)}
+
+/* ---------- 布局 ---------- */
+.shell{display:grid;grid-template-columns:238px minmax(0,1fr) 372px;height:calc(100vh - 52px);min-height:0}
+
+/* 左栏 */
+.rail{background:var(--card);border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0}
+.rail-head{display:flex;align-items:center;gap:6px;padding:12px 12px 8px;font-size:10px;letter-spacing:.9px;color:var(--ink-3);text-transform:uppercase}
+.rail-head .cnt{margin-left:auto;font-family:var(--mono);letter-spacing:0}
+.rail-scroll{flex:1;overflow-y:auto;padding:0 8px 14px}
+.wgroup{margin-bottom:2px}
+.whead{display:flex;align-items:center;gap:6px;padding:6px 7px;border-radius:4px;cursor:pointer}
+.whead:hover{background:var(--card-2)}
+.whead .caret{transition:transform .18s ease;color:var(--ink-3)}
+.wgroup.close .caret{transform:rotate(-90deg)}
+.whead b{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.whead .n{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ink-3)}
+.wpath{padding:0 7px 6px 26px;font-family:var(--mono);font-size:9.5px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wgroup.close .wlist,.wgroup.close .wpath{display:none}
+.wlist{display:flex;flex-direction:column}
+.item{display:flex;flex-direction:column;gap:1px;padding:7px 8px 7px 10px;border-radius:4px;cursor:pointer;border-left:2px solid transparent}
+.item:hover{background:var(--card-2)}
+.item.active{background:var(--card-2);border-left-color:var(--ink)}
+.item .t{font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .m{display:flex;align-items:center;gap:5px;font-size:10px;color:var(--ink-3);font-family:var(--mono)}
+.dot{width:5px;height:5px;border-radius:50%;background:var(--rule-2);flex:none}
+.dot.run{background:var(--dev);box-shadow:0 0 0 2.5px var(--dev-bg);animation:bk 2.2s infinite}
+.dot.wait{background:var(--sched);box-shadow:0 0 0 2.5px var(--sched-bg)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 2.5px var(--bad-bg)}
+@keyframes bk{0%,100%{opacity:1}50%{opacity:.35}}
+.rail-foot{border-top:1px solid var(--rule);padding:9px}
+.abtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:31px;padding:0 11px;border:1px solid var(--rule-2);border-radius:4px;background:var(--card);font-size:11.5px;font-weight:500;color:var(--ink);transition:background .15s,border-color .15s}
+.abtn:hover{background:var(--card-2);border-color:#B9AD94}
+.abtn:active{transform:translateY(.5px)}
+.abtn.pri{background:var(--ink);border-color:var(--ink);color:#F8F4EA}
+.abtn.pri:hover{background:#000}
+.abtn.acc{background:var(--dev);border-color:var(--dev);color:#fff}
+.abtn.acc:hover{background:#1B5741}
+.abtn.ghost{border-color:transparent;background:transparent}
+.abtn.ghost:hover{background:var(--card-2)}
+.abtn.danger{color:var(--bad);border-color:#E5C7C0}
+.abtn.danger:hover{background:var(--bad-bg)}
+.abtn.block{width:100%}
+.abtn.sm{height:26px;padding:0 8px;font-size:11px}
+.abtn[disabled]{opacity:.45;pointer-events:none}
+
+/* 中栏 */
+.archive{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper)}
+.arc-head{padding:16px 26px 0;background:var(--paper)}
+.crumb{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;color:var(--ink-3);margin-bottom:6px}
+.crumb b{color:var(--ink-2);font-weight:500}
+.arc-title{display:flex;align-items:flex-start;gap:12px}
+.arc-title h1{font-family:var(--serif);font-size:23px;font-weight:600;letter-spacing:-.5px;line-height:1.25}
+.arc-title h1 .id{font-family:var(--mono);font-size:10px;font-weight:400;color:var(--ink-3);vertical-align:middle;margin-left:6px}
+.subline{display:flex;align-items:center;gap:10px;margin-top:4px;color:var(--ink-3);font-size:11px;flex-wrap:wrap}
+.subline .mono{font-size:10px}
+.stage-pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:600;padding:2px 8px;border-radius:3px;border:1px solid}
+.stage-pill.accept{background:var(--sched-bg);border-color:#E7D3B4;color:var(--sched)}
+.stage-pill.run{background:var(--dev-bg);border-color:#C9DFD2;color:var(--dev)}
+.arc-actions{margin-left:auto;display:flex;gap:5px}
+
+/* 迭代谱系 */
+.lineage{border:1px solid var(--rule);background:var(--card);border-radius:5px;margin:14px 0 0;padding:9px 11px;display:flex;align-items:center;gap:8px;overflow-x:auto}
+.lg-label{font-size:9.5px;letter-spacing:.8px;color:var(--ink-3);text-transform:uppercase;flex:none}
+.lg-node{display:flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid var(--rule);border-radius:3px;font-family:var(--mono);font-size:10px;color:var(--ink-2);background:var(--card-2);flex:none;cursor:pointer}
+.lg-node:hover{border-color:var(--rule-2)}
+.lg-node .st{width:5px;height:5px;border-radius:50%;background:var(--ok)}
+.lg-node.cur{background:var(--ink);color:#F8F4EA;border-color:var(--ink)}
+.lg-node.cur .st{background:#7FD9B0}
+.lg-node.future{border-style:dashed;color:var(--ink-3);background:transparent}
+.lg-line{width:22px;height:1px;background:var(--rule-2);flex:none}
+.lg-spacer{flex:1}
+.lg-note{font-size:9.5px;color:var(--ink-3);flex:none;display:flex;align-items:center;gap:4px}
+
+/* 页签 */
+.tabs{display:flex;gap:0;padding:0 26px;margin-top:12px;border-bottom:1px solid var(--rule);background:var(--paper)}
+.tab{position:relative;height:34px;padding:0 11px;font-size:12px;color:var(--ink-3);display:flex;align-items:center;gap:6px}
+.tab:hover{color:var(--ink)}
+.tab.on{color:var(--ink);font-weight:600}
+.tab.on::after{content:"";position:absolute;left:8px;right:8px;bottom:-1px;height:2px;background:var(--ink)}
+.tab .n{font-family:var(--mono);font-size:9px;background:var(--card-3);border-radius:8px;padding:0 4px;color:var(--ink-3)}
+
+.scroll{flex:1;overflow-y:auto;min-height:0;padding:18px 26px 40px}
+.view{display:none}
+.view.on{display:block;animation:fade .22s ease both}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+/* 区块标题 */
+.sec{display:flex;align-items:center;gap:8px;margin:18px 0 8px}
+.sec:first-child{margin-top:0}
+.sec h2{font-family:var(--serif);font-size:14px;font-weight:600;letter-spacing:-.1px}
+.sec .rule{flex:1;height:1px;background:var(--rule)}
+.sec .hint{font-size:10px;color:var(--ink-3);font-family:var(--mono)}
+.sec .more{font-size:10.5px;color:var(--ink-2);display:flex;align-items:center;gap:3px}
+.sec .more:hover{color:var(--pm)}
+
+/* 证据卡 */
+.evidence{border:1px solid var(--rule);background:var(--card);border-radius:5px;overflow:hidden}
+.ev-head{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--rule);background:var(--card-2)}
+.ev-head b{font-size:11.5px;font-weight:600}
+.ev-head .mono{color:var(--ink-3);font-size:10px}
+.ev-head .pass{margin-left:auto;font-size:10px;font-weight:600;color:var(--ok);display:flex;gap:4px;align-items:center;border:1px solid #C9DFD2;background:var(--dev-bg);border-radius:3px;padding:1px 6px}
+.ev-list{padding:4px 0}
+.ev-row{display:flex;align-items:center;gap:9px;padding:7px 12px;border-bottom:1px dashed #EDE7D9}
+.ev-row:last-child{border-bottom:none}
+.ev-row .chk{width:15px;height:15px;border-radius:3px;border:1px solid #C9DFD2;background:var(--dev-bg);color:var(--dev);display:grid;place-items:center;flex:none}
+.ev-row .nm{font-family:var(--mono);font-size:11px;color:var(--ink)}
+.ev-row .why{font-size:10.5px;color:var(--ink-3)}
+.ev-row .val{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ink-2);background:var(--card-2);border:1px solid var(--rule);border-radius:3px;padding:0 5px}
+.ev-row .open{color:var(--ink-3);display:grid;place-items:center;width:20px;height:20px;border-radius:3px}
+.ev-row .open:hover{background:var(--card-3);color:var(--ink)}
+
+/* 指标 */
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.metric{border:1px solid var(--rule);background:var(--card);border-radius:5px;padding:10px 12px}
+.metric b{display:block;font-family:var(--serif);font-size:22px;font-weight:600;letter-spacing:-.8px;line-height:1.2}
+.metric span{font-size:10px;color:var(--ink-3)}
+.metric .u{font-family:var(--sans);font-size:10.5px;color:var(--ink-3);font-weight:400;margin-left:2px}
+
+/* AC 矩阵 */
+.ac-matrix{border:1px solid var(--rule);background:var(--card);border-radius:5px;overflow:hidden}
+.ac-head{display:grid;grid-template-columns:56px 1fr 96px 78px;gap:10px;padding:7px 12px;background:var(--card-2);border-bottom:1px solid var(--rule);font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;color:var(--ink-3)}
+.ac-row{display:grid;grid-template-columns:56px 1fr 96px 78px;gap:10px;padding:10px 12px;border-bottom:1px solid #EFE9DB;align-items:flex-start;transition:background .15s}
+.ac-row:last-child{border-bottom:none}
+.ac-row:hover{background:#FCFAF3}
+.ac-id{font-family:var(--mono);font-size:11px;font-weight:600;color:var(--pm)}
+.ac-text{font-size:12px;color:var(--ink-2)}
+.ac-text b{color:var(--ink);font-weight:600}
+.ac-text code{font-family:var(--mono);font-size:10.5px;background:var(--card-3);border-radius:3px;padding:0 3px;color:var(--ink)}
+.verdict{display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:600;border-radius:3px;padding:1px 6px;border:1px solid}
+.verdict.pass{color:var(--ok);background:var(--dev-bg);border-color:#C9DFD2}
+.verdict.fail{color:var(--bad);background:var(--bad-bg);border-color:#E8C9C3}
+.verdict.wait{color:var(--sched);background:var(--sched-bg);border-color:#E7D3B4}
+.ev-ref{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);text-align:left;line-height:1.5}
+.ac-foot{display:flex;align-items:center;gap:8px;padding:9px 12px;background:var(--card-2);border-top:1px solid var(--rule);font-size:10.5px;color:var(--ink-3)}
+.ac-foot .spacer{flex:1}
+
+/* 文档卡 */
+.docs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px}
+.doc{border:1px solid var(--rule);background:var(--card);border-radius:5px;padding:11px 12px;cursor:pointer;transition:border-color .15s,box-shadow .15s,transform .12s;position:relative;overflow:hidden}
+.doc:hover{border-color:var(--rule-2);box-shadow:0 8px 20px -16px rgba(28,26,23,.6);transform:translateY(-1px)}
+.doc .kind{font-size:9.5px;letter-spacing:.6px;color:var(--ink-3);text-transform:uppercase;display:flex;align-items:center;gap:5px}
+.doc h4{font-family:var(--serif);font-size:13px;margin:6px 0 4px;font-weight:600}
+.doc p{font-size:10.5px;color:var(--ink-3);line-height:1.5;min-height:31px}
+.doc .foot{display:flex;align-items:center;gap:6px;margin-top:8px;font-family:var(--mono);font-size:9.5px;color:var(--ink-3);border-top:1px dashed var(--rule);padding-top:6px}
+.doc .foot .ok{color:var(--ok);margin-left:auto;display:flex;align-items:center;gap:3px}
+.doc.new{background:linear-gradient(180deg,#FDFCF6,#FFFDF8)}
+.doc.new::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--pm)}
+
+/* 报告列表 */
+.reports{display:flex;flex-direction:column;gap:0;border:1px solid var(--rule);background:var(--card);border-radius:5px;overflow:hidden}
+.rep{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid #EFE9DB;cursor:pointer}
+.rep:last-child{border-bottom:none}
+.rep:hover{background:#FCFAF3}
+.rep .ic{width:26px;height:26px;border-radius:4px;background:var(--card-2);border:1px solid var(--rule);display:grid;place-items:center;color:var(--ink-2);flex:none}
+.rep .nm{font-size:11.5px;font-weight:500}
+.rep .mt{font-size:10px;color:var(--ink-3);font-family:var(--mono)}
+.rep .badge{margin-left:auto;font-size:9.5px;font-weight:600;border-radius:3px;padding:1px 6px;border:1px solid}
+.badge.pass{color:var(--ok);background:var(--dev-bg);border-color:#C9DFD2}
+.badge.pend{color:var(--sched);background:var(--sched-bg);border-color:#E7D3B4}
+.badge.info{color:var(--ink-2);background:var(--card-2);border-color:var(--rule)}
+.rep .open{color:var(--ink-3);display:grid;place-items:center;width:20px;height:20px;border-radius:3px}
+.rep .open:hover{background:var(--card-3)}
+
+/* CHANGELOG / 变更 */
+.log{position:relative;padding-left:18px;border-left:1px solid var(--rule);margin-left:4px}
+.log-item{position:relative;padding:0 0 16px}
+.log-item::before{content:"";position:absolute;left:-23px;top:5px;width:7px;height:7px;border-radius:50%;background:var(--card);border:1.5px solid var(--rule-2)}
+.log-item.cur::before{border-color:var(--dev);background:var(--dev)}
+.log-item .when{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);display:flex;align-items:center;gap:6px}
+.log-item .what{font-size:12px;color:var(--ink-2);margin-top:2px}
+.log-item .what b{color:var(--ink);font-weight:600}
+.log-item .files{display:flex;gap:4px;flex-wrap:wrap;margin-top:5px}
+.chip{font-family:var(--mono);font-size:9.5px;color:var(--ink-2);background:var(--card-2);border:1px solid var(--rule);border-radius:3px;padding:0 5px}
+.chip.pm{color:var(--pm);background:var(--pm-bg);border-color:#DCCFEE}
+.chip.dev{color:var(--dev);background:var(--dev-bg);border-color:#C9DFD2}
+.chip.sch{color:var(--sched);background:var(--sched-bg);border-color:#E7D3B4}
+
+/* 回归保护 */
+.regress{border:1px solid var(--rule);background:var(--card);border-radius:5px;overflow:hidden}
+.rg-row{display:flex;align-items:center;gap:9px;padding:8px 12px;border-bottom:1px solid #EFE9DB;font-size:11.5px}
+.rg-row:last-child{border-bottom:none}
+.rg-row .tag{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);border:1px solid var(--rule);border-radius:3px;padding:0 4px;flex:none}
+.rg-row .txt{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rg-row .verdict{margin-left:auto;flex:none}
+.rg-note{font-size:10.5px;color:var(--ink-3);display:flex;gap:5px;align-items:flex-start;margin-top:7px;line-height:1.5}
+
+/* 右栏聊天 */
+.chatpane{background:var(--card);border-left:1px solid var(--rule);display:flex;flex-direction:column;min-height:0}
+.cp-head{height:44px;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--rule);flex:none}
+.cp-head b{font-size:12px;font-weight:600}
+.cp-head .mono{font-size:10px;color:var(--ink-3)}
+.cp-head .left{margin-left:auto;display:flex;gap:2px}
+.ib{width:26px;height:26px;border-radius:4px;display:grid;place-items:center;color:var(--ink-3)}
+.ib:hover{background:var(--card-2);color:var(--ink)}
+.cp-scroll{flex:1;overflow-y:auto;padding:12px 12px 6px;min-height:0;display:flex;flex-direction:column;gap:12px}
+.cp-date{text-align:center;font-family:var(--mono);font-size:9.5px;color:var(--ink-3);letter-spacing:.6px}
+.bub{display:flex;gap:8px}
+.bub .av{width:22px;height:22px;border-radius:4px;flex:none;display:grid;place-items:center;font-size:9px;font-weight:700;color:#fff;background:var(--pm);margin-top:1px}
+.bub .cn{min-width:0;flex:1}
+.bub .who{display:flex;align-items:center;gap:6px;margin-bottom:3px}
+.bub .who b{font-size:11px;font-weight:600;color:var(--pm)}
+.bub .who .mono{font-size:9px;color:var(--ink-3)}
+.bub .txt{background:var(--card-2);border:1px solid var(--rule);border-radius:3px 8px 8px 8px;padding:8px 10px;font-size:11.5px;color:var(--ink-2);line-height:1.6}
+.bub .txt p+p{margin-top:5px}
+.bub .txt code{font-family:var(--mono);font-size:10.5px;background:rgba(0,0,0,.045);border-radius:2px;padding:0 3px;color:var(--ink)}
+.bub.user{flex-direction:row-reverse}
+.bub.user .av{background:var(--card-3);color:var(--ink-2);border:1px solid var(--rule)}
+.bub.user .who{flex-direction:row-reverse}
+.bub.user .who b{color:var(--ink)}
+.bub.user .txt{background:var(--ink);border-color:var(--ink);color:#F2EEE2;border-radius:8px 3px 8px 8px}
+.bub.user .txt code{background:rgba(255,255,255,.14);color:#fff}
+.note{display:flex;gap:6px;align-items:flex-start;font-size:10px;color:var(--ink-3);background:var(--card-2);border:1px dashed var(--rule-2);border-radius:4px;padding:7px 9px;line-height:1.55}
+.note svg{margin-top:2px}
+/* 验收动作卡 */
+.verdict-card{border:1px solid #E0CFAF;background:linear-gradient(180deg,#FCF6E8,#FDFBF4);border-radius:5px;overflow:hidden}
+.vc-top{display:flex;align-items:center;gap:6px;padding:7px 10px;background:rgba(156,95,39,.07);border-bottom:1px solid #E7D3B4;font-size:9.5px;font-weight:700;letter-spacing:.5px;color:var(--sched);text-transform:uppercase}
+.vc-top .mono{margin-left:auto;font-size:9px;letter-spacing:0;opacity:.85}
+.vc-body{padding:10px}
+.vc-body p{font-size:11.5px;color:var(--ink-2);line-height:1.6}
+.vc-body p b{color:var(--ink)}
+.vc-actions{display:flex;flex-direction:column;gap:5px;margin-top:9px}
+.cp-foot{border-top:1px solid var(--rule);padding:9px 11px 11px;flex:none;background:var(--card)}
+.cp-box{border:1px solid var(--rule-2);border-radius:6px;padding:7px 8px;background:var(--card-2);transition:border-color .15s,box-shadow .15s}
+.cp-box:focus-within{border-color:var(--pm);box-shadow:0 0 0 3px rgba(107,75,163,.08);background:var(--card)}
+.cp-box textarea{width:100%;border:none;background:transparent;outline:none;resize:none;font-size:12px;height:34px;line-height:1.5;color:var(--ink)}
+.cp-box textarea::placeholder{color:var(--ink-3)}
+.cp-row{display:flex;align-items:center;gap:5px;margin-top:4px}
+.cp-row .hint{font-size:9.5px;color:var(--ink-3);font-family:var(--mono);margin-right:auto}
+.sendb{width:28px;height:28px;border-radius:4px;background:var(--ink);color:#F8F4EA;display:grid;place-items:center}
+.sendb:hover{background:#000}
+.sendb[disabled]{background:var(--rule-2);cursor:not-allowed}
+
+/* 抽屉（打回） */
+.drawer{position:fixed;top:0;right:0;bottom:0;width:430px;background:var(--card);border-left:1px solid var(--rule-2);box-shadow:-24px 0 60px -30px rgba(28,26,23,.45);transform:translateX(100%);transition:transform .26s cubic-bezier(.3,.7,.3,1);z-index:50;display:flex;flex-direction:column}
+.drawer.open{transform:none}
+.dr-head{display:flex;align-items:center;gap:8px;padding:13px 16px;border-bottom:1px solid var(--rule);flex:none}
+.dr-head h3{font-family:var(--serif);font-size:15px;font-weight:600}
+.dr-head .mono{font-size:9.5px;color:var(--ink-3)}
+.dr-body{flex:1;overflow:auto;padding:14px 16px}
+.dr-foot{padding:11px 16px;border-top:1px solid var(--rule);display:flex;gap:6px;align-items:center;background:var(--card-2);flex:none}
+.dr-foot .note{flex:1;margin:0;border:none;background:none;padding:0;font-size:9.5px}
+.fld{margin-bottom:13px}
+.fld>label{display:block;font-size:10.5px;font-weight:600;color:var(--ink-2);margin-bottom:4px}
+.opt{display:flex;gap:8px;align-items:flex-start;border:1px solid var(--rule);border-radius:4px;padding:8px 9px;margin-bottom:5px;cursor:pointer;background:var(--card-2)}
+.opt.on{border-color:var(--pm);background:var(--pm-bg)}
+.opt .rd{width:13px;height:13px;border-radius:50%;border:1.5px solid var(--rule-2);flex:none;margin-top:2px;display:grid;place-items:center}
+.opt.on .rd{border-color:var(--pm)}
+.opt.on .rd::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--pm)}
+.opt .txt b{display:block;font-size:11.5px;font-weight:600}
+.opt .txt span{font-size:10px;color:var(--ink-3);line-height:1.5;display:block}
+.pick{display:flex;gap:5px;flex-wrap:wrap}
+.pick label{display:flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10px;border:1px solid var(--rule);border-radius:3px;padding:3px 7px;cursor:pointer;background:var(--card-2)}
+.pick input{accent-color:var(--pm)}
+.txa{width:100%;border:1px solid var(--rule-2);border-radius:4px;padding:7px 8px;font-size:11.5px;height:72px;resize:vertical;outline:none;background:var(--card-2);line-height:1.6}
+.txa:focus{border-color:var(--pm);background:var(--card);box-shadow:0 0 0 3px rgba(107,75,163,.08)}
+.overlay{position:fixed;inset:0;background:rgba(28,26,23,.38);display:none;z-index:45}
+.overlay.open{display:block}
+
+/* 弹窗 */
+.modal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:26px;z-index:60}
+.modal.open{display:flex}
+.mbox{background:var(--card);border:1px solid var(--rule-2);border-radius:6px;width:100%;max-height:calc(100vh - 52px);display:flex;flex-direction:column;box-shadow:0 40px 90px -40px rgba(28,26,23,.6);overflow:hidden;animation:up .2s ease both}
+@keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.mhead{display:flex;align-items:center;gap:9px;padding:12px 16px;border-bottom:1px solid var(--rule);flex:none;background:var(--card-2)}
+.mhead h3{font-family:var(--serif);font-size:15px;font-weight:600}
+.mhead .mono{font-size:9.5px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mbody{overflow:auto;flex:1}
+.mfoot{padding:10px 16px;border-top:1px solid var(--rule);display:flex;align-items:center;gap:7px;background:var(--card-2);flex:none}
+.mfoot .note{flex:1;border:none;background:none;padding:0;margin:0;font-size:9.5px}
+.xb{margin-left:auto;width:26px;height:26px;border-radius:4px;display:grid;place-items:center;color:var(--ink-3);flex:none}
+.xb:hover{background:var(--card-3);color:var(--ink)}
+/* 设置 */
+.set-wrap{padding:16px}
+.set-title{font-family:var(--serif);font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:3px}
+.set-desc{font-size:10.5px;color:var(--ink-3);margin-bottom:10px;line-height:1.55}
+.set-cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.panel-b{border:1px solid var(--rule);border-radius:5px;padding:12px;background:var(--card-2)}
+.panel-b .pt{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;margin-bottom:9px}
+.role{width:17px;height:17px;border-radius:3px;display:grid;place-items:center;color:#fff;font-size:9px;font-weight:700}
+.role.pm{background:var(--pm)}.role.dev{background:var(--dev)}
+.segy{display:flex;border:1px solid var(--rule-2);border-radius:4px;padding:2px;background:var(--card)}
+.segy button{flex:1;height:24px;border-radius:3px;font-size:11px;color:var(--ink-2)}
+.segy button.on{background:var(--ink);color:#F8F4EA;font-weight:600}
+.inp{width:100%;height:29px;border:1px solid var(--rule-2);border-radius:4px;padding:0 8px;font-size:11.5px;background:var(--card);outline:none}
+.inp:focus{border-color:var(--pm);box-shadow:0 0 0 3px rgba(107,75,163,.08)}
+.inp.mono{font-family:var(--mono);font-size:11px}
+.mini{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
+.mini button{font-family:var(--mono);font-size:9.5px;border:1px solid var(--rule);background:var(--card);border-radius:3px;padding:1px 5px;color:var(--ink-2)}
+.mini button:hover{border-color:var(--pm);color:var(--pm)}
+/* 预览 */
+.pv{max-width:900px;height:calc(100vh - 90px)}
+.pv-mode{display:flex;border:1px solid var(--rule);border-radius:4px;padding:2px;background:var(--card);margin-left:auto}
+.pv-mode button{height:22px;padding:0 8px;border-radius:3px;font-size:10.5px;color:var(--ink-2)}
+.pv-mode button.on{background:var(--card-3);color:var(--ink);font-weight:600}
+.md{padding:26px 34px;max-width:730px;font-size:12.5px;line-height:1.85;color:var(--ink-2)}
+.md h1{font-family:var(--serif);font-size:22px;color:var(--ink);font-weight:600;letter-spacing:-.4px;margin-bottom:3px}
+.md .meta{font-family:var(--mono);font-size:9.5px;color:var(--ink-3);padding-bottom:12px;border-bottom:1px solid var(--rule);margin-bottom:16px}
+.md h2{font-family:var(--serif);font-size:13.5px;color:var(--ink);margin:18px 0 6px;font-weight:600}
+.md p{margin-bottom:7px}
+.md ul,.md ol{margin:0 0 8px 19px}
+.md li{margin-bottom:3px}
+.md code{font-family:var(--mono);font-size:10.5px;background:var(--card-2);border:1px solid var(--rule);border-radius:3px;padding:0 3px;color:var(--ink)}
+.md .acl{list-style:none;margin-left:0}
+.md .acl li{display:flex;gap:9px;padding:7px 10px;border:1px solid var(--rule);border-radius:4px;margin-bottom:4px;background:var(--card-2)}
+.md .acl b{font-family:var(--mono);font-size:10px;color:var(--pm);flex:none;padding-top:1px}
+.src{background:var(--card-2);padding:12px 0;font-family:var(--mono);font-size:11px;line-height:1.9}
+.src div{display:flex;gap:14px;padding-right:16px}
+.src .n{width:42px;text-align:right;color:#B0A791;flex:none;user-select:none}
+.src .c{white-space:pre-wrap;color:var(--ink-2)}
+.src .c .h{color:var(--pm);font-weight:600}
+.src .c .b{color:var(--dev);font-weight:600}
+.hidden{display:none!important}
+
+@media (max-width:1240px){
+  .shell{grid-template-columns:210px minmax(0,1fr) 330px}
+  .metrics{grid-template-columns:repeat(2,1fr)}
+  .docs{grid-template-columns:1fr 1fr}
+  .set-cols{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="b-folder" viewBox="0 0 24 24"><path d="M3 8a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></symbol>
+  <symbol id="b-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="b-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="b-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="b-set" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 008 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 8a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 3.68 1.65 1.65 0 0010 2.17V2a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9c.14.61.65 1.06 1.28 1.06H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></symbol>
+  <symbol id="b-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></symbol>
+  <symbol id="b-checkc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.4l2.7 2.6L16 9.5"/></symbol>
+  <symbol id="b-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="b-doc" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="b-file" viewBox="0 0 24 24"><path d="M13 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V9z"/><path d="M13 3v6h6M9 13h6M9 17h4"/></symbol>
+  <symbol id="b-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></symbol>
+  <symbol id="b-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.5M3.5 12h.5M3.5 18h.5"/></symbol>
+  <symbol id="b-ac" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12.5l2.5 2.5L16 9.5"/></symbol>
+  <symbol id="b-report" viewBox="0 0 24 24"><path d="M6 3h9l3 3v15H6z"/><path d="M9 9h6M9 13h6M9 17h3"/></symbol>
+  <symbol id="b-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+  <symbol id="b-git" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 8.5v7M8.5 6H14a2 2 0 012 2v1.5"/></symbol>
+  <symbol id="b-send" viewBox="0 0 24 24"><path d="M4.5 12l15-7.5-4 15-4-5.5-7-2z"/></symbol>
+  <symbol id="b-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.5"/></symbol>
+  <symbol id="b-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17.5v.5"/></symbol>
+  <symbol id="b-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="b-caretR" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="b-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M8.5 13v1.5M15.5 13v1.5"/></symbol>
+  <symbol id="b-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"/></symbol>
+  <symbol id="b-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5.5A1.5 1.5 0 0013.5 4H6a2 2 0 00-2 2v7.5A1.5 1.5 0 005.5 15"/></symbol>
+  <symbol id="b-pause" viewBox="0 0 24 24"><rect x="7" y="5" width="3.4" height="14" rx="1"/><rect x="13.6" y="5" width="3.4" height="14" rx="1"/></symbol>
+  <symbol id="b-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></symbol>
+  <symbol id="b-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></symbol>
+  <symbol id="b-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.5 6.5M20 5v6h-6"/></symbol>
+  <symbol id="b-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
+</svg>
+
+<header class="topbar">
+  <div class="brand"><span class="mk">AT</span><b>AI Team</b><span>ARCHIVE</span></div>
+  <div class="ws-pill" onclick="openModal('m-picker')">
+    <svg class="i sm"><use href="#b-folder"/></svg>
+    <span>test-20261026</span>
+    <span class="p">D:/project/simple-ai-team/workspace/test-20261026</span>
+    <svg class="i sm" style="color:var(--ink-3)"><use href="#b-caret"/></svg>
+  </div>
+  <div class="top-spacer"></div>
+  <div class="searchbox"><svg class="i sm"><use href="#b-search"/></svg><input placeholder="搜索会话 / 文档 / 变更单"><kbd>⌘K</kbd></div>
+  <button class="tbtn" onclick="openModal('m-settings')"><svg class="i sm"><use href="#b-set"/></svg>设置</button>
+  <button class="tbtn" onclick="toast('原始事件流与提示词存档在会话 logs/ 目录')"><svg class="i sm"><use href="#b-terminal"/></svg>诊断</button>
+</header>
+
+<div class="shell">
+  <!-- 左栏 -->
+  <aside class="rail">
+    <div class="rail-head">工作区<span class="cnt">3</span></div>
+    <div class="rail-scroll">
+      <div class="wgroup">
+        <div class="whead" onclick="this.parentNode.classList.toggle('close')">
+          <svg class="i sm caret"><use href="#b-caret"/></svg><b>test-20261026</b><span class="n">3</span>
+        </div>
+        <div class="wpath">…/workspace/test-20261026</div>
+        <div class="wlist">
+          <div class="item active"><span class="t">HelloWorld 静态页</span><span class="m"><span class="dot wait"></span>REQ-002 待验收 · 19:14</span></div>
+          <div class="item"><span class="t">登录页表单校验</span><span class="m"><span class="dot done" style="background:#B4AC9A"></span>REQ-001 已验收 · 昨天</span></div>
+          <div class="item"><span class="t">静态资源整理</span><span class="m"><span class="dot run"></span>Ops 执行中 · 10-24</span></div>
+        </div>
+      </div>
+      <div class="wgroup">
+        <div class="whead" onclick="this.parentNode.classList.toggle('close')">
+          <svg class="i sm caret"><use href="#b-caret"/></svg><b>marketing-site</b><span class="n">1</span>
+        </div>
+        <div class="wpath">D:/work/marketing-site</div>
+        <div class="wlist">
+          <div class="item"><span class="t">首页改版：区块与动效</span><span class="m"><span class="dot bad"></span>已暂停 · 10-23</span></div>
+        </div>
+      </div>
+      <div class="wgroup close">
+        <div class="whead" onclick="this.parentNode.classList.toggle('close')">
+          <svg class="i sm caret"><use href="#b-caret"/></svg><b>simple-ai-team</b><span class="n">32</span>
+        </div>
+        <div class="wpath">旧布局 task-*（代码在 code/）</div>
+      </div>
+    </div>
+    <div class="rail-foot">
+      <button class="abtn block" onclick="openModal('m-picker')"><svg class="i sm"><use href="#b-folder"/></svg>打开目录</button>
+    </div>
+  </aside>
+
+  <!-- 中栏：档案 -->
+  <main class="archive">
+    <div class="arc-head">
+      <div class="crumb"><span>test-20261026</span><span>/</span><b>HelloWorld 静态页</b><span>/</span><span>task-1-20261026-190348</span></div>
+      <div class="arc-title">
+        <div>
+          <h1>HelloWorld 静态页 <span class="id">task-1-20261026-190348</span></h1>
+          <div class="subline">
+            <span class="stage-pill accept"><svg class="i sm"><use href="#b-clock"/></svg>待验收 · 检查已通过</span>
+            <span>当前迭代 <b class="mono" style="color:var(--ink-2)">REQ-002</b></span>
+            <span>打回 <b class="mono" style="color:var(--ink-2)">1</b> 次</span>
+            <span>最近活动 <b class="mono" style="color:var(--ink-2)">19:14</b></span>
+          </div>
+        </div>
+        <div class="arc-actions">
+          <button class="abtn sm" onclick="toast('已重新读取磁盘状态')"><svg class="i sm"><use href="#b-refresh"/></svg>刷新</button>
+          <button class="abtn sm" onclick="toast('会话可重命名或软删除；执行中的会话不允许删除')"><svg class="i sm"><use href="#b-list"/></svg>管理</button>
+        </div>
+      </div>
+
+      <!-- 迭代谱系 -->
+      <div class="lineage">
+        <span class="lg-label">迭代谱系</span>
+        <div class="lg-node"><span class="st"></span>REQ-001</div>
+        <span class="lg-line"></span>
+        <div class="lg-node cur"><span class="st"></span>REQ-002 · 待验收</div>
+        <span class="lg-line"></span>
+        <div class="lg-node future"><svg class="i sm"><use href="#b-plus"/></svg>新需求</div>
+        <span class="lg-spacer"></span>
+        <span class="lg-note"><svg class="i sm"><use href="#b-shield"/></svg>旧 REQ 文档冻结 · 回归 AC 只读</span>
+      </div>
+    </div>
+
+    <!-- 页签 -->
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-view="overview"><svg class="i sm"><use href="#b-shield"/></svg>交付概览</button>
+      <button class="tab" data-view="docs"><svg class="i sm"><use href="#b-doc"/></svg>需求文档 <span class="n">3</span></button>
+      <button class="tab" data-view="accept"><svg class="i sm"><use href="#b-ac"/></svg>验收矩阵 <span class="n">6</span></button>
+      <button class="tab" data-view="reports"><svg class="i sm"><use href="#b-report"/></svg>报告归档 <span class="n">4</span></button>
+      <button class="tab" data-view="changes"><svg class="i sm"><use href="#b-git"/></svg>变更记录 <span class="n">2</span></button>
+    </div>
+
+    <div class="scroll">
+      <!-- 概览 -->
+      <section class="view on" data-view="overview">
+        <div class="metrics">
+          <div class="metric"><b>6</b><span>验收条目 AC</span></div>
+          <div class="metric"><b>1</b><span>打回次数</span></div>
+          <div class="metric"><b>5<span class="u">个</span></b><span>本迭代代码文件</span></div>
+          <div class="metric"><b>2<span class="u">轮</span></b><span>PM 复审</span></div>
+        </div>
+
+        <div class="sec"><h2>硬证据校验</h2><span class="rule"></span><span class="hint">调度器判定 · 文件即事实</span></div>
+        <div class="evidence">
+          <div class="ev-head"><svg class="i sm" style="color:var(--ok)"><use href="#b-shield"/></svg><b>REQ-002 交付物</b><span class="mono">.ai-team/task-1-20261026-190348</span><span class="pass"><svg class="i sm"><use href="#b-check"/></svg>全部通过</span></div>
+          <div class="ev-list">
+            <div class="ev-row"><span class="chk"><svg class="i sm"><use href="#b-check"/></svg></span><span class="nm">REQUIREMENT.md</span><span class="why">功能 F-1～F-4</span><span class="val">1.6 KB</span><button class="open" onclick="openFile('docs/iterations/REQ-002/REQUIREMENT.md','REQUIREMENT.md')"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+            <div class="ev-row"><span class="chk"><svg class="i sm"><use href="#b-check"/></svg></span><span class="nm">ACCEPTANCE.md</span><span class="why">可检查条目 6 条</span><span class="val">1.1 KB</span><button class="open" onclick="openFile('docs/iterations/REQ-002/ACCEPTANCE.md','ACCEPTANCE.md')"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+            <div class="ev-row"><span class="chk"><svg class="i sm"><use href="#b-check"/></svg></span><span class="nm">HANDOFF.md</span><span class="why">端口 10000 · 自测 npm test</span><span class="val">1.3 KB</span><button class="open" onclick="openFile('docs/iterations/REQ-002/HANDOFF.md','HANDOFF.md')"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+            <div class="ev-row"><span class="chk"><svg class="i sm"><use href="#b-check"/></svg></span><span class="nm">report/REPORT.md</span><span class="why">开发报告 · 退出码 0</span><span class="val">3.8 KB</span><button class="open" onclick="openFile('report/iterations/REQ-002/REPORT.md','REPORT.md')"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+            <div class="ev-row"><span class="chk"><svg class="i sm"><use href="#b-check"/></svg></span><span class="nm">REVIEW-2.md</span><span class="why">含 <span class="mono">CHECK: PASS</span></span><span class="val">2.6 KB</span><button class="open" onclick="openFile('report/iterations/REQ-002/REVIEW-2.md','REVIEW-2.md')"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          </div>
+        </div>
+
+        <div class="sec"><h2>回归保护</h2><span class="rule"></span><span class="hint">旧 REQ 只读清单</span></div>
+        <div class="regress">
+          <div class="rg-row"><span class="tag">REQ-001</span><span class="txt">AC-1～AC-5 旧功能未被破坏（登录表单校验、错误提示、回车提交）</span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>5/5</span></div>
+          <div class="rg-row"><span class="tag">REQ-001</span><span class="txt">AC-6 旧启动方式仍可用（<span class="mono">npm run dev</span> · 端口 10000）</span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></div>
+        </div>
+        <p class="rg-note"><svg class="i sm"><use href="#b-info"/></svg><span>新 REQ 的复审会带上所有已验收旧 REQ 的验收标准作为回归清单；旧 AC 只读取，不混进当前 REQ 文档。</span></p>
+
+        <div class="sec"><h2>交付与变更</h2><span class="rule"></span><span class="hint">调度器写入 · 不由模型编写</span></div>
+        <div class="log">
+          <div class="log-item cur">
+            <div class="when"><span class="mono">19:14</span><span class="chip sch">调度器</span><span class="chip dev">REVIEW-2 · PASS</span></div>
+            <div class="what"><b>REQ-002 复审通过</b>，进入待验收。等待你确认交付摘要。</div>
+            <div class="files"><span class="chip">report/iterations/REQ-002/DELIVERY.md · 待生成</span></div>
+          </div>
+          <div class="log-item">
+            <div class="when"><span class="mono">18:52</span><span class="chip pm">PM</span><span class="chip">REQ-002</span></div>
+            <div class="what"><b>第一次复审不通过</b>：AC-3 的错误提示文案与文档不一致，已打回开发修复。</div>
+            <div class="files"><span class="chip">REVIEW-1.md · CHECK: FAIL</span><span class="chip">打回 1 次</span></div>
+          </div>
+          <div class="log-item">
+            <div class="when"><span class="mono">18:20</span><span class="chip dev">开发</span><span class="chip">REQ-002</span></div>
+            <div class="what">首次实现完成，写入 5 个文件，自测 3 条用例通过。</div>
+            <div class="files"><span class="chip">REPORT.md</span><span class="chip">src/form.js</span><span class="chip">src/validate.js</span></div>
+          </div>
+          <div class="log-item">
+            <div class="when"><span class="mono">17:58</span><span class="chip pm">PM</span><span class="chip">REQ-002</span></div>
+            <div class="what">基于 REQ-001 的登录页，新增「错误提示国际化」需求文档与 6 条 AC。</div>
+            <div class="files"><span class="chip">REQUIREMENT.md</span><span class="chip">ACCEPTANCE.md</span><span class="chip">HANDOFF.md</span></div>
+          </div>
+          <div class="log-item">
+            <div class="when"><span class="mono">昨天</span><span class="chip sch">调度器</span></div>
+            <div class="what"><b>REQ-001 验收通过</b>，写了 DELIVERY.md 并追加 CHANGELOG。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 文档 -->
+      <section class="view" data-view="docs">
+        <div class="sec"><h2>REQ-002 三份文档</h2><span class="rule"></span><span class="hint">点击预览 · 只读</span></div>
+        <div class="docs">
+          <div class="doc new" onclick="openFile('docs/iterations/REQ-002/REQUIREMENT.md','REQUIREMENT.md')">
+            <div class="kind"><svg class="i sm"><use href="#b-doc"/></svg>需求说明</div>
+            <h4>REQUIREMENT.md</h4>
+            <p>背景、功能清单 F-1～F-4、非功能要求、假设与范围边界。</p>
+            <div class="foot">1.6 KB<span class="ok"><svg class="i sm"><use href="#b-check"/></svg>合格</span></div>
+          </div>
+          <div class="doc new" onclick="openFile('docs/iterations/REQ-002/ACCEPTANCE.md','ACCEPTANCE.md')">
+            <div class="kind"><svg class="i sm"><use href="#b-ac"/></svg>验收标准</div>
+            <h4>ACCEPTANCE.md</h4>
+            <p>6 条可检查条目，含运行方式；复审与验收打回均以此为准。</p>
+            <div class="foot">1.1 KB · AC×6<span class="ok"><svg class="i sm"><use href="#b-check"/></svg>合格</span></div>
+          </div>
+          <div class="doc new" onclick="openFile('docs/iterations/REQ-002/HANDOFF.md','HANDOFF.md')">
+            <div class="kind"><svg class="i sm"><use href="#b-doc"/></svg>交接说明</div>
+            <h4>HANDOFF.md</h4>
+            <p>技术栈沿用 Vite + TS，端口 10000，自测命令与目录约定。</p>
+            <div class="foot">1.3 KB<span class="ok"><svg class="i sm"><use href="#b-check"/></svg>合格</span></div>
+          </div>
+        </div>
+
+        <div class="sec"><h2>REQ-001 已冻结</h2><span class="rule"></span><span class="hint">旧迭代不再修改</span></div>
+        <div class="reports">
+          <div class="rep" onclick="openFile('docs/iterations/REQ-001/ACCEPTANCE.md','ACCEPTANCE.md')"><span class="ic"><svg class="i sm"><use href="#b-ac"/></svg></span><div><div class="nm">ACCEPTANCE.md</div><div class="mt">REQ-001 · 验收通过 · 6 条 AC</div></div><span class="badge pass">已验收</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="openFile('docs/iterations/REQ-001/HANDOFF.md','HANDOFF.md')"><span class="ic"><svg class="i sm"><use href="#b-doc"/></svg></span><div><div class="nm">HANDOFF.md</div><div class="mt">REQ-001 · 技术栈与端口约定</div></div><span class="badge info">冻结</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="openFile('docs/CHANGELOG.md','CHANGELOG.md')"><span class="ic"><svg class="i sm"><use href="#b-list"/></svg></span><div><div class="nm">docs/CHANGELOG.md</div><div class="mt">追加式交付记录 · 同一 REQ 幂等</div></div><span class="badge info">调度器写</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+        </div>
+      </section>
+
+      <!-- 验收矩阵 -->
+      <section class="view" data-view="accept">
+        <div class="sec"><h2>REQ-002 验收矩阵</h2><span class="rule"></span><span class="hint">来自 REVIEW-2.md · PM 判定</span></div>
+        <div class="ac-matrix">
+          <div class="ac-head"><span>编号</span><span>验收条目</span><span>判定</span><span>证据</span></div>
+          <div class="ac-row"><span class="ac-id">AC-1</span><span class="ac-text">输入非法邮箱后提交，表单下方出现 <code>请输入有效邮箱</code> 提示，页面不刷新。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">src/form.js:42</span></div>
+          <div class="ac-row"><span class="ac-id">AC-2</span><span class="ac-text">提示文案取自 <code>locales/zh-CN.json</code>，切换语言后同步变化。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">src/i18n.js:18</span></div>
+          <div class="ac-row"><span class="ac-id">AC-3</span><span class="ac-text">错误提示与 <code>REQUIREMENT.md</code> 中 F-2 的描述一致，不出现占位文案。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">REVIEW-2 · 第 1 次打回后修复</span></div>
+          <div class="ac-row"><span class="ac-id">AC-4</span><span class="ac-text">回车可提交，提交过程中按钮禁用并显示加载态，结束后恢复。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">src/form.js:77</span></div>
+          <div class="ac-row"><span class="ac-id">AC-5</span><span class="ac-text">旧 REQ-001 的登录与校验行为未回归（3 条旧 AC 全部通过）。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">回归清单</span></div>
+          <div class="ac-row"><span class="ac-id">AC-6</span><span class="ac-text">如何运行：<code>npm install &amp;&amp; npm run dev</code>，访问 <code>http://127.0.0.1:10000</code>。</span><span><span class="verdict pass"><svg class="i sm"><use href="#b-check"/></svg>通过</span></span><span class="ev-ref">package.json</span></div>
+          <div class="ac-foot"><svg class="i sm"><use href="#b-shield"/></svg><span>结论 <span class="mono" style="color:var(--ok);font-weight:600">CHECK: PASS</span> · 第 2 轮复审 · 打回 1 次后通过</span><span class="spacer"></span><button class="abtn sm" onclick="openDrawer()"><svg class="i sm"><use href="#b-alert"/></svg>打回</button></div>
+        </div>
+        <div class="sec"><h2>验收操作</h2><span class="rule"></span><span class="hint">动作仍需在聊天中确认</span></div>
+        <div class="note"><svg class="i sm"><use href="#b-info"/></svg><span>PM 已提出 <span class="mono">accept</span> 动作提案，请到右侧聊天里点「确认执行」。直接验收会写 DELIVERY.md 并追加 CHANGELOG；打回可选择打回开发修复或退回 PM 调整文档，两者都计入打回次数。</span></div>
+      </section>
+
+      <!-- 报告 -->
+      <section class="view" data-view="reports">
+        <div class="sec"><h2>REQ-002 报告归档</h2><span class="rule"></span><span class="hint">REPORT → REVIEW-n → DELIVERY</span></div>
+        <div class="reports">
+          <div class="rep" onclick="openFile('report/iterations/REQ-002/REPORT.md','REPORT.md')"><span class="ic"><svg class="i sm"><use href="#b-report"/></svg></span><div><div class="nm">REPORT.md</div><div class="mt">开发 · AC 实现情况 / 如何运行 / 测试结果 / 已知问题</div></div><span class="badge info">3.8 KB</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="openFile('report/iterations/REQ-002/REVIEW-2.md','REVIEW-2.md')"><span class="ic"><svg class="i sm"><use href="#b-ac"/></svg></span><div><div class="nm">REVIEW-2.md</div><div class="mt">PM · 第 2 轮逐条判定 · CHECK: PASS</div></div><span class="badge pass">PASS</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="openFile('report/iterations/REQ-002/REVIEW-1.md','REVIEW-1.md')"><span class="ic"><svg class="i sm"><use href="#b-ac"/></svg></span><div><div class="nm">REVIEW-1.md</div><div class="mt">PM · 第 1 轮 · AC-3 不通过</div></div><span class="badge pend">FAIL</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="toast('DELIVERY.md 在验收通过后由调度器写入')"><span class="ic"><svg class="i sm"><use href="#b-shield"/></svg></span><div><div class="nm">DELIVERY.md</div><div class="mt">调度器 · 任务信息、打回次数、代码规模、如何验收</div></div><span class="badge pend">待生成</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+        </div>
+        <div class="note" style="margin-top:10px"><svg class="i sm"><use href="#b-info"/></svg><span>复审报告编号按当前 REQ 独立递增（REVIEW-1、REVIEW-2…），与打回次数解耦；用户验收打回不会覆盖上一轮的 PASS 报告。</span></div>
+      </section>
+
+      <!-- 变更 -->
+      <section class="view" data-view="changes">
+        <div class="sec"><h2>变更单</h2><span class="rule"></span><span class="hint">每次变更留痕</span></div>
+        <div class="reports">
+          <div class="rep" onclick="openFile('changes/CHG-001.md','CHG-001.md')"><span class="ic"><svg class="i sm"><use href="#b-git"/></svg></span><div><div class="nm">CHG-001 · 错误提示国际化</div><div class="mt">类型 Patch · 目标 REQ-002 · 已完成</div></div><span class="badge pass">完成</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+          <div class="rep" onclick="openFile('changes/CHG-002.md','CHG-002.md')"><span class="ic"><svg class="i sm"><use href="#b-doc"/></svg></span><div><div class="nm">CHG-002 · 整理 README 与端口说明</div><div class="mt">类型 Ops · PM 处理文档 · 未要求提交</div></div><span class="badge info">Ops</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+        </div>
+        <div class="sec"><h2>CHG 类型与执行者</h2><span class="rule"></span></div>
+        <div class="ac-matrix">
+          <div class="ac-head" style="grid-template-columns:90px 1fr 150px"><span>类型</span><span>流程</span><span>是否新建 REQ</span></div>
+          <div class="ac-row" style="grid-template-columns:90px 1fr 150px"><span class="ac-id" style="color:var(--ink)">Patch</span><span class="ac-text">PM 补文档 → 开发沿用原会话修改 → 写补丁报告</span><span class="mono" style="font-size:10px">否</span></div>
+          <div class="ac-row" style="grid-template-columns:90px 1fr 150px"><span class="ac-id" style="color:var(--ink)">Ops</span><span class="ac-text">PM 只改会话内 README / docs / CHANGELOG，不启动开发</span><span class="mono" style="font-size:10px">否</span></div>
+          <div class="ac-row" style="grid-template-columns:90px 1fr 150px"><span class="ac-id" style="color:var(--ink)">Feature</span><span class="ac-text">新建 REQ，重新出文档，走完整开发 → 复审 → 验收</span><span class="mono" style="font-size:10px">是</span></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 右栏聊天 -->
+  <aside class="chatpane">
+    <div class="cp-head">
+      <svg class="i sm" style="color:var(--pm)"><use href="#b-bot"/></svg>
+      <b>需求讨论</b><span class="mono">PM · pi</span>
+      <div class="left">
+        <button class="ib" title="暂停" onclick="toast('当前处于待验收，没有 Agent 在执行')"><svg class="i sm"><use href="#b-pause"/></svg></button>
+        <button class="ib" title="更多"><svg class="i sm"><use href="#b-list"/></svg></button>
+      </div>
+    </div>
+    <div class="cp-scroll">
+      <div class="cp-date">2026-10-26 周一</div>
+
+      <div class="bub user"><span class="av">你</span><div class="cn"><div class="who"><b>你</b><span class="mono">19:09</span></div><div class="txt"><p>错误提示要能切换中英文，其他照旧。</p></div></div></div>
+
+      <div class="bub"><span class="av">PM</span><div class="cn"><div class="who"><b>PM</b><span class="mono">19:09</span></div><div class="txt"><p>明白。这是 REQ-002 的新需求（新迭代），我会在 REQ-002 目录下写三份文档，REQ-001 冻结不动。</p></div></div></div>
+
+      <div class="note"><svg class="i sm"><use href="#b-info"/></svg><span>REQ-002 已创建 · 旧 REQ 的验收标准会作为回归清单带入本轮复审。</span></div>
+
+      <div class="bub"><span class="av">PM</span><div class="cn"><div class="who"><b>PM</b><span class="mono">19:14</span></div><div class="txt"><p>复审第 2 轮通过：6 条 AC 全部有证据，回归检查 5/5。<strong>可以验收</strong>，下面是动作提案。</p></div></div></div>
+
+      <div class="verdict-card">
+        <div class="vc-top"><svg class="i sm"><use href="#b-ac"/></svg>动作提案<span class="mono">ACT-004 · accept</span></div>
+        <div class="vc-body">
+          <p>确认后调度器写 <b>DELIVERY.md</b> 并追加 <b>docs/CHANGELOG.md</b>，会话进入「已验收」。之后可以继续提补丁、Ops 或新建 REQ-003。</p>
+          <div class="vc-actions">
+            <button class="abtn acc block" onclick="acceptIt(this)"><svg class="i sm"><use href="#b-check"/></svg>确认验收（ACT-004）</button>
+            <button class="abtn block" onclick="openDrawer()"><svg class="i sm"><use href="#b-alert"/></svg>先打回修改</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="note"><svg class="i sm"><use href="#b-clock"/></svg><span>动作提案在状态变化后自动失效；取消只清空提案，不影响会话状态。</span></div>
+
+      <div id="chat-tail"></div>
+    </div>
+    <div class="cp-foot">
+      <div class="cp-box">
+        <textarea placeholder="继续提需求，或说「验收通过」…"></textarea>
+        <div class="cp-row">
+          <span class="hint">Enter 发送 · Shift+Enter 换行</span>
+          <button class="ib" title="暂停"><svg class="i sm"><use href="#b-pause"/></svg></button>
+          <button class="sendb" onclick="toast('动作类请求会先由 PM 提出提案，再由你确认')"><svg class="i sm"><use href="#b-send"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- 打回抽屉 -->
+<div class="overlay" id="dr-overlay" onclick="closeDrawer()"></div>
+<aside class="drawer" id="drawer" aria-label="验收打回">
+  <div class="dr-head">
+    <svg class="i" style="color:var(--bad)"><use href="#b-alert"/></svg>
+    <div><h3>打回 REQ-002</h3><span class="mono">ACT-005 · reject_acceptance</span></div>
+    <button class="xb" onclick="closeDrawer()"><svg class="i"><use href="#b-x"/></svg></button>
+  </div>
+  <div class="dr-body">
+    <div class="fld">
+      <label>打回对象</label>
+      <div class="opt on" onclick="pickOpt(this)">
+        <span class="rd"></span><div class="txt"><b>打回开发修复</b><span>意见写成一份结论为 FAIL 的新 REVIEW-3.md，开发在原会话继续修改，之后 PM 重新复审。</span></div>
+      </div>
+      <div class="opt" onclick="pickOpt(this)">
+        <span class="rd"></span><div class="txt"><b>退回 PM 调整文档</b><span>PM 重写三份文档，需要重新确认文档 → 开发 → 复审，原有实现会按新文档再检查。</span></div>
+      </div>
+    </div>
+    <div class="fld">
+      <label>涉及条目</label>
+      <div class="pick">
+        <label><input type="checkbox"> AC-1</label>
+        <label><input type="checkbox"> AC-2</label>
+        <label><input type="checkbox" checked> AC-3</label>
+        <label><input type="checkbox"> AC-4</label>
+        <label><input type="checkbox"> AC-5</label>
+        <label><input type="checkbox"> AC-6</label>
+      </div>
+    </div>
+    <div class="fld">
+      <label>打回意见（必填）</label>
+      <textarea class="txa" placeholder="例如：AC-3 的提示文案与需求 F-2 描述不一致，请按文档统一，并补充一条对应的自测记录。"></textarea>
+    </div>
+    <div class="note"><svg class="i sm"><use href="#b-info"/></svg><span>打回次数将变为 <b>2</b>，上限 5 次；超过上限会暂停等待人工仲裁。当前 REQ 的 PASS 报告不会被覆盖，新报告编号为 REVIEW-3。</span></div>
+  </div>
+  <div class="dr-foot">
+    <span class="note">意见会进入聊天记录，PM 与开发都能读到</span>
+    <button class="abtn" onclick="closeDrawer()">取消</button>
+    <button class="abtn danger" onclick="closeDrawer();toast('已提交打回（原型演示）')"><svg class="i sm"><use href="#b-alert"/></svg>确认打回</button>
+  </div>
+</aside>
+
+<!-- 文件预览 -->
+<div class="modal" id="m-file">
+  <div class="mbox pv">
+    <div class="mhead">
+      <svg class="i" style="color:var(--ink-3)"><use href="#b-file"/></svg>
+      <span class="mono" id="pv-path" style="max-width:420px">docs/iterations/REQ-002/ACCEPTANCE.md</span>
+      <div class="pv-mode"><button class="on" data-m="md" onclick="pvMode('md')">渲染</button><button data-m="src" onclick="pvMode('src')">源码</button></div>
+      <button class="xb" onclick="closeModal('m-file')"><svg class="i"><use href="#b-x"/></svg></button>
+    </div>
+    <div class="mbody">
+      <div id="pv-md">
+        <div class="md">
+          <h1>验收标准 · REQ-002</h1>
+          <div class="meta">docs/iterations/REQ-002/ACCEPTANCE.md · 6 条 · 由 PM 维护 · 已冻结的 REQ-001 不在此文档内</div>
+          <p>每条必须可检查、可复现，证据写到文件或行号；复审报告最后一行给出 <code>CHECK:</code> 结论。</p>
+          <ul class="acl">
+            <li><b>AC-1</b><span>输入非法邮箱后提交，表单下方出现 <code>请输入有效邮箱</code> 提示，页面不刷新。</span></li>
+            <li><b>AC-2</b><span>提示文案取自 <code>locales/zh-CN.json</code>，切换语言后同步变化。</span></li>
+            <li><b>AC-3</b><span>错误提示与 <code>REQUIREMENT.md</code> 中 F-2 的描述一致，不出现占位文案。</span></li>
+            <li><b>AC-4</b><span>回车可提交，提交过程中按钮禁用并显示加载态，结束后恢复。</span></li>
+            <li><b>AC-5</b><span>旧 REQ-001 的登录与校验行为未回归（3 条旧 AC 全部通过）。</span></li>
+            <li><b>AC-6</b><span>如何运行：<code>npm install &amp;&amp; npm run dev</code>，访问 <code>http://127.0.0.1:10000</code>。</span></li>
+          </ul>
+          <h2>本轮交付约定</h2>
+          <p>代码写在项目目录，不新建 <code>code/</code>；会话数据保持在 <code>.ai-team/task-*</code> 下。自测预算 10 分钟，临时脚本交付前清理。</p>
+        </div>
+      </div>
+      <div id="pv-src" class="hidden">
+        <div class="src">
+          <div><span class="n">1</span><span class="c"><span class="h"># 验收标准 · REQ-002</span></span></div>
+          <div><span class="n">2</span><span class="c"></span></div>
+          <div><span class="n">3</span><span class="c">每条必须可检查、可复现，证据写到文件或行号。</span></div>
+          <div><span class="n">4</span><span class="c"></span></div>
+          <div><span class="n">5</span><span class="c"><span class="b">- AC-1：</span>输入非法邮箱后提交，表单下方出现 `请输入有效邮箱` 提示，页面不刷新。</span></div>
+          <div><span class="n">6</span><span class="c"><span class="b">- AC-2：</span>提示文案取自 `locales/zh-CN.json`，切换语言后同步变化。</span></div>
+          <div><span class="n">7</span><span class="c"><span class="b">- AC-3：</span>错误提示与 `REQUIREMENT.md` 中 F-2 的描述一致，不出现占位文案。</span></div>
+          <div><span class="n">8</span><span class="c"><span class="b">- AC-4：</span>回车可提交，提交过程中按钮禁用并显示加载态。</span></div>
+          <div><span class="n">9</span><span class="c"><span class="b">- AC-5：</span>旧 REQ-001 的登录与校验行为未回归。</span></div>
+          <div><span class="n">10</span><span class="c"><span class="b">- AC-6：</span>如何运行：`npm install &amp;&amp; npm run dev`，访问 http://127.0.0.1:10000。</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="mfoot"><span class="note">只读预览 · 单文件上限 512 KB</span><button class="abtn sm" onclick="toast('路径已复制（原型演示）')"><svg class="i sm"><use href="#b-copy"/></svg>复制路径</button><button class="abtn pri sm" onclick="closeModal('m-file')">关闭</button></div>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div class="modal" id="m-settings">
+  <div class="mbox" style="max-width:720px">
+    <div class="mhead"><svg class="i" style="color:var(--ink-2)"><use href="#b-set"/></svg><h3>调度设置</h3><span class="mono">写入设置库 · 对后续阶段生效</span><button class="xb" onclick="closeModal('m-settings')"><svg class="i"><use href="#b-x"/></svg></button></div>
+    <div class="mbody">
+      <div class="set-wrap">
+        <div class="set-title"><svg class="i sm"><use href="#b-bot"/></svg>角色与 CLI</div>
+        <div class="set-desc">角色（PM / 开发）与 CLI 类型（pi / codebuddy）是两个独立维度，四种组合都支持。会话策略跟着 CLI 走。</div>
+        <div class="set-cols">
+          <div class="panel-b">
+            <div class="pt"><span class="role pm">P</span>PM</div>
+            <div class="fld"><label>CLI</label><div class="segy"><button class="on" onclick="segy(this)">pi</button><button onclick="segy(this)">codebuddy</button></div></div>
+            <div class="fld"><label>模型</label><input class="inp mono" value="gpt-4o"><div class="mini"><button>gpt-4o</button><button>claude-sonnet-4.6</button><button>glm-4.6</button></div></div>
+            <div class="fld" style="margin-bottom:0"><label>单次超时（分钟）</label><input class="inp mono" value="20"></div>
+          </div>
+          <div class="panel-b">
+            <div class="pt"><span class="role dev">D</span>开发</div>
+            <div class="fld"><label>CLI</label><div class="segy"><button onclick="segy(this)">pi</button><button class="on" onclick="segy(this)">codebuddy</button></div></div>
+            <div class="fld"><label>模型</label><input class="inp mono" value="claude-sonnet-4.6"><div class="mini"><button>claude-sonnet-4.6</button><button>gpt-5-codex</button><button>gemini-3-pro</button></div></div>
+            <div class="fld" style="margin-bottom:0"><label>单次超时（分钟）</label><input class="inp mono" value="60"></div>
+          </div>
+        </div>
+        <div class="set-title" style="margin-top:14px"><svg class="i sm"><use href="#b-shield"/></svg>调度器策略</div>
+        <div class="set-cols" style="grid-template-columns:1fr 1fr 1fr">
+          <div class="fld" style="margin-bottom:0"><label>最大打回次数</label><input class="inp mono" value="5"></div>
+          <div class="fld" style="margin-bottom:0"><label>产物校验重试</label><input class="inp mono" value="2"></div>
+          <div class="fld" style="margin-bottom:0"><label>设置库</label><input class="inp mono" value="data/ai-team.db" disabled></div>
+        </div>
+        <div class="note" style="margin-top:10px"><svg class="i sm"><use href="#b-shield"/></svg><span>完成判定只看文件证据：三份文档各 ≥80 字节且能数出 AC 编号，开发报告 ≥50 字节，复审报告含 <span class="mono">CHECK:</span> 行。模型自称完成不作为门槛。</span></div>
+      </div>
+    </div>
+    <div class="mfoot"><span class="note">保存不改写 config.json，执行中的操作持旧快照</span><button class="abtn sm" onclick="closeModal('m-settings')">取消</button><button class="abtn pri sm" onclick="closeModal('m-settings');toast('设置已保存（原型演示）')">保存设置</button></div>
+  </div>
+</div>
+
+<!-- 打开目录 -->
+<div class="modal" id="m-picker">
+  <div class="mbox" style="max-width:560px">
+    <div class="mhead"><svg class="i" style="color:var(--ink-3)"><use href="#b-folder"/></svg><h3>打开项目目录</h3><span class="mono">工作区 = 真实项目目录</span><button class="xb" onclick="closeModal('m-picker')"><svg class="i"><use href="#b-x"/></svg></button></div>
+    <div class="mbody" style="padding:14px 16px">
+      <div class="pick" style="margin-bottom:8px"><span class="chip">D:</span><span class="chip">›</span><span class="chip">project</span><span class="chip">›</span><span class="chip">simple-ai-team</span><span class="chip">›</span><span class="chip" style="border-color:var(--ink)">workspace</span></div>
+      <div class="pick" style="margin-bottom:8px"><label><input type="radio" name="dr" checked>D:</label><label><input type="radio" name="dr">C:</label><label><input type="radio" name="dr">E:</label></div>
+      <div class="reports" style="max-height:230px;overflow:auto">
+        <div class="rep"><span class="ic"><svg class="i sm"><use href="#b-folder"/></svg></span><div><div class="nm">test-20261026</div><div class="mt">已有 .ai-team/ · 3 个会话</div></div><span class="badge pass">可打开</span><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+        <div class="rep"><span class="ic"><svg class="i sm"><use href="#b-folder"/></svg></span><div><div class="nm">demo-portal</div><div class="mt">无会话数据</div></div><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+        <div class="rep"><span class="ic"><svg class="i sm"><use href="#b-folder"/></svg></span><div><div class="nm">legacy-admin</div><div class="mt">无会话数据</div></div><button class="open"><svg class="i sm"><use href="#b-caretR"/></svg></button></div>
+      </div>
+      <div class="fld" style="margin-top:10px;margin-bottom:0"><label>或粘贴绝对路径</label><input class="inp mono" placeholder="D:\projects\my-app"></div>
+      <div class="note" style="margin-top:8px"><svg class="i sm"><use href="#b-info"/></svg><span>目录会被规范化校验并做一次写探针；同一目录只登记一次。</span></div>
+    </div>
+    <div class="mfoot"><span class="note">打开后自动选中最近会话，没有则新建</span><button class="abtn sm" onclick="closeModal('m-picker')">取消</button><button class="abtn pri sm" onclick="closeModal('m-picker');toast('已打开工作区（原型演示）')">打开</button></div>
+  </div>
+</div>
+
+<script>
+/* tabs */
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+  t.classList.add('on');
+  document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.dataset.view===t.dataset.view));
+  document.querySelector('.scroll').scrollTop=0;
+});
+/* modal */
+function openModal(id){document.getElementById(id).classList.add('open')}
+function closeModal(id){document.getElementById(id).classList.remove('open')}
+document.querySelectorAll('.modal').forEach(m=>m.addEventListener('click',e=>{if(e.target===m)closeModal(m.id)}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){document.querySelectorAll('.modal.open').forEach(m=>m.classList.remove('open'));closeDrawer()}});
+/* preview */
+function openFile(path){
+  document.getElementById('pv-path').textContent=path;
+  openModal('m-file');pvMode('md');
+}
+function pvMode(m){
+  document.querySelectorAll('.pv-mode button').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
+  document.getElementById('pv-md').classList.toggle('hidden',m!=='md');
+  document.getElementById('pv-src').classList.toggle('hidden',m!=='src');
+}
+/* drawer */
+function openDrawer(){document.getElementById('drawer').classList.add('open');document.getElementById('dr-overlay').classList.add('open')}
+function closeDrawer(){document.getElementById('drawer').classList.remove('open');document.getElementById('dr-overlay').classList.remove('open')}
+function pickOpt(el){
+  el.parentNode.querySelectorAll('.opt').forEach(o=>o.classList.remove('on'));
+  el.classList.add('on');
+}
+function segy(b){[...b.parentNode.children].forEach(x=>x.classList.remove('on'));b.classList.add('on')}
+/* accept */
+function acceptIt(btn){
+  btn.closest('.verdict-card').innerHTML='<div class="vc-top" style="background:var(--dev-bg);border-color:#C9DFD2;color:var(--dev)"><svg class="i sm"><use href="#b-checkc"/></svg>已验收<span class="mono">ACT-004 · accept</span></div><div class="vc-body"><p><b>REQ-002 已完成。</b>调度器写了 <span class="mono">DELIVERY.md</span> 并追加 CHANGELOG。你可以继续提补丁、交给 PM 处理文档，或新建 REQ-003。</p><div class="vc-actions"><button class="abtn block" onclick="toast(\'新需求会在讨论后创建 REQ-003\')"><svg class="i sm"><use href="#b-plus"/></svg>新建 REQ-003</button></div></div>';
+  document.querySelector('.stage-pill').className='stage-pill run';
+  document.querySelector('.stage-pill').innerHTML='<svg class="i sm"><use href="#b-checkc"/></svg>已验收 · REQ-002';
+  const tail=document.getElementById('chat-tail');
+  tail.innerHTML='<div class="note"><svg class="i sm"><use href="#b-checkc"/></svg><span>已写入 DELIVERY.md（4.1 KB）并追加 docs/CHANGELOG.md 一条记录。</span></div>';
+  toast('验收完成（原型演示）');
+}
+/* toast */
+let tid;
+function toast(text){
+  clearTimeout(tid);
+  let t=document.getElementById('toast');
+  if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#1C1A17;color:#F8F4EA;font-size:11.5px;padding:8px 14px;border-radius:4px;z-index:80;box-shadow:0 18px 40px -18px rgba(0,0,0,.6)';document.body.appendChild(t)}
+  t.textContent=text;t.style.opacity='1';
+  tid=setTimeout(()=>t.remove(),2000);
+}
+</script>
+</body>
+</html>

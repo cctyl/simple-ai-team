@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Team - 全景任务流与质量看板 (Visual Pipeline Flow)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-canvas: #090D16;
+      --bg-column: #0E1424;
+      --bg-card: #151D33;
+      --bg-card-hover: #1C2744;
+      --bg-elevated: #222E50;
+
+      --border-subtle: #1E2943;
+      --border-medium: #2C3B61;
+      --border-bright: #3B82F6;
+
+      --text-main: #F8FAFC;
+      --text-muted: #94A3B8;
+      --text-dim: #64748B;
+
+      --color-pass: #10B981;
+      --color-fail: #EF4444;
+      --color-pending: #F59E0B;
+      --color-active: #3B82F6;
+      --color-pm: #8B5CF6;
+
+      --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: 'JetBrains Mono', monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: var(--bg-canvas);
+      color: var(--text-main);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: none;
+      background: none;
+      color: inherit;
+      outline: none;
+      transition: all 0.15s ease;
+    }
+
+    /* 顶部仪表盘栏 (Header Dashboard) */
+    .kanban-header {
+      background: #0B101D;
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 12px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .header-top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .project-brand-box {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .pipeline-icon-badge {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #3B82F6, #8B5CF6);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFF;
+      box-shadow: 0 2px 10px rgba(59, 130, 246, 0.4);
+    }
+
+    .project-name-group h2 {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+      color: #FFF;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .project-path {
+      font-size: 12px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+    }
+
+    .iteration-selector-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-column);
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .iter-pill {
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .iter-pill.active {
+      background: var(--color-active);
+      color: #FFF;
+      font-weight: 600;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn-toggle-chat {
+      background: linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(139, 92, 246, 0.2));
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      color: #93C5FD;
+      padding: 6px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-toggle-chat:hover {
+      background: rgba(59, 130, 246, 0.3);
+      color: #FFF;
+    }
+
+    /* 仪表盘指标卡片栏 */
+    .metrics-bar {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 12px;
+    }
+
+    .metric-card {
+      background: var(--bg-column);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+    }
+
+    .metric-value-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+
+    .metric-number {
+      font-size: 16px;
+      font-weight: 700;
+      color: #FFF;
+      font-family: var(--font-mono);
+    }
+
+    .metric-badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+
+    .badge-green { background: rgba(16, 185, 129, 0.15); color: #34D399; }
+    .badge-purple { background: rgba(139, 92, 246, 0.15); color: #A78BFA; }
+    .badge-amber { background: rgba(245, 158, 11, 0.15); color: #FBBF24; }
+
+    /* 全景看板视区 (Kanban Board) */
+    .kanban-viewport {
+      flex: 1;
+      overflow-x: auto;
+      overflow-y: hidden;
+      padding: 16px 20px;
+      display: flex;
+      gap: 16px;
+      background: var(--bg-canvas);
+    }
+
+    /* 泳道列 (Kanban Column) */
+    .kanban-column {
+      flex: 1;
+      min-width: 290px;
+      max-width: 340px;
+      background: var(--bg-column);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .column-header {
+      padding: 12px 14px;
+      background: rgba(21, 29, 51, 0.6);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .column-title-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .column-step-num {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: var(--bg-elevated);
+      font-size: 11px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+    }
+
+    .column-header.active .column-step-num {
+      background: var(--color-active);
+      color: #FFF;
+      box-shadow: 0 0 8px rgba(59, 130, 246, 0.6);
+    }
+
+    .column-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-main);
+    }
+
+    .column-cards-container {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* 看板卡片 (Pipeline Task Card) */
+    .pipe-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: all 0.15s ease;
+      position: relative;
+    }
+
+    .pipe-card:hover {
+      background: var(--bg-card-hover);
+      border-color: var(--border-medium);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    }
+
+    .pipe-card.highlight {
+      border-color: var(--border-bright);
+      box-shadow: 0 0 12px rgba(59, 130, 246, 0.2);
+    }
+
+    .card-meta-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .card-tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+    }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #FFF;
+      line-height: 1.4;
+    }
+
+    .card-desc {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .card-proof-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(30, 41, 59, 0.7);
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: #94A3B8;
+    }
+
+    /* 动作卡片特殊变体 */
+    .pipe-card.action-ready {
+      background: linear-gradient(145deg, rgba(30, 58, 138, 0.3), var(--bg-card));
+      border: 1px solid #3B82F6;
+    }
+
+    .btn-card-execute {
+      background: #2563EB;
+      color: #FFF;
+      padding: 6px 12px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-top: 6px;
+      text-align: center;
+    }
+
+    .btn-card-execute:hover { background: #1D4ED8; }
+
+    /* 侧滑对话抽屉 (Slide-Over Drawer) - 400px */
+    .chat-slide-drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 420px;
+      background: #0D1322;
+      border-left: 1px solid var(--border-medium);
+      box-shadow: -10px 0 30px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      z-index: 50;
+      transform: translateX(100%);
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .chat-slide-drawer.open {
+      transform: translateX(0);
+    }
+
+    .drawer-top-bar {
+      padding: 14px 18px;
+      background: #111827;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .drawer-title {
+      font-weight: 600;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .drawer-messages-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .drawer-input-dock {
+      padding: 12px 16px;
+      background: #111827;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .drawer-textarea {
+      width: 100%;
+      background: #090D16;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      color: #FFF;
+      font-size: 13px;
+      resize: none;
+      height: 48px;
+    }
+
+    .drawer-actions-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* 超前预留：回归测试浮动弹窗 */
+    .regression-ribbon {
+      margin-top: 4px;
+      background: rgba(139, 92, 246, 0.12);
+      border: 1px dashed rgba(139, 92, 246, 0.4);
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      color: #DDD6FE;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 顶部仪表盘 -->
+  <header class="kanban-header">
+    <div class="header-top-row">
+      <div class="project-brand-box">
+        <div class="pipeline-icon-badge">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="9" y1="3" x2="9" y2="21"></line>
+            <line x1="15" y1="3" x2="15" y2="21"></line>
+          </svg>
+        </div>
+        <div class="project-name-group">
+          <h2>
+            <span>simple-ai-team 全景调度流水</span>
+            <span style="font-size: 11px; background: rgba(16, 185, 129, 0.2); color: #34D399; padding: 2px 6px; border-radius: 4px;">DevRunning</span>
+          </h2>
+          <span class="project-path">D:/projects/simple-ai-team</span>
+        </div>
+      </div>
+
+      <!-- 迭代与需求切换器 -->
+      <div class="iteration-selector-pills">
+        <div class="iter-pill active">REQ-001 (当前进行中)</div>
+        <div class="iter-pill">CHG-001 (修复补丁)</div>
+        <div class="iter-pill">REQ-000 (基线已验收)</div>
+        <button type="button" style="padding: 2px 8px; color: #60A5FA; font-size: 11px;" onclick="alert('发起新迭代 REQ-002')">+ 新需求</button>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn-toggle-chat" onclick="toggleDrawer()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>即时会话抽屉 (Chat)</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 5 维健康度质量指标栏 -->
+    <div class="metrics-bar">
+      <div class="metric-card">
+        <span class="metric-label">当前执行阶段</span>
+        <div class="metric-value-row">
+          <span class="metric-number" style="color: #60A5FA; font-size: 14px;">开发实现 (DevRunning)</span>
+          <span class="metric-badge badge-green">CodeBuddy</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">打回仲裁健康度</span>
+        <div class="metric-value-row">
+          <span class="metric-number">1 / 5 次</span>
+          <span class="metric-badge badge-green">安全区间</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">验收标准通过率</span>
+        <div class="metric-value-row">
+          <span class="metric-number">5 / 6 AC</span>
+          <span class="metric-badge badge-amber">83.3%</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">代码修改体量</span>
+        <div class="metric-value-row">
+          <span class="metric-number">3 个文件</span>
+          <span class="metric-badge badge-purple">+142 行</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">自测进程沙箱</span>
+        <div class="metric-value-row">
+          <span class="metric-number" style="font-size: 13px;">PID: 14280</span>
+          <span class="metric-badge badge-green">Port 10000 监听</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 全景泳道看板视区 -->
+  <main class="kanban-viewport">
+    
+    <!-- 泳道 1: 需求讨论与输入 (Input & Discussion) -->
+    <div class="kanban-column">
+      <div class="column-header">
+        <div class="column-title-box">
+          <div class="column-step-num">1</div>
+          <span class="column-title">需求澄清与输入</span>
+        </div>
+        <span style="font-size: 11px; color: #10B981;">✓ 已锁定</span>
+      </div>
+
+      <div class="column-cards-container">
+        <div class="pipe-card" onclick="toggleDrawer()">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(59, 130, 246, 0.2); color: #60A5FA;">INPUT</span>
+            <span>10:15</span>
+          </div>
+          <h4 class="card-title">用户原始需求描述</h4>
+          <p class="card-desc">"要求增加实时动态流水、产物代码 Diff 预览，在顶部清晰展示双 Agent 状态..."</p>
+          <div class="card-proof-badge">
+            <span>文件: input/REQUIREMENT.md (240 字节)</span>
+          </div>
+        </div>
+
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(139, 92, 246, 0.2); color: #C4B5FD;">PM RECAP</span>
+            <span>Pi Agent</span>
+          </div>
+          <h4 class="card-title">边界与关键假设确认</h4>
+          <p class="card-desc">梳理完成三栏布局结构、双 Agent 遥测胶囊，确认自测端口基准分配 10000。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 泳道 2: 规范文档与验收基线 (Docs & Specs) -->
+    <div class="kanban-column">
+      <div class="column-header">
+        <div class="column-title-box">
+          <div class="column-step-num">2</div>
+          <span class="column-title">交付规范与 AC 基线</span>
+        </div>
+        <span style="font-size: 11px; color: #10B981;">✓ 校验通过</span>
+      </div>
+
+      <div class="column-cards-container">
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;">SPEC 1</span>
+            <span>2.4 KB</span>
+          </div>
+          <h4 class="card-title">REQUIREMENT.md</h4>
+          <p class="card-desc">包含背景、F-1/F-2 功能点定义、非功能要求及技术边界说明。</p>
+        </div>
+
+        <div class="pipe-card highlight">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;">SPEC 2</span>
+            <span>6 项 AC 准则</span>
+          </div>
+          <h4 class="card-title">ACCEPTANCE.md (核心验收单)</h4>
+          <p class="card-desc">每项均按 <code>- AC-1:</code> 编号；包含运行自测验证项，杜绝模糊体验描述。</p>
+        </div>
+
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;">SPEC 3</span>
+            <span>1.1 KB</span>
+          </div>
+          <h4 class="card-title">HANDOFF.md (交接手册)</h4>
+          <p class="card-desc">目录约定约定、自测方式、自测超时 10 分钟预算、端口占用避免机制。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 泳道 3: 开发实现与自测 (Dev & Test) -->
+    <div class="kanban-column">
+      <div class="column-header active">
+        <div class="column-title-box">
+          <div class="column-step-num">3</div>
+          <span class="column-title">开发实现与自测</span>
+        </div>
+        <span style="font-size: 11px; color: #38BDF8;">● 正在编码</span>
+      </div>
+
+      <div class="column-cards-container">
+        <div class="pipe-card highlight">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;">AGENT ACTIVE</span>
+            <span>PID: 14280</span>
+          </div>
+          <h4 class="card-title">CodeBuddy 正在修改源码</h4>
+          <p class="card-desc">目标目录：工作区根目录；正在调整 <code>StatusBar.vue</code> 与 <code>RightPanel.vue</code>。</p>
+          <div class="card-proof-badge">
+            <span>事件流: logs/dev-1.jsonl (流式推送中)</span>
+          </div>
+        </div>
+
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(59, 130, 246, 0.2); color: #60A5FA;">REPORT</span>
+            <span>工作副本</span>
+          </div>
+          <h4 class="card-title">开发完成报告 (REPORT.md)</h4>
+          <p class="card-desc">记录各条 AC 实现情况、对应文件、自测运行命令及真实输出结果。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 泳道 4: PM 复审与打回 (Review & Recheck) -->
+    <div class="kanban-column">
+      <div class="column-header">
+        <div class="column-title-box">
+          <div class="column-step-num">4</div>
+          <span class="column-title">PM 逐条复审</span>
+        </div>
+        <span style="font-size: 11px; color: #F59E0B;">第 1 轮返修中</span>
+      </div>
+
+      <div class="column-cards-container">
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(239, 68, 68, 0.2); color: #F87171;">REVIEW-1</span>
+            <span>CHECK: FAIL</span>
+          </div>
+          <h4 class="card-title">第 1 轮复审打回记录</h4>
+          <p class="card-desc">AC-1、AC-2 通过；AC-3 自测脚本未清理遗留进程，PM 判定打回修复。</p>
+          <div class="card-proof-badge" style="color: #F87171;">
+            <span>打回计数 +1 (累计 1/5)</span>
+          </div>
+        </div>
+
+        <!-- 超前预留：回归测试防劣化 -->
+        <div class="regression-ribbon">
+          <strong>超前预留：已验收 REQ 回归保护</strong>
+          <p style="margin-top: 2px;">复审将自动加载 REQ-000 的全部历史 AC 进行防退化回归测试。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 泳道 5: 交付与验收闭环 (Delivery & Changelog) -->
+    <div class="kanban-column">
+      <div class="column-header">
+        <div class="column-title-box">
+          <div class="column-step-num">5</div>
+          <span class="column-title">交付与变更闭环</span>
+        </div>
+        <span style="font-size: 11px; color: var(--text-dim);">等待复审</span>
+      </div>
+
+      <div class="column-cards-container">
+        <div class="pipe-card action-ready">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(59, 130, 246, 0.2); color: #60A5FA;">ACTION</span>
+            <span>待复审通过</span>
+          </div>
+          <h4 class="card-title">一键交付验收决策卡</h4>
+          <p class="card-desc">当复审给出 CHECK: PASS 时触发：写入 <code>DELIVERY.md</code> 并幂等追加 <code>CHANGELOG.md</code>。</p>
+          <button type="button" class="btn-card-execute" onclick="alert('当前阶段正在开发中，请等待复审通过后验收')">验收通过 (预留)</button>
+        </div>
+
+        <div class="pipe-card">
+          <div class="card-meta-line">
+            <span class="card-tag" style="background: rgba(100, 116, 139, 0.2); color: #94A3B8;">CHANGELOG</span>
+            <span>已归档</span>
+          </div>
+          <h4 class="card-title">版本发布演进履历</h4>
+          <p class="card-desc">持续追加已验收需求与补丁记录，由调度器严格统筹，避免模型吹嘘。</p>
+        </div>
+      </div>
+    </div>
+
+  </main>
+
+  <!-- 侧滑对话抽屉 (Slide-Over Drawer) -->
+  <aside class="chat-slide-drawer" id="chatDrawer">
+    <div class="drawer-top-bar">
+      <div class="drawer-title">
+        <span style="color: #8B5CF6;">●</span>
+        <span>与 PM 实时沟通抽屉 (Pi Agent)</span>
+      </div>
+      <button type="button" style="color: var(--text-muted); font-size: 14px;" onclick="toggleDrawer()">✕</button>
+    </div>
+
+    <div class="drawer-messages-area">
+      <div style="background: var(--bg-card); padding: 10px; border-radius: 6px; font-size: 12.5px;">
+        <span style="color: #A78BFA; font-weight: 600;">PM: </span>
+        目前正在推进 REQ-001 开发。开发 Agent 正在修复 AC-3 的自测用例。有什么需要调整的吗？
+      </div>
+    </div>
+
+    <div class="drawer-input-dock">
+      <textarea class="drawer-textarea" placeholder="输入补充说明或指令..."></textarea>
+      <div class="drawer-actions-row">
+        <span style="font-size: 11px; color: var(--text-dim);">按 Enter 键发送</span>
+        <button type="button" style="background: #2563EB; color: #FFF; padding: 4px 12px; border-radius: 4px; font-size: 12px;" onclick="alert('消息已发送给 PM')">发送</button>
+      </div>
+    </div>
+  </aside>
+
+  <script>
+    function toggleDrawer() {
+      document.getElementById('chatDrawer').classList.toggle('open');
+    }
+  </script>
+</body>
+</html>

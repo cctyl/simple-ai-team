@@ -1,0 +1,2230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Team - 智能协同控制台 (Agent Cockpit Pro)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-base: #0B0F19;
+      --bg-surface: #111827;
+      --bg-surface-elevated: #1F2937;
+      --bg-surface-hover: #283548;
+      --border-subtle: #1F2937;
+      --border-medium: #374151;
+      --border-focus: #3B82F6;
+
+      --text-main: #F9FAFB;
+      --text-muted: #9CA3AF;
+      --text-dim: #6B7280;
+
+      --accent-primary: #3B82F6;
+      --accent-primary-hover: #2563EB;
+      --accent-success: #10B981;
+      --accent-warning: #F59E0B;
+      --accent-danger: #EF4444;
+      --accent-purple: #8B5CF6;
+
+      --pm-color: #8B5CF6;
+      --dev-color: #10B981;
+      --scheduler-color: #3B82F6;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+      --shadow-md: 0 4px 12px -2px rgba(0, 0, 0, 0.4);
+      --shadow-lg: 0 12px 32px -4px rgba(0, 0, 0, 0.6);
+
+      --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: var(--bg-base);
+      color: var(--text-main);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: none;
+      background: none;
+      color: inherit;
+      outline: none;
+      transition: all 0.15s ease;
+    }
+
+    input, textarea, select {
+      font-family: inherit;
+      color: inherit;
+      outline: none;
+    }
+
+    /* 顶部全局导航栏 */
+    .top-navbar {
+      height: 52px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      z-index: 20;
+    }
+
+    .nav-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.3px;
+      color: #FFF;
+      padding-right: 12px;
+      border-right: 1px solid var(--border-medium);
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      background: linear-gradient(135deg, var(--pm-color), var(--accent-primary));
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .workspace-indicator {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-surface-elevated);
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-medium);
+      font-size: 13px;
+      cursor: pointer;
+      max-width: 380px;
+    }
+
+    .workspace-indicator:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--accent-primary);
+    }
+
+    .workspace-path {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .git-branch-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(59, 130, 246, 0.15);
+      color: #60A5FA;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+    }
+
+    .nav-center {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    /* Agent 协作状态卡片 */
+    .agent-status-capsule {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(31, 41, 55, 0.6);
+      padding: 4px 12px;
+      border-radius: 20px;
+      border: 1px solid var(--border-medium);
+    }
+
+    .agent-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .agent-pill.pm .dot {
+      background-color: var(--pm-color);
+      box-shadow: 0 0 8px var(--pm-color);
+    }
+
+    .agent-pill.dev .dot {
+      background-color: var(--dev-color);
+      box-shadow: 0 0 8px var(--dev-color);
+      animation: pulse 1.8s infinite;
+    }
+
+    .agent-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+
+    .agent-separator {
+      color: var(--border-medium);
+      font-size: 12px;
+    }
+
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .top-btn {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      color: var(--text-muted);
+      font-size: 13px;
+      border: 1px solid transparent;
+    }
+
+    .top-btn:hover {
+      background: var(--bg-surface-elevated);
+      color: var(--text-main);
+      border-color: var(--border-medium);
+    }
+
+    /* 主三栏容器 */
+    .app-body {
+      flex: 1;
+      display: flex;
+      height: calc(100vh - 52px);
+      position: relative;
+    }
+
+    /* 左侧：工作区与会话列表 (280px) */
+    .sidebar {
+      width: 290px;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .sidebar-header {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .sidebar-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn-create-session {
+      flex: 1;
+      background: var(--accent-primary);
+      color: #FFF;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 13px;
+      box-shadow: 0 2px 8px rgba(59, 130, 246, 0.3);
+    }
+
+    .btn-create-session:hover {
+      background: var(--accent-primary-hover);
+    }
+
+    .btn-open-dir {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      color: var(--text-main);
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 13px;
+    }
+
+    .btn-open-dir:hover {
+      background: var(--bg-surface-hover);
+    }
+
+    .sidebar-search {
+      position: relative;
+    }
+
+    .sidebar-search input {
+      width: 100%;
+      background: var(--bg-base);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-sm);
+      padding: 6px 8px 6px 28px;
+      font-size: 12px;
+      color: var(--text-main);
+    }
+
+    .sidebar-search input:focus {
+      border-color: var(--accent-primary);
+    }
+
+    .sidebar-search svg {
+      position: absolute;
+      left: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-dim);
+    }
+
+    .sidebar-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 8px;
+    }
+
+    .workspace-group {
+      margin-bottom: 16px;
+    }
+
+    .group-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .group-header:hover {
+      color: var(--text-main);
+    }
+
+    .group-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .session-item {
+      padding: 9px 10px;
+      border-radius: var(--radius-sm);
+      margin: 2px 0;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      border: 1px solid transparent;
+      transition: background 0.15s;
+    }
+
+    .session-item:hover {
+      background: var(--bg-surface-elevated);
+    }
+
+    .session-item.active {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-medium);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+
+    .session-row-1 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .session-name {
+      font-weight: 500;
+      color: var(--text-main);
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 170px;
+    }
+
+    .session-tag {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-weight: 500;
+    }
+
+    .tag-dev { background: rgba(16, 185, 129, 0.15); color: #34D399; }
+    .tag-review { background: rgba(139, 92, 246, 0.15); color: #A78BFA; }
+    .tag-docs { background: rgba(245, 158, 11, 0.15); color: #FBBF24; }
+    .tag-done { background: rgba(107, 114, 128, 0.2); color: #9CA3AF; }
+
+    .session-row-2 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .sidebar-footer {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-dim);
+      background: rgba(17, 24, 39, 0.4);
+    }
+
+    /* 中间：主会话区 */
+    .main-stage {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-base);
+      min-width: 0;
+      position: relative;
+    }
+
+    /* 顶部阶段导航条 (StatusBar) */
+    .stage-pipeline {
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .pipeline-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .pipeline-status-badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .state-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(16, 185, 129, 0.15);
+      color: #34D399;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+
+    .actor-tag {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .actor-tag strong {
+      color: var(--text-main);
+    }
+
+    .pipeline-stats {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .stat-badge {
+      font-family: var(--font-mono);
+      background: var(--bg-surface-elevated);
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border-medium);
+    }
+
+    /* 流程步骤条 */
+    .stepper {
+      display: flex;
+      align-items: center;
+      position: relative;
+    }
+
+    .stepper::before {
+      content: '';
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      height: 2px;
+      background: var(--border-medium);
+      z-index: 1;
+    }
+
+    .step-node {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      position: relative;
+      z-index: 2;
+      cursor: pointer;
+    }
+
+    .step-icon-wrap {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: var(--bg-surface-elevated);
+      border: 2px solid var(--border-medium);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-dim);
+      transition: all 0.2s ease;
+    }
+
+    .step-node.completed .step-icon-wrap {
+      background: #10B981;
+      border-color: #10B981;
+      color: #FFF;
+    }
+
+    .step-node.active .step-icon-wrap {
+      background: #3B82F6;
+      border-color: #3B82F6;
+      color: #FFF;
+      box-shadow: 0 0 12px rgba(59, 130, 246, 0.5);
+      animation: stepPulse 2s infinite;
+    }
+
+    .step-title {
+      margin-top: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-dim);
+    }
+
+    .step-node.completed .step-title {
+      color: var(--text-muted);
+    }
+
+    .step-node.active .step-title {
+      color: #60A5FA;
+      font-weight: 600;
+    }
+
+    /* 模式切换演示条 */
+    .mode-switcher-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 16px;
+      background: rgba(31, 41, 55, 0.4);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .mode-tab {
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--bg-surface-elevated);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .mode-tab.active {
+      background: var(--accent-primary);
+      color: #FFF;
+    }
+
+    /* 核心对话流区域 */
+    .chat-scroll-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* 待办动作提案卡片 (Action Proposal) */
+    .action-proposal-card {
+      background: linear-gradient(145deg, rgba(30, 58, 138, 0.3), rgba(17, 24, 39, 0.8));
+      border: 1px solid #2563EB;
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      box-shadow: 0 4px 20px rgba(37, 99, 235, 0.15);
+      animation: fadeInDown 0.3s ease;
+    }
+
+    .proposal-info {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .proposal-badge {
+      background: var(--accent-primary);
+      color: #FFF;
+      padding: 4px 8px;
+      border-radius: var(--radius-sm);
+      font-weight: 700;
+      font-size: 11px;
+      font-family: var(--font-mono);
+    }
+
+    .proposal-text h4 {
+      font-size: 14px;
+      font-weight: 600;
+      color: #FFF;
+    }
+
+    .proposal-text p {
+      font-size: 12px;
+      color: #93C5FD;
+      margin-top: 2px;
+    }
+
+    .proposal-actions {
+      display: flex;
+      gap: 10px;
+    }
+
+    .btn-action-confirm {
+      background: #2563EB;
+      color: #FFF;
+      font-weight: 600;
+      padding: 7px 16px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-action-confirm:hover {
+      background: #1D4ED8;
+    }
+
+    .btn-action-cancel {
+      background: var(--bg-surface-elevated);
+      color: var(--text-muted);
+      border: 1px solid var(--border-medium);
+      padding: 7px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+    }
+
+    .btn-action-cancel:hover {
+      color: var(--text-main);
+      background: var(--bg-surface-hover);
+    }
+
+    /* 消息条目 */
+    .message-row {
+      display: flex;
+      gap: 12px;
+      max-width: 860px;
+    }
+
+    .message-row.user {
+      align-self: flex-end;
+      flex-direction: row-reverse;
+    }
+
+    .avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .avatar.user {
+      background: #4B5563;
+      color: #FFF;
+    }
+
+    .avatar.pm {
+      background: linear-gradient(135deg, #7C3AED, #9333EA);
+      color: #FFF;
+    }
+
+    .avatar.dev {
+      background: linear-gradient(135deg, #059669, #10B981);
+      color: #FFF;
+    }
+
+    .message-bubble {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 12px 16px;
+      color: var(--text-main);
+      position: relative;
+    }
+
+    .message-row.user .message-bubble {
+      background: #1E3A8A;
+      border-color: #2563EB;
+      color: #EFF6FF;
+    }
+
+    .message-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .message-author {
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .message-row.user .message-author {
+      color: #93C5FD;
+    }
+
+    .message-text {
+      font-size: 13.5px;
+      line-height: 1.6;
+    }
+
+    .message-text p {
+      margin-bottom: 8px;
+    }
+
+    .message-text p:last-child {
+      margin-bottom: 0;
+    }
+
+    .markdown-box {
+      background: var(--bg-base);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      margin: 8px 0;
+      overflow-x: auto;
+    }
+
+    /* 系统通知条 (Event) */
+    .system-event-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 4px 0;
+    }
+
+    .event-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(31, 41, 55, 0.7);
+      border: 1px solid var(--border-subtle);
+      padding: 4px 12px;
+      border-radius: 20px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* 报告卡片 (Review Report / Development Report) */
+    .report-card-embedded {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+      margin-top: 8px;
+    }
+
+    .report-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+    }
+
+    .report-title {
+      font-weight: 600;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ac-checklist {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .ac-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 8px;
+      background: var(--bg-base);
+      border-radius: 4px;
+    }
+
+    .ac-status-pass { color: #10B981; font-weight: 600; font-family: var(--font-mono); }
+    .ac-status-fail { color: #EF4444; font-weight: 600; font-family: var(--font-mono); }
+
+    /* 底部交互控制中心 (Console Input Bar) */
+    .console-dock {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: var(--shadow-md);
+    }
+
+    .quick-chips-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+
+    .chip-item {
+      padding: 3px 10px;
+      border-radius: 12px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      color: var(--text-muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .chip-item:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-main);
+      border-color: var(--border-focus);
+    }
+
+    .input-compose-box {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      background: var(--bg-base);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-md);
+      padding: 8px 12px;
+      transition: border-color 0.15s;
+    }
+
+    .input-compose-box:focus-within {
+      border-color: var(--accent-primary);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+    }
+
+    .input-compose-box textarea {
+      flex: 1;
+      background: transparent;
+      border: none;
+      resize: none;
+      max-height: 120px;
+      min-height: 24px;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+
+    .compose-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-pause-task {
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      background: rgba(239, 68, 68, 0.15);
+      color: #F87171;
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .btn-pause-task:hover {
+      background: rgba(239, 68, 68, 0.25);
+    }
+
+    .btn-send-msg {
+      padding: 6px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-primary);
+      color: #FFF;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .btn-send-msg:hover {
+      background: var(--accent-primary-hover);
+    }
+
+    /* 右侧多维抽屉面板 (360px) */
+    .drawer-panel {
+      width: 380px;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+
+    .drawer-tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 0 8px;
+      background: rgba(17, 24, 39, 0.5);
+    }
+
+    .drawer-tab {
+      flex: 1;
+      padding: 12px 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-dim);
+      text-align: center;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .drawer-tab:hover {
+      color: var(--text-main);
+    }
+
+    .drawer-tab.active {
+      color: var(--accent-primary);
+      border-bottom-color: var(--accent-primary);
+      font-weight: 600;
+    }
+
+    .drawer-badge {
+      background: var(--bg-surface-elevated);
+      color: var(--text-muted);
+      padding: 1px 6px;
+      border-radius: 10px;
+      font-size: 10px;
+      font-family: var(--font-mono);
+    }
+
+    .drawer-tab.active .drawer-badge {
+      background: rgba(59, 130, 246, 0.2);
+      color: #93C5FD;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+    }
+
+    /* 动态流水时间轴 (Activity Timeline) */
+    .timeline-stream {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .timeline-item {
+      display: flex;
+      gap: 10px;
+      position: relative;
+    }
+
+    .timeline-item::before {
+      content: '';
+      position: absolute;
+      left: 11px;
+      top: 22px;
+      bottom: -12px;
+      width: 1px;
+      background: var(--border-subtle);
+    }
+
+    .timeline-item:last-child::before {
+      display: none;
+    }
+
+    .timeline-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-medium);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      z-index: 1;
+    }
+
+    .timeline-content {
+      flex: 1;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    .timeline-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+
+    .timeline-actor-pill {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      font-weight: 600;
+    }
+
+    .pill-dev { background: rgba(16, 185, 129, 0.2); color: #34D399; }
+    .pill-pm { background: rgba(139, 92, 246, 0.2); color: #A78BFA; }
+    .pill-sched { background: rgba(59, 130, 246, 0.2); color: #60A5FA; }
+
+    .timeline-time {
+      font-size: 10px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+    }
+
+    .timeline-text {
+      color: var(--text-main);
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .timeline-cmd {
+      margin-top: 4px;
+      background: var(--bg-base);
+      padding: 4px 6px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #38BDF8;
+    }
+
+    /* 产物文件树 (Artifacts) */
+    .file-tree-container {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .file-group-box {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: rgba(31, 41, 55, 0.3);
+      overflow: hidden;
+    }
+
+    .file-group-title {
+      padding: 6px 10px;
+      background: var(--bg-surface-elevated);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .file-node-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      cursor: pointer;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 12px;
+    }
+
+    .file-node-row:last-child {
+      border-bottom: none;
+    }
+
+    .file-node-row:hover {
+      background: var(--bg-surface-hover);
+    }
+
+    .file-name-block {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .file-size-badge {
+      font-size: 11px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+    }
+
+    /* 超前预留：Git Diff 对照 Tab */
+    .diff-preview-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .diff-header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      background: var(--bg-surface-elevated);
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+    }
+
+    .diff-stat {
+      color: #34D399;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .diff-code-snippet {
+      background: var(--bg-base);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+
+    .diff-line-add { background: rgba(16, 185, 129, 0.15); color: #34D399; }
+    .diff-line-del { background: rgba(239, 68, 68, 0.15); color: #F87171; }
+
+    /* 模态框通用遮罩 */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.7);
+      backdrop-filter: blur(4px);
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .modal-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-dialog {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      max-height: 85vh;
+    }
+
+    .modal-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-title {
+      font-size: 15px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-close-modal {
+      color: var(--text-dim);
+      padding: 4px;
+      border-radius: 4px;
+    }
+
+    .btn-close-modal:hover {
+      color: var(--text-main);
+      background: var(--bg-surface-elevated);
+    }
+
+    /* 设置模态框特定样式 */
+    .settings-modal-dialog {
+      width: 680px;
+    }
+
+    .settings-body {
+      padding: 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .settings-section-card {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+    }
+
+    .section-card-title {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .form-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-label {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .form-control {
+      background: var(--bg-base);
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      font-size: 12.5px;
+    }
+
+    .form-control:focus {
+      border-color: var(--accent-primary);
+    }
+
+    /* 文件预览弹窗特定样式 */
+    .preview-modal-dialog {
+      width: 900px;
+      height: 75vh;
+    }
+
+    .preview-toolbar {
+      padding: 8px 16px;
+      background: var(--bg-surface-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .preview-mode-switch {
+      display: inline-flex;
+      background: var(--bg-base);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      border: 1px solid var(--border-medium);
+    }
+
+    .mode-btn {
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 4px;
+      color: var(--text-muted);
+    }
+
+    .mode-btn.active {
+      background: var(--accent-primary);
+      color: #FFF;
+      font-weight: 500;
+    }
+
+    .preview-content-box {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      background: var(--bg-base);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: #E2E8F0;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.5; transform: scale(0.9); }
+    }
+
+    @keyframes stepPulse {
+      0%, 100% { box-shadow: 0 0 10px rgba(59, 130, 246, 0.4); }
+      50% { box-shadow: 0 0 18px rgba(59, 130, 246, 0.8); }
+    }
+
+    @keyframes fadeInDown {
+      from { opacity: 0; transform: translateY(-8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 顶部全局导航栏 -->
+  <header class="top-navbar">
+    <div class="nav-left">
+      <div class="brand-badge">
+        <div class="brand-icon">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+            <polyline points="2 17 12 22 22 17"></polyline>
+            <polyline points="2 12 12 17 22 12"></polyline>
+          </svg>
+        </div>
+        <span>AI Team</span>
+        <span style="font-size: 10px; background: rgba(59, 130, 246, 0.2); color: #60A5FA; padding: 1px 5px; border-radius: 4px;">PRO</span>
+      </div>
+
+      <!-- 当前工作区徽标 -->
+      <div class="workspace-indicator" id="btnOpenWorkspacePicker" title="点击切换或打开新工作区">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span class="workspace-path">D:/projects/simple-ai-team</span>
+        <span class="git-branch-tag">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="6" y1="3" x2="6" y2="15"></line>
+            <circle cx="18" cy="6" r="3"></circle>
+            <circle cx="6" cy="18" r="3"></circle>
+            <path d="M18 9a9 9 0 0 1-9 9"></path>
+          </svg>
+          main
+        </span>
+      </div>
+    </div>
+
+    <!-- 顶部中央：双 Agent 状态遥测 -->
+    <div class="nav-center">
+      <div class="agent-status-capsule">
+        <div class="agent-pill pm" title="PM Agent: 负责需求讨论、编写三份交付文档与 AC 验收判定">
+          <span class="dot"></span>
+          <span>PM: <strong>Pi</strong> (Claude-3.5-Sonnet)</span>
+        </div>
+        <span class="agent-separator">⇄</span>
+        <div class="agent-pill dev" title="Dev Agent: 直接在目标源码目录编码与自测">
+          <span class="dot"></span>
+          <span>开发: <strong>CodeBuddy</strong> (DeepSeek-Coder)</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="nav-right">
+      <button type="button" class="top-btn" id="btnDoctorCheck" title="运行本地 CLI 与环境自检">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+        </svg>
+        <span>自检 (Doctor)</span>
+      </button>
+      <button type="button" class="top-btn" id="btnOpenSettings" title="Agent CLI 与模型配置">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 主三栏体 -->
+  <main class="app-body">
+    
+    <!-- 左侧：工作区与会话中枢 -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-actions">
+          <button type="button" class="btn-create-session" id="btnNewSession">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span>新建需求会话</span>
+          </button>
+          <button type="button" class="btn-open-dir" id="btnOpenFolder" title="打开其他工作区目录">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+          </button>
+        </div>
+        <div class="sidebar-search">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="text" placeholder="搜索会话、REQ 或变更单...">
+        </div>
+      </div>
+
+      <div class="sidebar-content">
+        <!-- 当前活动工作区分组 -->
+        <div class="workspace-group">
+          <div class="group-header">
+            <div class="group-title">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+              <span>simple-ai-team</span>
+            </div>
+            <span>3 个会话</span>
+          </div>
+
+          <!-- 会话项 1: 当前选中的会话 -->
+          <div class="session-item active">
+            <div class="session-row-1">
+              <span class="session-name">REQ-001: 优化界面与动态面板</span>
+              <span class="session-tag tag-dev">开发实现中</span>
+            </div>
+            <div class="session-row-2">
+              <span>task-1-20261026-101500</span>
+              <span>10:24</span>
+            </div>
+          </div>
+
+          <!-- 会话项 2 -->
+          <div class="session-item">
+            <div class="session-row-1">
+              <span class="session-name">CHG-001: 修复端口冲突补丁</span>
+              <span class="session-tag tag-done">已验收</span>
+            </div>
+            <div class="session-row-2">
+              <span>task-1-20261025-182012</span>
+              <span>昨天</span>
+            </div>
+          </div>
+
+          <!-- 会话项 3 -->
+          <div class="session-item">
+            <div class="session-row-1">
+              <span class="session-name">REQ-000: 骨架与调度器初始化</span>
+              <span class="session-tag tag-done">已交付</span>
+            </div>
+            <div class="session-row-2">
+              <span>task-1-20261024-091200</span>
+              <span>前天</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 历史工作区分组 -->
+        <div class="workspace-group">
+          <div class="group-header">
+            <div class="group-title">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+              <span>demo-react-ecommerce</span>
+            </div>
+            <span>1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <span>数据: <code>.ai-team/task-*</code></span>
+        <span style="color: #10B981;">● 服务就绪 (8787)</span>
+      </div>
+    </aside>
+
+    <!-- 中间：主调度流水与对话工作区 -->
+    <section class="main-stage">
+      
+      <!-- 模式演示切换条（展示不同状态机模式） -->
+      <div class="mode-switcher-bar">
+        <span>切换原型状态机演示：</span>
+        <button type="button" class="mode-tab active" onclick="switchStageMode('normal')">标准需求流程 (REQ)</button>
+        <button type="button" class="mode-tab" onclick="switchStageMode('patch')">补丁流程 (Patch)</button>
+        <button type="button" class="mode-tab" onclick="switchStageMode('ops')">运维小任务 (Ops)</button>
+      </div>
+
+      <!-- 顶部阶段流水条 (Stage Pipeline) -->
+      <div class="stage-pipeline" id="stagePipeline">
+        <div class="pipeline-meta">
+          <div class="pipeline-status-badge">
+            <span class="state-badge" id="currentStatusBadge">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+              DevRunning (首次开发实现中)
+            </span>
+            <span class="actor-tag">当前干活：<strong>开发 Agent (CodeBuddy)</strong></span>
+          </div>
+          <div class="pipeline-stats">
+            <span>当前迭代: <strong class="stat-badge">REQ-001</strong></span>
+            <span>打回仲裁: <strong class="stat-badge">1 / 5 次</strong></span>
+            <span>更新: <span style="font-family: var(--font-mono);">10:24:32</span></span>
+          </div>
+        </div>
+
+        <!-- 步骤节点指示器 -->
+        <div class="stepper" id="stepperContainer">
+          <div class="step-node completed">
+            <div class="step-icon-wrap">✓</div>
+            <span class="step-title">1. 需求讨论</span>
+          </div>
+          <div class="step-node completed">
+            <div class="step-icon-wrap">✓</div>
+            <span class="step-title">2. 文档规范</span>
+          </div>
+          <div class="step-node active">
+            <div class="step-icon-wrap">3</div>
+            <span class="step-title">3. 开发实现</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">4</div>
+            <span class="step-title">4. PM 复审</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">5</div>
+            <span class="step-title">5. 验收交付</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 对话与事件滚动流 -->
+      <div class="chat-scroll-area" id="chatStream">
+        
+        <!-- 用户原始需求提问 -->
+        <div class="message-row user">
+          <div class="avatar user">YOU</div>
+          <div class="message-bubble">
+            <div class="message-meta">
+              <span class="message-author">我 (提需求)</span>
+              <span>10:15:02</span>
+            </div>
+            <div class="message-text">
+              我想重构一下目前的界面，要求增加实时动态流水、产物代码 Diff 预览，同时在顶部清晰看到 PM 和开发两个 Agent 的当前状态。
+            </div>
+          </div>
+        </div>
+
+        <!-- PM Agent 回复分析 -->
+        <div class="message-row">
+          <div class="avatar pm">PM</div>
+          <div class="message-bubble">
+            <div class="message-meta">
+              <span class="message-author">PM Agent (Pi · Claude-3.5)</span>
+              <span>10:15:20</span>
+            </div>
+            <div class="message-text">
+              <p>需求已经收到。根据当前工作区结构，我已经梳理了本次 REQ-001 的核心边界：</p>
+              <p>1. <strong>顶部状态条重构</strong>：增加双 Agent 遥测胶囊与 3 类流程指示器；<br>
+                 2. <strong>右侧抽屉集成</strong>：合并动态流水 (Activity) 与交付物文件 (Artifacts)，并预留 Diff 代码审查面板；<br>
+                 3. <strong>严守调度契约</strong>：任何完成均以磁盘文件为硬准绳，不依赖模型自述。</p>
+              <p>三份规范文档已在 <code>docs/iterations/REQ-001/</code> 生成完毕，请检查。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 系统事件通知 -->
+        <div class="system-event-row">
+          <div class="event-badge">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+            </svg>
+            <span>系统已校验三份规范文档：REQUIREMENT.md、ACCEPTANCE.md (AC-1 ~ AC-6)、HANDOFF.md 全部合格</span>
+          </div>
+        </div>
+
+        <!-- 语言动作提案卡片 (Action Proposal) -->
+        <div class="action-proposal-card" id="actionProposalBox">
+          <div class="proposal-info">
+            <span class="proposal-badge">ACT-002</span>
+            <div class="proposal-text">
+              <h4>PM 提议阶段动作：【开始开发 (start_dev)】</h4>
+              <p>三份文档已就绪并通过格式校验，确认后将调用 CodeBuddy 在工作区直接实现代码。</p>
+            </div>
+          </div>
+          <div class="proposal-actions">
+            <button type="button" class="btn-action-cancel" onclick="dismissActionCard()">取消</button>
+            <button type="button" class="btn-action-confirm" onclick="confirmActionCard()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              <span>确认执行</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- PM 第 1 轮复审报告嵌入卡片 -->
+        <div class="message-row">
+          <div class="avatar pm">PM</div>
+          <div class="message-bubble" style="width: 100%;">
+            <div class="message-meta">
+              <span class="message-author">PM Agent (复审报告归档)</span>
+              <span>10:20:11 · REVIEW-1.md</span>
+            </div>
+            <div class="message-text">
+              <p>对照 <code>ACCEPTANCE.md</code> 开展第一轮代码与命令复审：</p>
+              <div class="report-card-embedded">
+                <div class="report-header">
+                  <span class="report-title">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#F59E0B" stroke-width="2">
+                      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+                    </svg>
+                    第 1 轮验收测试判定 (结论: FAIL · 需返工修复)
+                  </span>
+                  <span style="font-size: 11px; color: var(--text-dim); font-family: var(--font-mono);">打回 1/5</span>
+                </div>
+                <ul class="ac-checklist">
+                  <li class="ac-item">
+                    <span>AC-1：顶栏展示工作区绝对路径与 Git 分支</span>
+                    <span class="ac-status-pass">PASS</span>
+                  </li>
+                  <li class="ac-item">
+                    <span>AC-2：三栏响应式结构，最小宽度自适应无横向滚动</span>
+                    <span class="ac-status-pass">PASS</span>
+                  </li>
+                  <li class="ac-item">
+                    <span>AC-3：开发自测脚本通过且产出 REPORT.md</span>
+                    <span class="ac-status-fail">FAIL (行号 42: 自测超时未退出)</span>
+                  </li>
+                </ul>
+              </div>
+              <p style="margin-top: 8px; font-size: 12px; color: var(--text-muted);">
+                调度器已下发返工单，开发 Agent 正在原上下文会话继续修复。
+              </p>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- 底部交互控制中心 (Console Dock) -->
+      <footer class="console-dock">
+        <div class="quick-chips-bar">
+          <span style="font-size: 11px; color: var(--text-dim);">快捷指令：</span>
+          <div class="chip-item" onclick="insertPrompt('请对比一下 AC-3 为什么没通过？')">
+            <span>🔍 询问复审失败详情</span>
+          </div>
+          <div class="chip-item" onclick="insertPrompt('文档不需要改了，直接开始开发')">
+            <span>⚡ 确认开始开发</span>
+          </div>
+          <div class="chip-item" onclick="insertPrompt('验收通过，准备交付')">
+            <span>✅ 验收通过</span>
+          </div>
+          <div class="chip-item" onclick="insertPrompt('提一个修样式的补丁 Patch')">
+            <span>🩹 提交 Patch 补丁</span>
+          </div>
+        </div>
+
+        <div class="input-compose-box">
+          <textarea id="chatInput" placeholder="输入需求描述、对文档提出修改意见，或对 Agent 发出指令... (Enter 发送, Shift+Enter 换行)" rows="1"></textarea>
+          <div class="compose-actions">
+            <!-- 运行中显示暂停按钮 -->
+            <button type="button" class="btn-pause-task" id="btnPauseAgent" title="安全终止当前正在运行的 Agent 进程">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="6" y="4" width="4" height="16"></rect>
+                <rect x="14" y="4" width="4" height="16"></rect>
+              </svg>
+              <span>暂停</span>
+            </button>
+            <button type="button" class="btn-send-msg" id="btnSendMessage">
+              <span>发送</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+
+    </section>
+
+    <!-- 右侧：多维工作台抽屉 -->
+    <aside class="drawer-panel">
+      <nav class="drawer-tabs">
+        <button type="button" class="drawer-tab active" onclick="switchDrawerTab('activity')">
+          <span>动态流水</span>
+          <span class="drawer-badge" id="activityCount">18</span>
+        </button>
+        <button type="button" class="drawer-tab" onclick="switchDrawerTab('artifacts')">
+          <span>交付产物</span>
+          <span class="drawer-badge">7</span>
+        </button>
+        <button type="button" class="drawer-tab" onclick="switchDrawerTab('diff')">
+          <span>代码改动</span>
+          <span class="drawer-badge" style="color: #34D399;">+142</span>
+        </button>
+      </nav>
+
+      <div class="drawer-body">
+        
+        <!-- Tab 1: 实时动态流水 (Activity Timeline) -->
+        <div class="timeline-stream" id="tabContentActivity">
+          
+          <div class="timeline-item">
+            <div class="timeline-icon">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </div>
+            <div class="timeline-content">
+              <div class="timeline-header">
+                <span class="timeline-actor-pill pill-dev">开发 CodeBuddy</span>
+                <span class="timeline-time">10:24:18</span>
+              </div>
+              <p class="timeline-text">运行单元自测命令并捕获退出码</p>
+              <div class="timeline-cmd">$ cargo test test_orchestrator_state</div>
+            </div>
+          </div>
+
+          <div class="timeline-item">
+            <div class="timeline-icon">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" stroke-width="2">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
+            </div>
+            <div class="timeline-content">
+              <div class="timeline-header">
+                <span class="timeline-actor-pill pill-dev">开发 CodeBuddy</span>
+                <span class="timeline-time">10:23:45</span>
+              </div>
+              <p class="timeline-text">修改工作区源码文件</p>
+              <div class="timeline-cmd">src/components/StatusBar.vue (+34 lines)</div>
+            </div>
+          </div>
+
+          <div class="timeline-item">
+            <div class="timeline-icon">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#8B5CF6" stroke-width="2">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              </svg>
+            </div>
+            <div class="timeline-content">
+              <div class="timeline-header">
+                <span class="timeline-actor-pill pill-pm">PM Pi</span>
+                <span class="timeline-time">10:20:11</span>
+              </div>
+              <p class="timeline-text">完成 REVIEW-1.md 审查报告并提交调度器</p>
+            </div>
+          </div>
+
+          <div class="timeline-item">
+            <div class="timeline-icon">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+              </svg>
+            </div>
+            <div class="timeline-content">
+              <div class="timeline-header">
+                <span class="timeline-actor-pill pill-sched">调度器</span>
+                <span class="timeline-time">10:18:00</span>
+              </div>
+              <p class="timeline-text">启动开发 Agent 子进程 (PID: 14280)</p>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- Tab 2: 交付产物清单 (Artifacts) -->
+        <div class="file-tree-container" id="tabContentArtifacts" style="display: none;">
+          
+          <div class="file-group-box">
+            <div class="file-group-title">
+              <span>当前需求迭代 (docs/iterations/REQ-001)</span>
+              <span>3 份</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('REQUIREMENT.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>REQUIREMENT.md</span>
+              </div>
+              <span class="file-size-badge">2.4 KB</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('ACCEPTANCE.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>ACCEPTANCE.md</span>
+              </div>
+              <span class="file-size-badge">1.8 KB</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('HANDOFF.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>HANDOFF.md</span>
+              </div>
+              <span class="file-size-badge">1.1 KB</span>
+            </div>
+          </div>
+
+          <div class="file-group-box">
+            <div class="file-group-title">
+              <span>报告与交付归档 (report/iterations/REQ-001)</span>
+              <span>2 份</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('REPORT.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>REPORT.md (开发实现报告)</span>
+              </div>
+              <span class="file-size-badge">3.2 KB</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('REVIEW-1.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#8B5CF6" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>REVIEW-1.md (第1轮复审)</span>
+              </div>
+              <span class="file-size-badge">1.9 KB</span>
+            </div>
+          </div>
+
+          <div class="file-group-box">
+            <div class="file-group-title">
+              <span>全局台账与更新履历</span>
+              <span>2 份</span>
+            </div>
+            <div class="file-node-row" onclick="openFilePreview('CHANGELOG.md')">
+              <div class="file-name-block">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                </svg>
+                <span>docs/CHANGELOG.md</span>
+              </div>
+              <span class="file-size-badge">4.5 KB</span>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- Tab 3: 超前预留功能 - 代码改动 Diff 对照 -->
+        <div class="diff-preview-box" id="tabContentDiff" style="display: none;">
+          <div class="diff-header-bar">
+            <span>web/src/components/StatusBar.vue</span>
+            <span class="diff-stat">+24 / -8</span>
+          </div>
+          <div class="diff-code-snippet">
+            <div style="color: var(--text-dim);">@@ -15,8 +15,14 @@ const steps = computed(() =></div>
+            <div class="diff-line-del">-  return ['讨论', '文档', '开发', '复审', '验收']</div>
+            <div class="diff-line-add">+  if (isPatch.value) return patchSteps;</div>
+            <div class="diff-line-add">+  if (isOps.value) return opsSteps;</div>
+            <div class="diff-line-add">+  return normalSteps;</div>
+            <div style="color: var(--text-dim);">@@ -34,6 +40,11 @@</div>
+            <div class="diff-line-add">+  const actor = computed(() => props.task.actor);</div>
+          </div>
+
+          <div class="diff-header-bar">
+            <span>web/src/components/RightPanel.vue</span>
+            <span class="diff-stat">+48 / -2</span>
+          </div>
+          <div class="diff-code-snippet">
+            <div class="diff-line-add">+  // 预留 Diff 标签页与命令沙箱接入接口</div>
+            <div class="diff-line-add">+  const tabs = ['activity', 'files', 'diff'];</div>
+          </div>
+        </div>
+
+      </div>
+    </aside>
+
+  </main>
+
+  <!-- 全局模态框 1: 系统设置面板 (SettingsPanel) -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-dialog settings-modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>AI Team 调度与 Agent 引擎设置</span>
+        </h3>
+        <button type="button" class="btn-close-modal" onclick="closeSettingsModal()">✕</button>
+      </div>
+
+      <div class="settings-body">
+        
+        <!-- PM Agent 设置卡片 -->
+        <div class="settings-section-card">
+          <div class="section-card-title">
+            <span style="color: var(--pm-color);">●</span>
+            <span>项目经理 Agent (PM) 配置</span>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">底层 CLI 引擎</label>
+              <select class="form-control">
+                <option selected>Pi (固定会话 ID，原生记忆优选)</option>
+                <option>CodeBuddy (通过 --resume 续接)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">模型标识 (Model)</label>
+              <input type="text" class="form-control" value="claude-3-5-sonnet-20241022">
+            </div>
+            <div class="form-group">
+              <label class="form-label">单次运行超时 (分钟)</label>
+              <input type="number" class="form-control" value="20">
+            </div>
+            <div class="form-group">
+              <label class="form-label">职责边界约束</label>
+              <input type="text" class="form-control" value="禁止执行修改源码的 Bash 命令" disabled style="opacity: 0.6;">
+            </div>
+          </div>
+        </div>
+
+        <!-- 开发 Agent 设置卡片 -->
+        <div class="settings-section-card">
+          <div class="section-card-title">
+            <span style="color: var(--dev-color);">●</span>
+            <span>开发 Agent (Dev) 配置</span>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">底层 CLI 引擎</label>
+              <select class="form-control">
+                <option selected>CodeBuddy (stream-json 深度编码)</option>
+                <option>Pi (固定会话)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">模型标识 (Model)</label>
+              <input type="text" class="form-control" value="deepseek-ai/deepseek-coder-v2">
+            </div>
+            <div class="form-group">
+              <label class="form-label">单次编码超时 (分钟)</label>
+              <input type="number" class="form-control" value="60">
+            </div>
+            <div class="form-group">
+              <label class="form-label">自测端口基准分配</label>
+              <input type="text" class="form-control" value="10000 起始 (步长 +10)" disabled style="opacity: 0.6;">
+            </div>
+          </div>
+        </div>
+
+        <!-- 调度与持久化参数 -->
+        <div class="settings-section-card">
+          <div class="section-card-title">
+            <span style="color: var(--scheduler-color);">●</span>
+            <span>调度器策略与 SQLite 设置库</span>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">打回上限 (Max Reject Count)</label>
+              <input type="number" class="form-control" value="5">
+            </div>
+            <div class="form-group">
+              <label class="form-label">产物失败重试次数</label>
+              <input type="number" class="form-control" value="2">
+            </div>
+          </div>
+          <p style="font-size: 11px; color: var(--text-dim); margin-top: 8px;">
+            设置库位置：<code>backend/data/ai-team.db</code> (保存后单事务落盘并热生效，执行中的操作不受影响)。
+          </p>
+        </div>
+
+      </div>
+
+      <div style="padding: 12px 18px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" class="btn-action-cancel" onclick="closeSettingsModal()">取消</button>
+        <button type="button" class="btn-action-confirm" onclick="closeSettingsModal()">保存并热重载</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全局模态框 2: 文件代码双模预览 (FilePreviewModal) -->
+  <div class="modal-backdrop" id="previewModal">
+    <div class="modal-dialog preview-modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          </svg>
+          <span id="previewModalFilename">docs/iterations/REQ-001/ACCEPTANCE.md</span>
+        </h3>
+        <button type="button" class="btn-close-modal" onclick="closeFilePreview()">✕</button>
+      </div>
+
+      <div class="preview-toolbar">
+        <div class="preview-mode-switch">
+          <button type="button" class="mode-btn active" id="btnPreviewRendered" onclick="setPreviewMode('rendered')">渲染视图</button>
+          <button type="button" class="mode-btn" id="btnPreviewSource" onclick="setPreviewMode('source')">原始代码 (Markdown)</button>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <button type="button" class="top-btn" onclick="alert('已复制路径到剪贴板')">复制路径</button>
+          <button type="button" class="top-btn" onclick="alert('已下载文件')">导出文件</button>
+        </div>
+      </div>
+
+      <div class="preview-content-box" id="previewContentArea">
+        <!-- 默认展示内容 -->
+        <h2 style="color: #60A5FA; margin-bottom: 12px; font-size: 16px;"># REQ-001 验收标准 (ACCEPTANCE.md)</h2>
+        <p style="margin-bottom: 10px; color: var(--text-muted);">本需求包含 5 项核心可判定验收标准：</p>
+        <div style="background: var(--bg-surface); padding: 12px; border-radius: 6px; border: 1px solid var(--border-subtle); margin-bottom: 10px;">
+          <p><strong>- AC-1：</strong>工作区支持绝对路径识别并在顶栏展示当前 Git 分支</p>
+          <p><strong>- AC-2：</strong>调度器状态条严格映射 StageStatus (Chatting, DocsGenerating, DevRunning...)</p>
+          <p><strong>- AC-3：</strong>开发在自测完成后如实书写 REPORT.md，包含用例执行结果</p>
+          <p><strong>- AC-4：</strong>PM 对照 AC 逐项打勾并在 REVIEW-n.md 结尾给出 CHECK: PASS/FAIL</p>
+          <p><strong>- AC-5：</strong>本地开发启动命令正常，分配端口遵循 10000 规则且无端口冲突</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // 状态机演示切换
+    function switchStageMode(mode) {
+      document.querySelectorAll('.mode-tab').forEach(el => el.classList.remove('active'));
+      event.target.classList.add('active');
+
+      const stepper = document.getElementById('stepperContainer');
+      const badge = document.getElementById('currentStatusBadge');
+
+      if (mode === 'patch') {
+        badge.innerHTML = `<span style="color: #F59E0B;">●</span> PatchRunning (补丁执行中)`;
+        stepper.innerHTML = `
+          <div class="step-node completed">
+            <div class="step-icon-wrap">✓</div>
+            <span class="step-title">1. PM 补充文档</span>
+          </div>
+          <div class="step-node active">
+            <div class="step-icon-wrap">2</div>
+            <span class="step-title">2. 开发原会话修改</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">3</div>
+            <span class="step-title">3. 补丁验收与归档</span>
+          </div>
+        `;
+      } else if (mode === 'ops') {
+        badge.innerHTML = `<span style="color: #8B5CF6;">●</span> OpsRunning (PM 处理运维文档中)`;
+        stepper.innerHTML = `
+          <div class="step-node active">
+            <div class="step-icon-wrap">1</div>
+            <span class="step-title">1. PM 处理 README/CHANGELOG</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">2</div>
+            <span class="step-title">2. 调度器受控 Git 提交</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">3</div>
+            <span class="step-title">3. 运维完成</span>
+          </div>
+        `;
+      } else {
+        badge.innerHTML = `
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <polyline points="12 6 12 12 16 14"></polyline>
+          </svg>
+          DevRunning (首次开发实现中)
+        `;
+        stepper.innerHTML = `
+          <div class="step-node completed">
+            <div class="step-icon-wrap">✓</div>
+            <span class="step-title">1. 需求讨论</span>
+          </div>
+          <div class="step-node completed">
+            <div class="step-icon-wrap">✓</div>
+            <span class="step-title">2. 文档规范</span>
+          </div>
+          <div class="step-node active">
+            <div class="step-icon-wrap">3</div>
+            <span class="step-title">3. 开发实现</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">4</div>
+            <span class="step-title">4. PM 复审</span>
+          </div>
+          <div class="step-node">
+            <div class="step-icon-wrap">5</div>
+            <span class="step-title">5. 验收交付</span>
+          </div>
+        `;
+      }
+    }
+
+    // 右侧 Drawer Tab 切换
+    function switchDrawerTab(tab) {
+      document.querySelectorAll('.drawer-tab').forEach(el => el.classList.remove('active'));
+      event.currentTarget.classList.add('active');
+
+      document.getElementById('tabContentActivity').style.display = tab === 'activity' ? 'flex' : 'none';
+      document.getElementById('tabContentArtifacts').style.display = tab === 'artifacts' ? 'flex' : 'none';
+      document.getElementById('tabContentDiff').style.display = tab === 'diff' ? 'flex' : 'none';
+    }
+
+    // 动作卡片交互
+    function dismissActionCard() {
+      const card = document.getElementById('actionProposalBox');
+      card.style.display = 'none';
+    }
+
+    function confirmActionCard() {
+      alert('动作 ACT-002: start_dev 已确认！调度器开始调用 CodeBuddy 执行编码...');
+      dismissActionCard();
+    }
+
+    // 快捷提示语注入
+    function insertPrompt(text) {
+      const input = document.getElementById('chatInput');
+      input.value = text;
+      input.focus();
+    }
+
+    // 模态框打开关闭
+    document.getElementById('btnOpenSettings').addEventListener('click', () => {
+      document.getElementById('settingsModal').classList.add('open');
+    });
+
+    function closeSettingsModal() {
+      document.getElementById('settingsModal').classList.remove('open');
+    }
+
+    function openFilePreview(filename) {
+      document.getElementById('previewModalFilename').textContent = 'docs/iterations/REQ-001/' + filename;
+      document.getElementById('previewModal').classList.add('open');
+    }
+
+    function closeFilePreview() {
+      document.getElementById('previewModal').classList.remove('open');
+    }
+
+    function setPreviewMode(mode) {
+      document.getElementById('btnPreviewRendered').classList.toggle('active', mode === 'rendered');
+      document.getElementById('btnPreviewSource').classList.toggle('active', mode === 'source');
+      
+      const content = document.getElementById('previewContentArea');
+      if (mode === 'source') {
+        content.textContent = `# REQ-001 验收标准 (ACCEPTANCE.md)\n\n- AC-1：工作区支持绝对路径识别并在顶栏展示当前 Git 分支\n- AC-2：调度器状态条严格映射 StageStatus (Chatting, DocsGenerating, DevRunning...)\n- AC-3：开发在自测完成后如实书写 REPORT.md，包含用例执行结果\n- AC-4：PM 对照 AC 逐项打勾并在 REVIEW-n.md 结尾给出 CHECK: PASS/FAIL\n- AC-5：本地开发启动命令正常，分配端口遵循 10000 规则且无端口冲突`;
+      } else {
+        content.innerHTML = `
+          <h2 style="color: #60A5FA; margin-bottom: 12px; font-size: 16px;"># REQ-001 验收标准 (ACCEPTANCE.md)</h2>
+          <p style="margin-bottom: 10px; color: var(--text-muted);">本需求包含 5 项核心可判定验收标准：</p>
+          <div style="background: var(--bg-surface); padding: 12px; border-radius: 6px; border: 1px solid var(--border-subtle); margin-bottom: 10px;">
+            <p><strong>- AC-1：</strong>工作区支持绝对路径识别并在顶栏展示当前 Git 分支</p>
+            <p><strong>- AC-2：</strong>调度器状态条严格映射 StageStatus (Chatting, DocsGenerating, DevRunning...)</p>
+            <p><strong>- AC-3：</strong>开发在自测完成后如实书写 REPORT.md，包含用例执行结果</p>
+            <p><strong>- AC-4：</strong>PM 对照 AC 逐项打勾并在 REVIEW-n.md 结尾给出 CHECK: PASS/FAIL</p>
+            <p><strong>- AC-5：</strong>本地开发启动命令正常，分配端口遵循 10000 规则且无端口冲突</p>
+          </div>
+        `;
+      }
+    }
+
+    document.getElementById('btnDoctorCheck').addEventListener('click', () => {
+      alert("环境自检正常：\n✔ Pi CLI: 检测成功 (v0.24.1)\n✔ CodeBuddy CLI: 检测成功 (v1.8.2)\n✔ 工作区目录写权限探测: 正常\n✔ 端口 8787 / 8788: 监听正常");
+    });
+  </script>
+</body>
+</html>
