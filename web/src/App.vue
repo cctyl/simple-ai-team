@@ -42,6 +42,12 @@ const fileContent = ref('')
 const truncated = ref(false)
 const loadingFile = ref(false)
 const showFilePreview = ref(false)
+const canGenerateDocs = computed(() => {
+  const lastConversation = [...messages.value]
+    .reverse()
+    .find((message) => message.role === 'user' || message.role === 'pm')
+  return lastConversation?.role === 'pm'
+})
 const loadingTasks = ref(true)
 const creating = ref(false)
 const sending = ref(false)
@@ -309,6 +315,10 @@ async function resumeTask() {
 
 async function generateDocs() {
   if (!currentId.value) return
+  if (!canGenerateDocs.value) {
+    notify('先和 PM 聊聊需求，等 PM 回复后再生成文档')
+    return
+  }
   if (sending.value || current.value?.busy) {
     notify('PM 还在回复，请等回复完成后再生成文档')
     return
@@ -556,6 +566,7 @@ onUnmounted(() => {
       <ActionBar
         :task="current"
         :running="sending"
+        :docs-ready="canGenerateDocs"
         @docs="generateDocs"
         @confirm="confirmDocs"
         @pause="pauseTask"

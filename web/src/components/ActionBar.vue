@@ -2,7 +2,11 @@
 import { computed } from 'vue'
 import type { Task } from '../api'
 
-const props = defineProps<{ task: Task | null; running?: boolean }>()
+const props = defineProps<{
+  task: Task | null
+  running?: boolean
+  docsReady?: boolean
+}>()
 const emit = defineEmits<{
   docs: []
   confirm: []
@@ -52,7 +56,7 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
       <button
         type="button"
         class="btn primary"
-        :disabled="running || busy"
+        :disabled="running || busy || !docsReady"
         @click="emit('docs')"
       >
         生成文档
@@ -61,7 +65,9 @@ const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
         {{
           running
             ? 'PM 正在回复，等回复完成后再生成文档。'
-            : 'PM 会把讨论结论落成需求、验收标准、交接说明三份文档。'
+            : !docsReady
+              ? '先和 PM 聊聊需求，等 PM 回复后再生成文档。'
+              : 'PM 会把讨论结论落成需求、验收标准、交接说明三份文档。'
         }}
       </span>
     </template>
