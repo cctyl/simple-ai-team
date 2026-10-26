@@ -27,25 +27,33 @@ mod tests {
 
     #[test]
     fn dev_and_review_prompts_include_regression_context() {
-        let regression = "- REQ-001「计数器」：`docs/iterations/REQ-001/ACCEPTANCE.md`";
+        let regression = "- REQ-001「计数器」：`D:/proj/.ai-team/task-1/docs/iterations/REQ-001/ACCEPTANCE.md`";
         let dev = render(
             DEV_IMPLEMENT,
             &[
-                ("TASK_DIR", "task"),
-                ("DOCS_DIR", "docs/iterations/REQ-002"),
+                ("TASK_DIR", "D:/proj/.ai-team/task-2"),
+                ("WORK_DIR", "D:/proj"),
+                ("DOCS_DIR", "D:/proj/.ai-team/task-2/docs/iterations/REQ-002"),
                 ("REGRESSION", regression),
             ],
         );
         assert!(dev.contains("REQ-001/ACCEPTANCE.md"));
+        assert!(dev.contains("D:/proj"));
         assert!(!dev.contains("{{REGRESSION}}"));
+        assert!(!dev.contains("{{WORK_DIR}}"));
+        assert!(!dev.contains("{{DOCS_DIR}}"));
 
         let review = render(
             PM_REVIEW,
             &[
-                ("TASK_DIR", "task"),
-                ("DOCS_DIR", "docs/iterations/REQ-002"),
+                ("TASK_DIR", "D:/proj/.ai-team/task-2"),
+                ("WORK_DIR", "D:/proj"),
+                ("DOCS_DIR", "D:/proj/.ai-team/task-2/docs/iterations/REQ-002"),
                 ("REGRESSION", regression),
-                ("REVIEW_DIR", "report/iterations/REQ-002"),
+                (
+                    "REVIEW_DIR",
+                    "D:/proj/.ai-team/task-2/report/iterations/REQ-002",
+                ),
                 ("REVIEW_NO", "1"),
             ],
         );
@@ -53,11 +61,13 @@ mod tests {
         assert!(review.contains("REQ-001/ACCEPTANCE.md"));
         assert!(review.contains("report/iterations/REQ-002/REVIEW-1.md"));
         assert!(!review.contains("{{REGRESSION}}"));
+        assert!(!review.contains("{{WORK_DIR}}"));
 
         let kickoff = render(
             PM_KICKOFF,
             &[
-                ("TASK_DIR", "task"),
+                ("TASK_DIR", "D:/proj/.ai-team/task-2"),
+                ("WORK_DIR", "D:/proj"),
                 ("REQ_ID", "REQ-002"),
                 ("TITLE", "增加导出"),
                 ("KIND", "新需求"),
@@ -69,5 +79,58 @@ mod tests {
         assert!(kickoff.contains("增加导出功能"));
         assert!(!kickoff.contains("{{REQ_ID}}"));
         assert!(!kickoff.contains("{{REQUIREMENT}}"));
+    }
+
+    /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
+    #[test]
+    fn every_template_placeholder_is_provided() {
+        let vars = [
+            ("TASK_DIR", "T"),
+            ("WORK_DIR", "W"),
+            ("DOCS_DIR", "D"),
+            ("REVIEW_DIR", "R"),
+            ("REVIEW_FILE", "F"),
+            ("REGRESSION", "G"),
+            ("REQ_ID", "Q"),
+            ("CHANGE_ID", "C"),
+            ("TITLE", "I"),
+            ("KIND", "K"),
+            ("REASON", "N"),
+            ("REQUIREMENT", "U"),
+            ("PM_GUIDE", "P"),
+            ("HISTORY", "H"),
+            ("MESSAGE", "M"),
+            ("RECENT", "E"),
+            ("STATUS", "S"),
+            ("DOC_EDIT_RULE", "1"),
+            ("ACTION_RULE", "2"),
+            ("CHANGE_RULE", "3"),
+            ("REJECT_COUNT", "4"),
+            ("REVIEW_NO", "5"),
+            ("VERDICT", "PASS"),
+        ];
+        for template in [
+            PM_CHAT,
+            PM_KICKOFF,
+            PM_DOCS,
+            PM_REVIEW,
+            PM_RECHECK,
+            PM_REVIEW_REMIND,
+            PM_PATCH,
+            PM_OPS,
+            DEV_IMPLEMENT,
+            DEV_FIX,
+            DEV_PATCH,
+        ] {
+            let rendered = render(template, &vars);
+            assert!(
+                !rendered.contains("{{"),
+                "模板里还有未替换的占位符：{}",
+                rendered
+                    .lines()
+                    .find(|line| line.contains("{{"))
+                    .unwrap_or_default()
+            );
+        }
     }
 }

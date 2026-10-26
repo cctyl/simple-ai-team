@@ -70,6 +70,36 @@ export interface ActionProposal {
   createdAt: string
 }
 
+export interface Workspace {
+  id: string
+  name: string
+  /** 目标项目目录（旧布局分组下是任务根目录）。 */
+  path: string
+  exists: boolean
+  legacy: boolean
+  sessionCount: number
+  lastOpenedAt?: string | null
+}
+
+export interface DirEntry {
+  name: string
+  path: string
+}
+
+export interface Breadcrumb {
+  name: string
+  path: string
+}
+
+export interface BrowseResult {
+  path: string
+  parent?: string | null
+  breadcrumb: Breadcrumb[]
+  entries: DirEntry[]
+  drives: string[]
+  hasMeta: boolean
+}
+
 export interface Task {
   id: string
   title: string
@@ -81,6 +111,11 @@ export interface Task {
   maxRejectCount: number
   pmSessionId: string
   devSessionId?: string | null
+  /** 所属工作区；旧会话固定为 legacy。 */
+  workspaceId: string
+  /** 代码所在的目标目录。 */
+  workDir: string
+  hidden: boolean
   projectId: string
   iterationId?: string | null
   iterations: Iteration[]
@@ -174,12 +209,25 @@ export const api = {
   listModels: (cli: CliKind, refresh = false) =>
     request<ModelInfo[]>(`/models?cli=${cli}${refresh ? '&refresh=true' : ''}`),
   listTasks: () => request<Task[]>('/tasks'),
+  listWorkspaces: () => request<Workspace[]>('/workspaces'),
+  /** 打开目录作为工作区；同一目录重复打开只刷新最近使用时间。 */
+  openWorkspace: (path: string, name?: string) =>
+    request<Workspace>('/workspaces', { method: 'POST', body: JSON.stringify({ path, name }) }),
+  removeWorkspace: (id: string) =>
+    request<void>(`/workspaces/${id}`, { method: 'DELETE' }),
+  browse: (path?: string) =>
+    request<BrowseResult>(`/browse?path=${encodeURIComponent(path ?? '')}`),
   /** requestId 用于幂等：同一次点击重复提交时后端只建一个会话。 */
-  createTask: (title?: string, requestId?: string) =>
-    request<Task>('/tasks', { method: 'POST', body: JSON.stringify({ title, requestId }) }),
+  createTask: (workspaceId: string, title?: string, requestId?: string) =>
+    request<Task>('/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, title, requestId }),
+    }),
   getTask: (id: string) => request<Task>(`/tasks/${id}`),
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
+  deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
   createIteration: (
     id: string,
     input: { title: string; requirement: string; kind?: 'feature' | 'module' | 'refactor' },

@@ -2,9 +2,11 @@
 
 这是同一个 REQ 的补丁，**沿用当前开发会话**，先检查已有实现，不要从空目录重做。
 
-# 工作目录
+# 工作目录（所有命令都在这个目录下执行）
 
-{{TASK_DIR}}
+{{WORK_DIR}}
+
+这是用户打开的真实项目目录，补丁直接改这里的源码；不要另建 `code/` 目录。
 
 # 当前信息
 
@@ -22,13 +24,13 @@
 1. `{{DOCS_DIR}}/REQUIREMENT.md`，重点看 `## 补丁 {{CHANGE_ID}}`
 2. `{{DOCS_DIR}}/ACCEPTANCE.md`，不要破坏旧 AC，并覆盖新增的补充验收项
 3. `{{DOCS_DIR}}/HANDOFF.md`
-4. 当前 `code/` 实现
+4. 当前 `{{WORK_DIR}}` 里的实现
 
 # 任务
 
 1. 只做这次补丁需要的最小修改，保留已有功能，不要顺手大重构。
-2. 所有代码写在 `code/`，不要改 `{{DOCS_DIR}}/`、`input/` 或 `report/REPORT.md`。
-3. 写补丁报告 `report/changes/{{CHANGE_ID}}.md`，格式固定：
+2. 代码改在 `{{WORK_DIR}}`；不要改 `{{DOCS_DIR}}/`、`{{TASK_DIR}}/input/` 或 `{{TASK_DIR}}/report/REPORT.md`。
+3. 写补丁报告 `{{TASK_DIR}}/report/changes/{{CHANGE_ID}}.md`，格式固定：
 
 ```text
 # 补丁报告 {{CHANGE_ID}}

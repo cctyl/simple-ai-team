@@ -6,7 +6,11 @@ use crate::timeline::Reporter;
 use anyhow::Result;
 use std::path::Path;
 
-pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
+pub async fn run(
+    loaded: &LoadedConfig,
+    legacy_root: &Path,
+    target_dir: Option<&Path>,
+) -> Result<bool> {
     let reporter = Reporter::console_only();
     reporter.stage("环境自检");
     reporter.info(&format!("配置文件：{}", loaded.path.display()));
@@ -14,7 +18,13 @@ pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
         reporter.warn("配置文件不存在，当前使用内置默认值（不会自动创建文件）");
     }
     reporter.info(&format!("设置库：{}", loaded.store.path().display()));
-    reporter.info(&format!("工作区目录：{}", workspace_root.display()));
+    reporter.info(&format!("旧布局任务根目录：{}", legacy_root.display()));
+    if let Some(dir) = target_dir {
+        reporter.info(&format!(
+            "目标工作目录：{}",
+            crate::workspace::display_path(dir)
+        ));
+    }
     reporter.info(&format!(
         "打回上限：{} 次；产物补齐重试：{} 次",
         loaded.config.max_reject_count, loaded.config.artifact_retry
@@ -43,34 +53,63 @@ pub async fn run(loaded: &LoadedConfig, workspace_root: &Path) -> Result<bool> {
     }
 
     reporter.stage("工作区检查");
-    match std::fs::create_dir_all(workspace_root) {
-        Ok(()) => {
-            let probe = workspace_root.join(".ai-team-write-test");
-            match std::fs::write(&probe, b"ok") {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&probe);
-                    reporter.info("工作区可写");
-                }
-                Err(err) => {
-                    reporter.error(&format!("工作区不可写：{err}"));
-                    all_ok = false;
+    match target_dir {
+        Some(dir) => all_ok &= check_work_dir(&reporter, dir),
+        None => {
+            reporter.info("未指定 --dir，跳过目标目录检查");
+        }
+    }
+
+    reporter.stage("已登记的工作区");
+    match loaded.store.list_workspaces() {
+        Ok(records) if records.is_empty() => {
+            reporter.info("还没有打开过目录。启动服务后点「打开目录」，或使用 ai-team run --dir");
+        }
+        Ok(records) => {
+            for record in records {
+                let path = Path::new(&record.path);
+                if path.is_dir() {
+                    reporter.info(&format!("{}  {}", record.id, record.path));
+                } else {
+                    reporter.warn(&format!("{}  {}（目录已不存在）", record.id, record.path));
                 }
             }
         }
         Err(err) => {
-            reporter.error(&format!("无法创建工作区目录：{err}"));
+            reporter.error(&format!("读取工作区注册表失败：{err:#}"));
             all_ok = false;
         }
     }
 
     reporter.stage("自检结论");
     if all_ok {
-        reporter.info("通过。可以执行：ai-team run --requirement \"你的需求\"");
+        reporter.info("通过。可以执行：ai-team run --dir D:\\你的项目 --requirement \"你的需求\"");
     } else {
         reporter.error("发现问题，请按上面的提示处理后重试");
     }
 
     Ok(all_ok)
+}
+
+/// 目标项目目录必须可写，否则会话文档和报告都落不下去。
+fn check_work_dir(reporter: &Reporter, dir: &Path) -> bool {
+    let shown = crate::workspace::display_path(dir);
+    if !dir.is_dir() {
+        reporter.error(&format!("目录不存在：{shown}"));
+        return false;
+    }
+    let probe = dir.join(".ai-team-write-test");
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            reporter.info(&format!("目录可写：{shown}"));
+            true
+        }
+        Err(err) => {
+            reporter.error(&format!("目录不可写：{shown}（{err}）"));
+            false
+        }
+    }
 }
 
 async fn check_agent(

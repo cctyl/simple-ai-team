@@ -7,6 +7,8 @@ const props = defineProps<{
   events: ActivityEvent[]
   files: FileEntry[]
   selectedPath: string | null
+  /** 会话数据目录与代码目录，帮助用户分清“文档在哪、代码在哪”。 */
+  workDir?: string
 }>()
 
 const emit = defineEmits<{
@@ -74,6 +76,9 @@ function size(value: number): string {
     </section>
 
     <section v-show="tab === 'files'" class="panel-body files">
+      <p v-if="workDir" class="files-hint" :title="workDir">
+        会话数据：<code>.ai-team/task-*</code>；代码在 <span class="mono">{{ workDir }}</span>
+      </p>
       <div class="file-list">
         <div v-for="[group, items] in groups" :key="group" class="file-group">
           <p class="group-name">{{ group }}</p>

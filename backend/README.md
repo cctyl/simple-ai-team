@@ -14,10 +14,12 @@ Pi 当项目经理，CodeBuddy 当开发，调度器负责传话、判状态、�
 3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy）是两个独立维度，可任意组合（Pi+Pi、CodeBuddy+CodeBuddy 都行）。会话策略跟 CLI 走：pi 用固定 `--session-id`（存在则续、不存在则建）；codebuddy 首次调用记下 `session_id`，之后 `--resume` 续聊。
 
 ```
-你 ──命令──> ai-team 调度器 ──spawn──> Pi（PM）
-                    │            └──spawn──> CodeBuddy（开发）
-                    └── 共享工作区 workspace/<task-id>/（文件即事实）
+你 ──打开目录──> ai-team 调度器 ──spawn──> Pi（PM）
+                         │            └──spawn──> CodeBuddy（开发）
+                         └── 目标项目目录（工作区）：代码在这里，会话数据在 .ai-team/task-*/（文件即事实）
 ```
+
+> **代码不在调度器的仓库里跑。** 打开哪个目录，开发就在哪个目录改代码；`backend/workspace` 只是旧布局任务的历史存放地。
 
 ## 2. 环境要求
 
@@ -35,30 +37,30 @@ cd backend
 cargo run -- doctor
 ```
 
-它会打印：两个 CLI 最终会执行的完整命令、是否能启动、模型配置、工作区是否可写。
+它会打印：两个 CLI 最终会执行的完整命令、是否能启动、模型配置、已登记的工作区是否还在。加 `--dir D:\你的项目` 可以顺带检查该目录是否可写。
 
 ## 3. 跑一次
 
 ```powershell
 cd backend
 
-# 方式一：直接给需求文本
-cargo run -- run --requirement "做一个单文件待办事项网页，支持新增/完成/删除/筛选，数据存 localStorage"
+# 方式一：直接给需求文本（--dir 指定目标项目目录，省略时用当前目录）
+cargo run -- run --dir D:\projects\my-app --requirement "做一个单文件待办事项网页，支持新增/完成/删除/筛选，数据存 localStorage"
 
 # 方式二：从文件读（推荐，长度不受限）
-cargo run -- run --requirement-file ..\workspace\my-requirement.md
+cargo run -- run --dir D:\projects\my-app --requirement-file ..\req.md
 
 # 方式三：从标准输入粘贴（Ctrl+Z 回车结束）
-cargo run -- run
+cargo run -- run --dir D:\projects\my-app
 ```
 
 跑完控制台会给出：
 
 ```
 ━━━━━━ 交付完成 ━━━━━━
-[调度器] 任务：task-20261024-104336（...）
-[调度器] 任务目录：...\workspace\task-20261024-104336
-[调度器] 代码：code/（3 个文件，12.4 KB）；打回 0 次
+[调度器] 任务：task-1-20261024-104336（...）
+[调度器] 会话数据目录：D:\projects\my-app\.ai-team\task-1-20261024-104336
+[调度器] 代码目录：D:\projects\my-app（3 个文件，12.4 KB）；打回 0 次
 [调度器] 检查报告：report/iterations/REQ-001/REVIEW-1.md
 [调度器] 交付摘要：report/iterations/REQ-001/DELIVERY.md
 [调度器] 变更记录：docs/CHANGELOG.md
@@ -67,62 +69,52 @@ cargo run -- run
 
 退出码：`0` 交付完成，`3` 已暂停（需人工介入），`1` 调度器自身错误。
 
-## 4. 任务目录长什么样
+## 4. 目录长什么样
+
+一个工作区 = 一个你打开的真实项目目录，同一个目录下的所有会话共用它：
 
 ```
-workspace/task-20261024-104336/
-├── input/REQUIREMENT.md      # 你给的原始需求（调度器写）
-├── docs/
-│   ├── CHANGELOG.md          # 已验收需求摘要（调度器追加）
-│   └── iterations/REQ-001/
-│       ├── REQUIREMENT.md    # 需求文档（PM 写）
-│       ├── ACCEPTANCE.md     # 验收标准，AC-1 起编号（PM 写）
-│       └── HANDOFF.md        # 技术建议与边界（PM 写）
-├── code/                     # 代码（开发写）
-├── changes/                  # 后续变更单（调度器写）
-│   └── CHG-001.md            # Patch/Ops 的分类、理由和执行结果
-├── report/
-│   ├── REPORT.md             # 当前 REQ 的开发工作副本（开发写，完成后归档）
-│   ├── changes/
-│   │   └── CHG-001.md        # 补丁开发报告（开发写）
-│   ├── iterations/
-│   │   ├── REQ-001/
-│   │   │   ├── REPORT.md     # REQ-001 开发报告归档（返工更新）
-│   │   │   ├── REVIEW-1.md   # 第 1 次检查报告（PM 写）
-│   │   │   ├── REVIEW-2.md   # 打回后才出现
-│   │   │   └── DELIVERY.md   # REQ-001 交付摘要（调度器写）
-│   │   └── REQ-002/
-│   │       └── ...
-├── logs/
-│   ├── docs-1.jsonl          # PM 原始事件流
-│   ├── dev-1.jsonl           # 开发原始事件流
-│   ├── fix-1.jsonl           # 打回修复事件流
-│   ├── *.prompt.md           # 每次调用实际发给模型的提示词（可复盘）
-│   ├── *.stderr.log          # 各环节 stderr
-│   ├── timeline.md           # 中文动作时间线（谁、何时、读了什么、改了什么、跑了什么）
-│   └── scheduler.log         # 调度器日志
-├── logs/task.txt             # 任务标题
-└── state.json                # 状态台账（含会话 ID、打回次数、迁移历史）
+D:\projects\my-app\                 # 工作区（目标项目目录）
+├── .ai-team/
+│   ├── .gitignore                  # `*` + `!.gitignore`，会话数据不进你的版本库
+│   └── task-1-20261024-104336/     # 一个会话的调度器数据
+│       ├── input/REQUIREMENT.md    # 你给的原始需求（调度器写）
+│       ├── docs/
+│       │   ├── CHANGELOG.md        # 已验收需求摘要（调度器追加）
+│       │   └── iterations/REQ-001/
+│       │       ├── REQUIREMENT.md  # 需求文档（PM 写）
+│       │       ├── ACCEPTANCE.md   # 验收标准，AC-1 起编号（PM 写）
+│       │       └── HANDOFF.md      # 技术建议与边界（PM 写）
+│       ├── changes/CHG-001.md      # 后续变更单（调度器写）
+│       ├── report/                 # REPORT / REVIEW-n / DELIVERY（见下）
+│       ├── logs/                   # 事件流、提示词存档、时间线、调度器日志
+│       ├── chat.jsonl
+│       └── state.json              # 状态台账（工作区、代码目录、会话 ID、打回次数、迁移历史）
+└── src/  package.json  README.md … # 项目源码：开发直接改这里
 ```
 
-新任务使用 `docs/iterations/REQ-001/`；旧任务仍然使用 `docs/`，打开时自动包装成 `REQ-001`，不搬迁原文件。下文为了简洁仍写 `docs/`，实际指向当前迭代目录。
+`report/` 结构与旧版一致：根目录 `REPORT.md` 是当前 REQ 的工作副本（完成后归档到 `report/iterations/REQ-xxx/REPORT.md`），`report/iterations/REQ-xxx/REVIEW-n.md` 是 PM 的检查报告，`DELIVERY.md` 是交付摘要，`report/changes/CHG-xxx.md` 是补丁报告。
 
-验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/iterations/REQ-001/REVIEW-*.md`（PM 的逐条判定）。
+历史任务保留旧布局 `workspaceRoot/task-<时间戳>/`，代码在该目录的 `code/` 下；调度器按目录名自动识别两种布局，旧数据零搬迁，网页左侧归到「旧会话」分组。
 
-Ops 的 git 提交由调度器执行：任务目录首次提交时自动 `git init`，只提交 `README.md`、`docs/`、`code/`、`changes/`、`report/`，禁止 push、force 和 reset；PM 自己不允许执行 shell 或 git 命令。
+验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、项目目录里的实现、`report/iterations/REQ-001/REVIEW-*.md`（PM 的逐条判定）。
+
+会话可以在网页左侧删除（软删除）：只打 `hidden` 标记，会话目录、文档和项目代码都保留。执行中的会话要先暂停才能删。
+
+Ops 的 git 提交由调度器执行：在会话数据目录里首次提交时自动 `git init`，只提交 `README.md`、`docs/`、`changes/`、`report/`，禁止 push、force 和 reset；PM 自己不允许执行 shell 或 git 命令。提交不涉及你的项目仓库。
 
 ## 5. 常用命令
 
 ```powershell
-# 列出所有任务
+# 跨工作区列出所有会话（按更新时间倒序）
 cargo run -- list
 
-# 看某个任务（省略任务 ID 则看最新的）
+# 看某个会话（省略任务 ID 则看最近更新的）
 cargo run -- show
-cargo run -- show task-20261024-104336 --tail 60
+cargo run -- show task-1-20261024-104336 --tail 60
 ```
 
-`show` 会打印状态、打回次数、两个会话 ID、产物是否齐备、最近状态迁移、时间线尾部。
+`show` 会打印状态、打回次数、两个会话 ID、会话数据目录、代码目录、产物是否齐备、最近状态迁移、时间线尾部。
 
 调试用（不对外暴露，`--help` 里看不到）：
 
@@ -166,7 +158,7 @@ npm run dev
 
 ### 界面
 
-- **左侧**：会话列表（每个会话 = 一个任务），可新建、切换、重命名；状态点表示进行中/待你操作/已暂停/已完成。
+- **左侧**：先按工作区（你打开的项目目录）分组，组内是会列表；可以折叠分组，可以重命名和删除会话。状态点表示进行中/待你操作/已暂停/已完成。「打开目录」会弹出目录浏览器，逐级点选或直接粘贴绝对路径。打开目录后该目录已有会话就选中最近的，否则直接建一个新会话。
 - **中间**：状态条（当前谁在干活、处于讨论/文档/开发/复审/验收哪一步、打回次数）+ 与 PM 的聊天窗口 + 操作按钮。
 - **右侧**：动态流水（读文件、写文件、跑命令）、文件面板（文档、代码、报告、时间线）实时预览。
 - **顶栏**：「⚙ 设置」弹层可在线修改 PM 与开发的 CLI 类型（pi / codebuddy）、模型与单次超时；模型输入框带候选下拉（点 ↻ 按需从 CLI 获取并存储在浏览器本地，也可手动输入），保存后对新任务、新阶段生效。
@@ -187,9 +179,12 @@ npm run dev
 |---|---|---|
 | GET/PUT | `/api/config` | 读取 / 保存调度设置（PM 与开发的 CLI 类型、模型、超时），保存后热加载 |
 | GET | `/api/models?cli=pi\|codebuddy` | 列出该 CLI 的可用模型（pi 走 `--list-models`，codebuddy 从 `--help` 提取），带 10 分钟缓存；`&refresh=true` 跳过缓存重新执行命令。前端不做自动拉取，由设置面板的 ↻ 按钮按需获取并存 localStorage |
-| GET | `/api/tasks` | 会话列表 |
-| POST | `/api/tasks` | 新建会话 |
-| PATCH | `/api/tasks/{id}` | 重命名 |
+| GET/POST | `/api/workspaces` | 工作区列表（含旧布局分组）/ 打开一个目录（校验存在且可写，同一目录只登记一次） |
+| DELETE | `/api/workspaces/{id}` | 关闭工作区（只删注册记录，还有会话时返回 409） |
+| GET | `/api/browse?path=` | 目录浏览：子目录、面包屑、盘符；只返回目录名 |
+| GET | `/api/tasks` | 会话列表（不含已软删除的） |
+| POST | `/api/tasks` | 在指定 `workspaceId` 下新建会话 |
+| GET/PATCH/DELETE | `/api/tasks/{id}` | 会话详情 / 重命名 / 软删除（执行中返回 409） |
 | POST | `/api/tasks/{id}/iterations` | 已交付后手动开启下一需求，新建 `REQ-002` |
 | POST | `/api/tasks/{id}/change/confirm` | 按变更单类型执行：补丁、Ops 或新建 REQ |
 | DELETE | `/api/tasks/{id}/change` | 忽略当前变更单 |
@@ -239,7 +234,7 @@ npm run dev
 
 | 字段 | 作用 |
 |---|---|
-| `workspaceRoot` | 任务根目录，相对配置文件所在目录解析 |
+| `workspaceRoot` | **旧布局**任务根目录（`workspaceRoot/task-*`），相对配置文件所在目录解析；新会话的数据写在目标目录的 `.ai-team/` 下，不受它影响 |
 | `pm.cli` / `dev.cli` | CLI 类型：`pi` 或 `codebuddy`。省略时从 `command` 首参数推断，再兜底角色默认值（PM=pi、开发=codebuddy）。四种组合都支持，会话策略跟 CLI 走 |
 | `pm.command` / `dev.command` | 启动命令，可写字符串（`"pi"`）或数组（`["node", "C:/.../bin/codebuddy"]`）；`null` 表示自动探测 |
 | `timeoutMinutes` | 单次调用超时，超时杀进程树并暂停（设置库里没有该角色时生效） |
@@ -290,8 +285,11 @@ codebuddy --version   # 应输出具体版本号
 **Q：任务停在「已暂停」怎么办？**
 命令行任务修掉原因后重新 `run` 一次；Web 会话可以在暂停状态继续和 PM 沟通，或重新生成文档。`state.json` 里保留了完整迁移历史，便于排查。
 
-**Q：为什么开发把文件写到 `test/` 而不是 `code/`？**
-这是 agent 的自由发挥。提示词已要求代码放 `code/`，但无法强制；PM 检查时会对照 `code/` 判定。后续版本会加目录约束校验。
+**Q：代码到底写在哪？会不会污染调度器自己的仓库？**
+不会。开发的工作目录就是你打开的那个项目目录，代码改在那里；调度器的文档、报告、日志收在同目录的 `.ai-team/` 里，并有 `.gitignore` 保证不进你的版本库。`backend/workspace` 只放旧布局的历史会话。
+
+**Q：能不能同时跑多个目录的会话？**
+会话之间互相独立，但同一时间只允许一个长操作占用某个会话（每个会话一把锁）。不同会话可以并行触发，进度各自推送。
 
 ## 9. 端口与进程安全约定
 
@@ -310,5 +308,7 @@ codebuddy --version   # 应输出具体版本号
 - PM 的「只读审查」目前靠提示词约束，没有强制工具白名单（Pi 的工具过滤策略需按版本适配）。
 - 不做断点续跑、不做多任务并行；同一时刻只跑一个任务。
 - 暂不做 HTML 原型环节。
-- Web 界面不提供逐字流式输出，聊天回复一次性返回；验收仍以 `docs/ACCEPTANCE.md` 和 `code/` 为准。
+- Web 界面不提供逐字流式输出，聊天回复一次性返回；验收仍以 `docs/ACCEPTANCE.md` 和项目目录里的实现为准。
+- 删除会话是软删除，界面上没有“恢复已删除会话”的入口（文件还在 `.ai-team/` 下，手工把 `state.json` 的 `hidden` 改回 `false` 即可恢复）。
+- 目录浏览接口会列出本机目录结构（只给目录名），因此服务仍只绑 `127.0.0.1`，不要对局域网开放。
 - Windows 控制台若出现中文乱码，先执行 `chcp 65001`（文件内容本身始终是 UTF-8）。

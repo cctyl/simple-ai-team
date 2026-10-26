@@ -4,8 +4,9 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
+use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
 use crate::timeline::EventBus;
-use crate::workspace::{AcceptanceItem, FileEntry, TaskWorkspace};
+use crate::workspace::{self, AcceptanceItem, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -32,7 +33,10 @@ use tower_http::{
 pub struct AppState {
     /// 运行时配置。设置面板保存后热加载；执行中的操作持快照，不受影响。
     cfg: std::sync::RwLock<LoadedConfig>,
+    /// 旧布局任务根目录（历史会话仍在 `root/task-*`）。
     root: PathBuf,
+    /// 工作区注册表（SQLite），保存用户打开过的项目目录。
+    store: SettingsStore,
     bus: Arc<EventBus>,
     locks: Locks,
     chat_locks: Locks,
@@ -96,6 +100,19 @@ impl AppState {
             .lock()
             .expect("暂停信号锁不应中毒")
             .remove(id);
+    }
+
+    /// 是否有 agent 正在为这个会话执行（注册过暂停信号）。
+    fn is_executing(&self, id: &str) -> bool {
+        self.pause_signals
+            .lock()
+            .map(|signals| signals.contains_key(id))
+            .unwrap_or(false)
+    }
+
+    /// 扫描范围：已登记工作区 + 旧布局根目录。
+    fn scopes(&self) -> Vec<workspace::WorkspaceScope> {
+        workspace::workspace_scopes(&self.store, &self.root)
     }
 }
 
@@ -177,6 +194,12 @@ struct TaskDto {
     max_reject_count: u32,
     pm_session_id: String,
     dev_session_id: Option<String>,
+    /// 会话所属工作区；旧会话固定为 `legacy`。
+    workspace_id: String,
+    /// 代码所在的目标目录。
+    work_dir: String,
+    /// 软删除：文件仍在磁盘上，只是不再出现在会话列表。
+    hidden: bool,
     project_id: String,
     iteration_id: Option<String>,
     iterations: Vec<crate::state::Iteration>,
@@ -212,6 +235,12 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         max_reject_count: state.max_reject_count,
         pm_session_id: state.pm_session_id.clone(),
         dev_session_id: state.dev_session_id.clone(),
+        workspace_id: state
+            .workspace_id
+            .clone()
+            .unwrap_or_else(|| workspace::LEGACY_WORKSPACE_ID.to_string()),
+        work_dir: ws.code_display(),
+        hidden: state.hidden,
         project_id: state.project.id.clone(),
         iteration_id: state
             .active_iteration()
@@ -235,7 +264,8 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
 }
 
 fn open_ws(app: &AppState, id: &str) -> Result<TaskWorkspace, ApiError> {
-    TaskWorkspace::open(&app.root, id).map_err(|_| ApiError::not_found(format!("任务不存在：{id}")))
+    workspace::find_task(&app.store, &app.root, id)
+        .ok_or_else(|| ApiError::not_found(format!("任务不存在：{id}")))
 }
 
 fn load_state(ws: &TaskWorkspace) -> Result<TaskState, ApiError> {
@@ -259,20 +289,328 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto>>, ApiError> {
-    let tasks = TaskWorkspace::list(&app.root).map_err(ApiError::internal)?;
     let mut items = Vec::new();
-    for ws in tasks {
-        if let Ok(state) = TaskState::load(&ws.state_path()) {
+    for scope in app.scopes() {
+        for ws in TaskWorkspace::list(&scope.meta).unwrap_or_default() {
+            let Ok(state) = TaskState::load(&ws.state_path()) else {
+                continue;
+            };
+            // 软删除的会话不再列出，但文件、日志都还在磁盘上。
+            if state.hidden {
+                continue;
+            }
             items.push(task_dto(&state, &ws));
         }
+    }
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(Json(items))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDto {
+    id: String,
+    name: String,
+    /// 目标项目目录（旧布局下是任务根目录）。
+    path: String,
+    /// 目录是否还存在；不存在时会话仍可查看，但不能继续跑。
+    exists: bool,
+    legacy: bool,
+    session_count: usize,
+    last_opened_at: Option<String>,
+}
+
+/// `GET /api/workspaces`：左侧分组用的工作区列表（含旧布局分组）。
+async fn list_workspaces(
+    State(app): State<Arc<AppState>>,
+) -> Result<Json<Vec<WorkspaceDto>>, ApiError> {
+    let records: HashMap<String, WorkspaceRecord> = app
+        .store
+        .list_workspaces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| (record.id.clone(), record))
+        .collect();
+
+    let mut items = Vec::new();
+    for scope in app.scopes() {
+        let mut session_count = 0;
+        for ws in TaskWorkspace::list(&scope.meta).unwrap_or_default() {
+            if let Ok(state) = TaskState::load(&ws.state_path()) {
+                if !state.hidden {
+                    session_count += 1;
+                }
+            }
+        }
+        // 旧布局没有任务时不显示这个分组，避免占用侧栏。
+        if scope.legacy && session_count == 0 {
+            continue;
+        }
+        let exists = scope.path.is_dir();
+        let record = records.get(&scope.workspace_id);
+        items.push(WorkspaceDto {
+            id: scope.workspace_id.clone(),
+            name: scope.display(),
+            path: workspace::display_path(&scope.path),
+            exists,
+            legacy: scope.legacy,
+            session_count,
+            last_opened_at: record.map(|record| record.last_opened_at.clone()),
+        });
     }
     Ok(Json(items))
 }
 
 #[derive(Debug, Deserialize)]
+struct OpenWorkspace {
+    path: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /api/workspaces`：打开一个目录作为工作区。目录只登记一次。
+async fn open_workspace(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<OpenWorkspace>,
+) -> Result<Json<WorkspaceDto>, ApiError> {
+    let dir = workspace::canonical_dir(&req.path)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let meta = workspace::meta_base(&dir);
+    std::fs::create_dir_all(&meta)
+        .map_err(|err| ApiError::bad_request(format!("无法创建 {}：{err}", meta.display())))?;
+    // 真正写一次探针：只读目录要在打开时就拒绝，而不是等创建会话再失败。
+    let probe = meta.join(".write-test");
+    std::fs::write(&probe, b"ok")
+        .map_err(|err| ApiError::bad_request(format!("目录不可写：{err}")))?;
+    let _ = std::fs::remove_file(&probe);
+
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_workspace_name(&dir));
+    let record = app
+        .store
+        .upsert_workspace(&workspace::display_path(&dir), &name)
+        .map_err(|err| ApiError::internal(format!("登记工作区失败：{err:#}")))?;
+
+    let session_count = TaskWorkspace::list(&meta)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ws| {
+            TaskState::load(&ws.state_path())
+                .map(|state| !state.hidden)
+                .unwrap_or(false)
+        })
+        .count();
+    Ok(Json(WorkspaceDto {
+        id: record.id,
+        name: record.name,
+        path: workspace::display_path(&dir),
+        exists: true,
+        legacy: false,
+        session_count,
+        last_opened_at: Some(record.last_opened_at),
+    }))
+}
+
+/// `DELETE /api/workspaces/{id}`：只移除注册表记录，会话与目录都不动。
+async fn remove_workspace(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if id == workspace::LEGACY_WORKSPACE_ID {
+        return Err(ApiError::bad_request("旧布局分组不能移除"));
+    }
+    let record = app
+        .store
+        .find_workspace(&id)
+        .map_err(|err| ApiError::internal(format!("读取工作区失败：{err:#}")))?
+        .ok_or_else(|| ApiError::not_found(format!("工作区不存在：{id}")))?;
+    let meta = workspace::meta_base(std::path::Path::new(&record.path));
+    let visible = TaskWorkspace::list(&meta)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ws| {
+            TaskState::load(&ws.state_path())
+                .map(|state| !state.hidden)
+                .unwrap_or(false)
+        })
+        .count();
+    if visible > 0 {
+        return Err(ApiError::conflict(format!(
+            "该工作区下还有 {visible} 个会话，先删除会话再关闭工作区"
+        )));
+    }
+    app.store
+        .remove_workspace(&id)
+        .map_err(|err| ApiError::internal(format!("移除工作区失败：{err:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn default_workspace_name(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| workspace::display_path(dir))
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Breadcrumb {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirEntryDto {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseDto {
+    path: String,
+    parent: Option<String>,
+    breadcrumb: Vec<Breadcrumb>,
+    entries: Vec<DirEntryDto>,
+    drives: Vec<String>,
+    /// 该目录下是否已经存在 `.ai-team`（前端可提示“已有 N 个会话”）。
+    has_meta: bool,
+}
+
+/// `GET /api/browse?path=`：只列子目录，不返回文件内容。
+async fn browse_dir(
+    State(_app): State<Arc<AppState>>,
+    Query(query): Query<BrowseQuery>,
+) -> Result<Json<BrowseDto>, ApiError> {
+    let raw = query.path.unwrap_or_default();
+    let raw = raw.trim();
+    let start = if raw.is_empty() {
+        home_dir().ok_or_else(|| ApiError::bad_request("请填写要浏览的目录路径"))?
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+
+    let dir = if start.is_absolute() {
+        std::fs::canonicalize(&start)
+            .map_err(|_| ApiError::not_found(format!("目录不存在：{}", start.display())))?
+    } else {
+        return Err(ApiError::bad_request("请填写绝对路径"));
+    };
+    if !dir.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "不是目录：{}",
+            dir.display()
+        )));
+    }
+
+    let mut entries = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || is_noise_dir(&name) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            entries.push(DirEntryDto {
+                path: workspace::display_path(&entry.path()),
+                name,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.truncate(500);
+
+    let mut breadcrumb = Vec::new();
+    for ancestor in dir.ancestors() {
+        // 盘符根（`C:/`）没有 file_name，直接用去掉尾斜杠的绝对路径当名字。
+        let name = ancestor
+            .file_name()
+            .map(|part| part.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                workspace::display_path(ancestor)
+                    .trim_end_matches('/')
+                    .to_string()
+            });
+        breadcrumb.push(Breadcrumb {
+            name,
+            path: workspace::display_path(ancestor),
+        });
+    }
+    breadcrumb.reverse();
+
+    Ok(Json(BrowseDto {
+        path: workspace::display_path(&dir),
+        parent: dir
+            .parent()
+            .map(|parent| workspace::display_path(parent))
+            .filter(|parent| !parent.is_empty()),
+        breadcrumb,
+        entries,
+        drives: available_drives(),
+        has_meta: dir.join(workspace::META_DIR).is_dir(),
+    }))
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir())
+}
+
+fn is_noise_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "$RECYCLE.BIN"
+            | "System Volume Information"
+            | "__pycache__"
+            | ".git"
+    )
+}
+
+/// 盘符列表（Windows）。只有浏览接口用，用来在弹窗里切换磁盘。
+fn available_drives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        ('A'..='Z')
+            .filter_map(|letter| {
+                let root = format!("{letter}:\\");
+                std::path::Path::new(&root).is_dir().then_some(root)
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreateTask {
     #[serde(default)]
     title: Option<String>,
+    /// 会话所属工作区（用户先「打开目录」，再在这个目录下建会话）。
+    #[serde(default)]
+    workspace_id: Option<String>,
     /// 客户端为一次点击生成的幂等键：重复提交（双击、自动重试）只建一个会话。
     #[serde(default)]
     request_id: Option<String>,
@@ -293,18 +631,44 @@ async fn create_task(
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .map(str::to_string);
+    let workspace_id = req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::bad_request("请先打开一个工作目录，再新建会话"))?;
+    if workspace_id == workspace::LEGACY_WORKSPACE_ID {
+        return Err(ApiError::bad_request(
+            "旧布局分组只能查看历史会话，不能新建；请先打开一个目录",
+        ));
+    }
+    let record = app
+        .store
+        .find_workspace(&workspace_id)
+        .map_err(|err| ApiError::internal(format!("读取工作区失败：{err:#}")))?
+        .ok_or_else(|| ApiError::not_found(format!("工作区不存在：{workspace_id}")))?;
+    let work_dir = std::path::PathBuf::from(&record.path);
+    if !work_dir.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "工作目录不存在：{}",
+            record.path
+        )));
+    }
 
     // 建会话整体串行：并发请求排队进来，后到者要么命中幂等键，要么拿到下一个目录编号。
     let _gate = app.create_gate.lock().await;
     if let Some(key) = request_id.as_deref() {
         if let Some(task_id) = app.cached_create(key) {
-            let ws = TaskWorkspace::open(&app.root, &task_id).map_err(ApiError::internal)?;
+            let ws = open_ws(&app, &task_id)?;
             let state = load_state(&ws)?;
             return Ok(Json(task_dto(&state, &ws)));
         }
     }
 
-    let ws = TaskWorkspace::create(&app.root, Some(&title)).map_err(ApiError::internal)?;
+    let seq = workspace_seq(&record.id);
+    let ws = TaskWorkspace::create_in(&work_dir, seq, Some(&record.id), Some(&title))
+        .map_err(ApiError::internal)?;
     std::fs::write(ws.chat_path(), "").map_err(ApiError::internal)?;
     let runner = Runner::start_session(&app.cfg(), ws.clone(), &title, Some(app.bus.clone()))
         .map_err(ApiError::internal)?;
@@ -312,6 +676,37 @@ async fn create_task(
         app.remember_create(key, &ws.task_id);
     }
     Ok(Json(task_dto(&runner.state, &ws)))
+}
+
+/// `DELETE /api/tasks/{id}`：软删除。任务目录与项目文件一律保留。
+async fn delete_task(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let mut state = load_state(&ws)?;
+    if state.hidden {
+        return Ok(Json(task_dto(&state, &ws)));
+    }
+    if state.status.is_busy() || app.is_executing(&id) {
+        return Err(ApiError::conflict(
+            "会话正在执行，请先暂停并等它停下来再删除",
+        ));
+    }
+    // 占锁做一次互斥检查，避免删到一半被别的操作拉起执行。
+    let guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("会话正在执行，请稍候"))?;
+
+    state.set_hidden(true);
+    state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    let _ = chat::append(
+        &ws.chat_path(),
+        &ChatMessage::new("event", "会话已从列表删除（文件仍保留在 .ai-team 下）"),
+    );
+    drop(guard);
+    Ok(Json(task_dto(&state, &ws)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1215,12 +1610,16 @@ fn default_static_dir(cfg: &LoadedConfig) -> Option<PathBuf> {
 
 /// 后端重启时，原来的后台 agent 已不存在；把仍标记为执行中的任务安全转为暂停。
 fn pause_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
-    let workspaces = TaskWorkspace::list(root).unwrap_or_default();
+    let mut workspaces = Vec::new();
+    for scope in workspace::workspace_scopes(&cfg.store, root) {
+        workspaces.extend(TaskWorkspace::list(&scope.meta).unwrap_or_default());
+    }
     for ws in workspaces {
         let Ok(state) = TaskState::load(&ws.state_path()) else {
             continue;
         };
-        if !state.status.is_busy() {
+        // 软删除的会话不再有人操作，也不需要恢复提示。
+        if !state.status.is_busy() || state.hidden {
             continue;
         }
         match Runner::open(cfg, ws, None) {
@@ -1258,6 +1657,7 @@ pub async fn serve(
     let app_state = Arc::new(AppState {
         cfg: std::sync::RwLock::new(cfg.clone()),
         root: root.clone(),
+        store: cfg.store.clone(),
         bus: EventBus::new(),
         locks: Locks::default(),
         chat_locks: Locks::default(),
@@ -1270,8 +1670,14 @@ pub async fn serve(
         .route("/health", get(health))
         .route("/config", get(get_config).put(put_config))
         .route("/models", get(list_models))
+        .route("/workspaces", get(list_workspaces).post(open_workspace))
+        .route("/workspaces/{id}", delete(remove_workspace))
+        .route("/browse", get(browse_dir))
         .route("/tasks", get(list_tasks).post(create_task))
-        .route("/tasks/{id}", get(get_task).patch(rename_task))
+        .route(
+            "/tasks/{id}",
+            get(get_task).patch(rename_task).delete(delete_task),
+        )
         .route("/tasks/{id}/iterations", post(create_iteration))
         .route("/tasks/{id}/change", delete(dismiss_change))
         .route("/tasks/{id}/change/confirm", post(confirm_change))

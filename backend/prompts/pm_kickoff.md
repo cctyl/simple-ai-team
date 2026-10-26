@@ -5,9 +5,14 @@
 - 需求编号：{{REQ_ID}}
 - 标题：{{TITLE}}
 - 类型：{{KIND}}
-- 用户需求原文（已由调度器写入 `input/REQUIREMENT.md`）：
+- 用户需求原文（已由调度器写入 `{{TASK_DIR}}/input/REQUIREMENT.md`）：
 
 {{REQUIREMENT}}
+
+# 工作目录
+
+- 项目目录（开发改代码的地方）：{{WORK_DIR}}
+- 会话数据目录（文档在这里）：{{TASK_DIR}}
 
 # 最近对话（仅作背景）
 

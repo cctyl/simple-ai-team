@@ -353,6 +353,17 @@ pub struct TaskState {
     /// 补丁/Ops 的当前子阶段：patchDocs / patchDev / ops。
     #[serde(default)]
     pub change_phase: Option<String>,
+    /// 会话所属工作区 ID（新布局为 `ws-N`）。旧会话没有该字段，前端归入「旧会话」分组。
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// 代码所在的目标目录（用户打开的项目目录）。旧会话为空，代码在 `root/code`。
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    /// 软删除标记：任务目录保留在磁盘上，只从会话列表里隐藏。
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub hidden_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -398,9 +409,27 @@ impl TaskState {
             action_seq: 0,
             change_return_status: None,
             change_phase: None,
+            workspace_id: None,
+            work_dir: None,
+            hidden: false,
+            hidden_at: None,
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+
+    /// 绑定工作区与目标目录（新建会话时由工作区布局写入）。
+    pub fn set_workspace(&mut self, workspace_id: Option<&str>, work_dir: Option<&str>) {
+        self.workspace_id = workspace_id.map(str::to_string);
+        self.work_dir = work_dir.map(str::to_string);
+        self.updated_at = timestamp();
+    }
+
+    /// 软删除 / 恢复：只改台账标记，不动磁盘文件与状态机。
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        self.hidden_at = hidden.then(timestamp);
+        self.updated_at = timestamp();
     }
 
     /// 生成下一张变更单编号，并递增序号。

@@ -7,17 +7,17 @@ use std::path::PathBuf;
 #[command(
     name = "ai-team",
     version,
-    about = "AI 团队调度器（第一期）：PM(Pi) 与开发(CodeBuddy) 的自动闭环",
+    about = "AI 团队调度器：PM(Pi) 与开发(CodeBuddy) 的自动闭环",
     long_about = "命令行一条命令跑完：需求 -> PM 产出文档 -> 开发实现 -> PM 检查 -> 打回修复 -> 交付。\n\
-                  也可以 ai-team serve 启动 Web 界面，在浏览器里聊天、确认文档、查看进度与验收。\n\
-                  所有产物落在 workspace/<task-id>/。"
+                  也可以 ai-team serve 启动 Web 界面，在浏览器里打开目录、聊天、确认文档与验收。\n\
+                  会话数据落在目标项目的 .ai-team/ 下，代码直接写在该项目目录里。"
 )]
 pub struct Cli {
     /// 配置文件路径（默认为当前目录下的 config.json）
     #[arg(long, global = true, default_value = "config.json")]
     pub config: PathBuf,
 
-    /// 覆盖工作区根目录（默认取配置里的 workspaceRoot）
+    /// 覆盖旧布局任务根目录（默认取配置里的 workspaceRoot）
     #[arg(long, global = true)]
     pub workspace: Option<PathBuf>,
 
@@ -30,13 +30,20 @@ pub enum Command {
     /// 自动跑完一次交付闭环（无人值守）
     Run(RunArgs),
     /// 环境自检：探测 pi / codebuddy、模型配置、目录可写（不消耗模型额度）
-    Doctor,
-    /// 列出历史任务
+    Doctor(DoctorArgs),
+    /// 列出历史任务（按工作区分组）
     List,
     /// 查看某个任务的状态与产物
     Show(ShowArgs),
     /// 启动 Web 服务（REST + SSE + 静态页面）
     Serve(ServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// 顺带检查这个目录能否作为工作目录（默认为当前目录之外的旧布局根）
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -64,6 +71,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub title: Option<String>,
 
+    /// 目标项目目录（代码写在这里，会话数据落在其中的 .ai-team/）；默认为当前目录
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
     /// 覆盖配置里的打回上限
     #[arg(long)]
     pub max_reject: Option<u32>,
@@ -76,7 +87,7 @@ pub struct RunArgs {
 
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// 任务 ID（workspace 下的目录名）；省略时取最近修改的任务
+    /// 任务 ID（元数据目录名）；省略时取最近更新的任务
     pub task: Option<String>,
 
     /// 时间线显示的尾部行数

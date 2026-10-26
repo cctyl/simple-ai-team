@@ -14,7 +14,28 @@ pub const DB_DIR: &str = "data";
 /// 设置库默认文件名。
 pub const DB_FILE: &str = "ai-team.db";
 /// 当前 schema 版本，写在 SQLite 的 `user_version` 里，升版时按序号递增做迁移。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// 工作区 ID 前缀：`ws-1`、`ws-2`，会话 ID 里也会带上这个序号。
+pub const WORKSPACE_ID_PREFIX: &str = "ws-";
+
+/// 工作区注册表的一行：一个真实的项目目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    /// `canonicalize` 之后的绝对路径。
+    pub path: String,
+    pub created_at: String,
+    pub last_opened_at: String,
+}
+
+/// 从工作区 ID 解析序号（`ws-3` → 3），用于生成不会跨工作区重名的会话目录。
+pub fn workspace_seq(id: &str) -> u32 {
+    id.strip_prefix(WORKSPACE_ID_PREFIX)
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .unwrap_or(1)
+}
 
 /// 默认设置库路径：`<配置文件目录>/data/ai-team.db`。
 pub fn default_db_path(base_dir: &Path) -> PathBuf {
@@ -113,6 +134,102 @@ impl SettingsStore {
         tx.commit()?;
         Ok(())
     }
+
+    /// 已打开过的工作区，最近打开的排在前面。
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        let conn = self.connect()?;
+        read_workspaces(&conn)
+    }
+
+    /// 按 ID 取一个工作区。
+    pub fn find_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
+        Ok(self
+            .list_workspaces()?
+            .into_iter()
+            .find(|record| record.id == id))
+    }
+
+    /// 登记一个目录；已存在时只刷新名称与最近打开时间，不会重复建行。
+    ///
+    /// 路径比较在 Windows 上大小写不敏感，避免同一目录被登记成两个工作区。
+    pub fn upsert_workspace(&self, path: &str, name: &str) -> Result<WorkspaceRecord> {
+        let mut conn = self.connect()?;
+        let now = crate::state::timestamp();
+        if let Some(existing) = read_workspaces(&conn)?.into_iter().find(|record| {
+            record.path.replace('\\', "/").to_lowercase() == path.replace('\\', "/").to_lowercase()
+        }) {
+            conn.execute(
+                "UPDATE workspaces SET name = ?1, last_opened_at = ?2 WHERE id = ?3",
+                params![name, now, existing.id],
+            )?;
+            return Ok(WorkspaceRecord {
+                name: name.to_string(),
+                last_opened_at: now,
+                ..existing
+            });
+        }
+
+        let tx = conn.transaction()?;
+        // 序号只增不减：删除工作区后复用旧序号会让会话目录前缀撞车。
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) + 1 FROM workspaces",
+            [],
+            |row| row.get(0),
+        )?;
+        let id = format!("{WORKSPACE_ID_PREFIX}{next}");
+        tx.execute(
+            "INSERT INTO workspaces (id, name, path, created_at, last_opened_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, path, now, now],
+        )?;
+        tx.commit()?;
+        Ok(WorkspaceRecord {
+            id,
+            name: name.to_string(),
+            path: path.to_string(),
+            created_at: now.clone(),
+            last_opened_at: now,
+        })
+    }
+
+    /// 按路径查工作区（Windows 下忽略大小写）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn find_workspace_by_path(&self, path: &str) -> Result<Option<WorkspaceRecord>> {
+        let conn = self.connect()?;
+        let target = path.replace('\\', "/").to_lowercase();
+        Ok(read_workspaces(&conn)?
+            .into_iter()
+            .find(|record| record.path.replace('\\', "/").to_lowercase() == target))
+    }
+
+    /// 只移除注册表里的记录；目录和会话文件都不动。
+    pub fn remove_workspace(&self, id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let affected = conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+}
+
+/// 读工作区表（连接由调用方管理，便于在同一个事务/连接里复用）。
+fn read_workspaces(conn: &Connection) -> Result<Vec<WorkspaceRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, path, created_at, last_opened_at
+         FROM workspaces ORDER BY last_opened_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(WorkspaceRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            path: row.get(2)?,
+            created_at: row.get(3)?,
+            last_opened_at: row.get(4)?,
+        })
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row?);
+    }
+    Ok(items)
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -125,6 +242,18 @@ fn migrate(conn: &Connection) -> Result<()> {
                  model           TEXT,
                  timeout_minutes INTEGER,
                  updated_at      TEXT NOT NULL
+             );",
+        )?;
+    }
+    if version < 2 {
+        // 工作区注册表：用户打开过的项目目录，一个目录一行。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS workspaces (
+                 id             TEXT PRIMARY KEY NOT NULL,
+                 name           TEXT NOT NULL,
+                 path           TEXT NOT NULL UNIQUE,
+                 created_at     TEXT NOT NULL,
+                 last_opened_at TEXT NOT NULL
              );",
         )?;
     }
@@ -157,6 +286,46 @@ mod tests {
     fn empty_store_loads_nothing() {
         let store = temp_store("empty");
         assert!(store.load_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn workspaces_upsert_by_path_and_remove() {
+        let store = temp_store("workspaces");
+        assert!(store.list_workspaces().unwrap().is_empty());
+
+        let first = store
+            .upsert_workspace("D:/projects/app", "app")
+            .unwrap();
+        assert_eq!(first.id, "ws-1");
+        let second = store
+            .upsert_workspace("D:/projects/other", "other")
+            .unwrap();
+        assert_eq!(second.id, "ws-2");
+
+        // 同一路径再次打开：只更新记录，不新增行（Windows 路径忽略大小写）。
+        let again = store
+            .upsert_workspace("d:/projects/app", "app renamed")
+            .unwrap();
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.name, "app renamed");
+        assert_eq!(store.list_workspaces().unwrap().len(), 2);
+
+        assert_eq!(
+            store
+                .find_workspace_by_path("D:\\projects\\app")
+                .unwrap()
+                .map(|record| record.id),
+            Some("ws-1".to_string())
+        );
+        assert_eq!(workspace_seq("ws-1"), 1);
+        assert_eq!(workspace_seq("ws-12"), 12);
+        assert_eq!(workspace_seq("legacy"), 1);
+
+        assert!(store.remove_workspace("ws-1").unwrap());
+        assert!(store.find_workspace("ws-1").unwrap().is_none());
+        // 序号只增不减：删掉 ws-1 后新建仍然是 ws-3。
+        let third = store.upsert_workspace("D:/projects/third", "third").unwrap();
+        assert_eq!(third.id, "ws-3");
     }
 
     #[test]

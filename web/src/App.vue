@@ -7,6 +7,7 @@ import {
   type ChatMessage,
   type FileEntry,
   type Task,
+  type Workspace,
 } from './api'
 import SessionSidebar from './components/SessionSidebar.vue'
 import StatusBar from './components/StatusBar.vue'
@@ -15,6 +16,7 @@ import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
 import FilePreviewModal from './components/FilePreviewModal.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
+import WorkspacePicker from './components/WorkspacePicker.vue'
 
 interface RejectModal {
   text: string
@@ -31,6 +33,7 @@ interface NewRequirementModal {
 }
 
 const tasks = ref<Task[]>([])
+const workspaces = ref<Workspace[]>([])
 const currentId = ref<string | null>(null)
 const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
@@ -50,6 +53,9 @@ const canGenerateDocs = computed(() => {
 })
 const loadingTasks = ref(true)
 const creating = ref(false)
+/** 正在哪个工作区下建会话（按钮文案用）。 */
+const creatingIn = ref<string | null>(null)
+const showPicker = ref(false)
 const sending = ref(false)
 const pendingMessage = ref('')
 const toast = ref('')
@@ -64,6 +70,17 @@ let refreshTimer: number | undefined
 let toastTimer: number | undefined
 
 const panelVisible = computed(() => showPanel.value && Boolean(current.value))
+
+/** 当前会话所属工作区，用于顶栏徽标。 */
+const currentWorkspace = computed<Workspace | null>(() => {
+  const id = current.value?.workspaceId
+  if (!id) return null
+  return workspaces.value.find((workspace) => workspace.id === id) ?? null
+})
+
+const currentWorkspacePath = computed(
+  () => currentWorkspace.value?.path ?? current.value?.workDir ?? '',
+)
 
 function notify(text: string) {
   toast.value = text
@@ -115,6 +132,14 @@ async function loadTasks() {
     notify((error as Error).message)
   } finally {
     loadingTasks.value = false
+  }
+}
+
+async function loadWorkspaces() {
+  try {
+    workspaces.value = await api.listWorkspaces()
+  } catch (error) {
+    notify((error as Error).message)
   }
 }
 
@@ -210,20 +235,75 @@ function newRequestId(): string {
   return uuid ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
-async function createTask() {
+async function createTask(workspaceId: string) {
   // 建会话期间锁住入口：点击无响应时再点一次不会变成两个会话。
   if (creating.value) return
   creating.value = true
+  creatingIn.value = workspaceId
   try {
-    const task = await api.createTask(undefined, newRequestId())
+    const task = await api.createTask(workspaceId, undefined, newRequestId())
     if (!tasks.value.some((item) => item.id === task.id)) tasks.value.unshift(task)
-    notify('会话已创建')
+    notify('会话已创建，先和 PM 聊需求')
+    await loadWorkspaces()
     await selectTask(task.id)
   } catch (error) {
     notify((error as Error).message)
   } finally {
     creating.value = false
+    creatingIn.value = null
   }
+}
+
+async function deleteTask(id: string) {
+  const task = tasks.value.find((item) => item.id === id)
+  if (!task) return
+  if (task.busy) {
+    notify('会话正在执行，先暂停再删除')
+    return
+  }
+  const ok = window.confirm(
+    `从列表删除「${task.title}」？\n\n只移除会话记录：.ai-team 下的文档、报告和项目里的代码都不会被删除。`,
+  )
+  if (!ok) return
+  try {
+    await api.deleteTask(id)
+    const index = tasks.value.findIndex((item) => item.id === id)
+    if (index >= 0) tasks.value.splice(index, 1)
+    if (currentId.value === id) {
+      closeStream()
+      current.value = null
+      currentId.value = null
+      messages.value = []
+      events.value = []
+      files.value = []
+      selectedPath.value = null
+      fileContent.value = ''
+      const next = tasks.value[index] ?? tasks.value[index - 1] ?? tasks.value[0]
+      if (next) await selectTask(next.id)
+    }
+    await loadWorkspaces()
+    notify('会话已从列表删除，文件仍保留在 .ai-team 下')
+  } catch (error) {
+    notify((error as Error).message)
+  }
+}
+
+/** 打开目录后：已有会话就选最近的，否则直接开一个新会话。 */
+async function onWorkspaceOpened(workspace: Workspace) {
+  showPicker.value = false
+  if (!workspaces.value.some((item) => item.id === workspace.id)) {
+    workspaces.value.unshift(workspace)
+  }
+  await loadWorkspaces()
+  await loadTasks()
+  const existing = tasks.value.find((task) => task.workspaceId === workspace.id)
+  if (existing) {
+    notify(`已打开 ${workspace.path}`)
+    await selectTask(existing.id)
+    return
+  }
+  notify(`已打开 ${workspace.path}`)
+  await createTask(workspace.id)
 }
 
 async function renameTask(id: string, title: string) {
@@ -541,7 +621,7 @@ watch(
 )
 
 onMounted(async () => {
-  await loadTasks()
+  await Promise.all([loadTasks(), loadWorkspaces()])
   const first = tasks.value.find((task) => task.status !== 'accepted') ?? tasks.value[0]
   if (first) await selectTask(first.id)
 })
@@ -556,13 +636,17 @@ onUnmounted(() => {
 <template>
   <div class="layout">
     <SessionSidebar
+      :workspaces="workspaces"
       :tasks="tasks"
       :current-id="currentId"
       :loading="loadingTasks"
       :creating="creating"
+      :creating-in="creatingIn"
       @select="selectTask"
       @create="createTask"
       @rename="renameTask"
+      @delete="deleteTask"
+      @open-dir="showPicker = true"
     />
 
     <main class="main">
@@ -570,7 +654,21 @@ onUnmounted(() => {
         <div class="title-block">
           <h2>{{ current?.title || 'AI Team 调度台' }}</h2>
           <p class="sub">
-            {{ current ? current.id : '选择左侧会话，或新建一个开始聊需求' }}
+            <template v-if="current">
+              <span class="task-id">{{ current.id }}</span>
+              <button
+                type="button"
+                class="ws-badge"
+                :title="currentWorkspacePath"
+                @click="showPicker = true"
+              >
+                {{ currentWorkspace?.name || (current.workspaceId === 'legacy' ? '旧会话' : '工作区') }}
+              </button>
+              <span class="ws-path-inline" :title="currentWorkspacePath">
+                {{ currentWorkspacePath }}
+              </span>
+            </template>
+            <template v-else>点左侧「打开目录」，选一个项目目录开始</template>
           </p>
         </div>
         <div class="top-actions">
@@ -627,6 +725,7 @@ onUnmounted(() => {
       :events="events"
       :files="files"
       :selected-path="selectedPath"
+      :work-dir="currentWorkspacePath"
       @tab="tab = $event"
       @open-file="openFile"
     />
@@ -695,6 +794,12 @@ onUnmounted(() => {
       v-if="showSettings"
       @close="showSettings = false"
       @saved="onSettingsSaved"
+    />
+
+    <WorkspacePicker
+      v-if="showPicker"
+      @close="showPicker = false"
+      @opened="onWorkspaceOpened"
     />
 
     <div

@@ -26,9 +26,12 @@ use tokio::sync::watch;
 const RESUME_NOTE: &str = "\n\n# 恢复说明\n\n上一轮本阶段被用户手动暂停，进程被终止。之前的会话记录和磁盘文件仍然保留，可能已经有部分完成内容。\n现在继续执行当前阶段：先检查现有代码、文档和报告，确认哪些已完成、哪些未完成，从断点继续。不要重复已完成工作，也不要假设工作区是空的。\n";
 
 /// 一条命令跑完的入口（CLI，行为与第一期一致）。
+///
+/// `ws` 由调用方按目标目录创建好（`TaskWorkspace::create_in`），
+/// 调度器只负责把这条需求推到交付。
 pub async fn run(
     loaded: &LoadedConfig,
-    workspace_root: &Path,
+    ws: TaskWorkspace,
     requirement: String,
     title: Option<String>,
     max_reject: Option<u32>,
@@ -45,8 +48,8 @@ pub async fn run(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| protocol::first_meaningful_line(&requirement, 40));
+    std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"))?;
 
-    let ws = TaskWorkspace::create(workspace_root, Some(&title))?;
     let reporter = Reporter::new(&ws.logs_dir())?;
 
     reporter.stage(&format!("任务 {} 开始", ws.task_id));
@@ -57,7 +60,8 @@ pub async fn run(
         ));
     }
     reporter.info(&format!("标题：{title}"));
-    reporter.info(&format!("任务目录：{}", ws.root.display()));
+    reporter.info(&format!("会话数据目录：{}", ws.display_root()));
+    reporter.info(&format!("代码工作目录：{}", ws.code_display()));
     reporter.info(&format!(
         "Agent：PM={}，开发={}；模型：PM={}，开发={}；打回上限={}",
         loaded.config.pm.cli_kind(CliKind::Pi).label(),
@@ -117,7 +121,7 @@ fn model_label(model: Option<&str>) -> &str {
 fn append_simulated_reject(path: &Path, round: u32) -> Result<()> {
     let note = format!(
         "\n\n---\n\n## 调度器模拟打回项（测试用，非 PM 判定）\n\n\
-         - SIM-{round}：请在 `code/` 下新增 `FIX-VERIFY.md`，内容包含一行 `fix-ok`，\
+         - SIM-{round}：请在项目工作目录新增 `FIX-VERIFY.md`，内容包含一行 `fix-ok`，\
          用于验证「打回 → 续聊修复 → 再次检查」链路。\n\n\
          CHECK: FAIL\n"
     );
@@ -182,9 +186,12 @@ impl Runner {
         };
         let mut state = TaskState::new(&ws.task_id, title, cfg.config.max_reject_count);
         state.set_docs_dir(ws.docs_relative());
+        let work_dir = ws.work_dir.as_deref().map(crate::workspace::display_path);
+        state.set_workspace(ws.workspace_id.as_deref(), work_dir.as_deref());
         state.transition(StageStatus::Chatting, "创建会话");
         state.save(&ws.state_path())?;
         reporter.info("会话已创建，进入需求讨论");
+        reporter.info(&format!("代码工作目录：{}", ws.code_display()));
         Ok(Self::from_parts(cfg.clone(), ws, state, reporter))
     }
 
@@ -247,6 +254,7 @@ impl Runner {
             prompts::PM_KICKOFF,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
                 ("REQ_ID", &self.ws.active_iteration_id()),
                 ("TITLE", &self.state.title),
                 ("KIND", &kind),
@@ -494,7 +502,8 @@ impl Runner {
             cli,
             stage: stage.to_string(),
             prompt,
-            cwd: self.ws.root.clone(),
+            // 开发直接在用户的项目目录里写代码，不在调度器的元数据目录里。
+            cwd: self.ws.code_dir(),
             log_dir: self.ws.logs_dir(),
             timeout_minutes: self
                 .cfg
@@ -568,7 +577,7 @@ impl Runner {
             )
         } else if self.state.status == StageStatus::AwaitingDocConfirm {
             format!(
-                "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要修改 `code/`。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
+                "当前是「待确认文档」阶段。用户要求调整文档时，你可以直接修改 `{docs_dir}/REQUIREMENT.md`、`{docs_dir}/ACCEPTANCE.md`、`{docs_dir}/HANDOFF.md`，不要改项目目录里的代码。修改后用一两句话说明改了哪些文件、哪些 AC 或条目发生变化；如果改完了，提示用户确认文档或继续提修改，不要建议用户再点「生成文档」。"
             )
         } else if awaiting_acceptance {
             "当前是「待验收」阶段。不要修改任何文件、不要运行命令。用户提出后续需求时，你可以判断变更类型并暂存建议，但必须明确告诉用户：当前需求尚未验收，验收通过后才能创建 REQ；现在不要建议点「生成文档」，因为新 REQ 还不存在。".to_string()
@@ -637,6 +646,7 @@ impl Runner {
             prompts::PM_CHAT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
                 ("STATUS", self.state.status.label()),
                 ("DOCS_DIR", &docs_dir),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
@@ -830,7 +840,8 @@ impl Runner {
                 prompts::PM_DOCS,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
-                    ("DOCS_DIR", &self.ws.docs_relative()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("DOCS_DIR", &self.ws.docs_display()),
                 ],
             );
             if resuming && attempt == 1 {
@@ -935,14 +946,15 @@ impl Runner {
             prompts::DEV_IMPLEMENT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
-                ("DOCS_DIR", &self.ws.docs_relative()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
                 ("REGRESSION", &self.ws.regression_context()),
             ],
         );
         if resuming {
             prompt.push_str(RESUME_NOTE);
             prompt.push_str(
-                "重点：先读取当前 `code/` 和 `report/REPORT.md`，把已经完成的实现保留下来，只补未完成或未验证的部分；最终仍要产出完整的 `report/REPORT.md`。\n",
+                "重点：先检查项目工作目录里已有的实现和 `report/REPORT.md`，把已经完成的实现保留下来，只补未完成或未验证的部分；最终仍要产出完整的 `report/REPORT.md`。\n",
             );
         }
         let result = match self.run_dev("dev-1", prompt, Session::New).await {
@@ -992,7 +1004,7 @@ impl Runner {
 
         let archived = self.archive_dev_report()?;
         self.state.artifacts.dev_report = Some(archived.display().to_string());
-        self.state.artifacts.code_dir = Some(self.ws.code_dir().display().to_string());
+        self.state.artifacts.code_dir = Some(self.ws.code_display());
         self.save()?;
         self.reporter.info(&format!(
             "开发完成报告已产出：{}",
@@ -1149,7 +1161,8 @@ impl Runner {
                 prompts::PM_PATCH,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
-                    ("DOCS_DIR", &self.ws.docs_relative()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("DOCS_DIR", &self.ws.docs_display()),
                     ("REQ_ID", &self.ws.active_iteration_id()),
                     ("CHANGE_ID", &change.id),
                     ("TITLE", &change.title),
@@ -1199,7 +1212,8 @@ impl Runner {
             prompts::DEV_PATCH,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
-                ("DOCS_DIR", &self.ws.docs_relative()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
                 ("REQ_ID", &self.ws.active_iteration_id()),
                 ("CHANGE_ID", &change.id),
                 ("TITLE", &change.title),
@@ -1283,6 +1297,7 @@ impl Runner {
             prompts::PM_OPS,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
                 ("REQ_ID", &self.ws.active_iteration_id()),
                 ("CHANGE_ID", &change.id),
                 ("TITLE", &change.title),
@@ -1505,9 +1520,10 @@ impl Runner {
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
-                ("DOCS_DIR", &self.ws.docs_relative()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
                 ("REGRESSION", &self.ws.regression_context()),
-                ("REVIEW_DIR", &self.ws.report_relative()),
+                ("REVIEW_DIR", &self.ws.report_display()),
                 ("REVIEW_NO", &round.to_string()),
             ],
         );
@@ -1553,7 +1569,7 @@ impl Runner {
                 prompts::PM_RECHECK,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
-                    ("REVIEW_FILE", &self.ws.review_relative(round)),
+                    ("REVIEW_FILE", &self.ws.review_display(round)),
                 ],
             );
             match self
@@ -1594,7 +1610,8 @@ impl Runner {
                 prompts::PM_REVIEW_REMIND,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
-                    ("REVIEW_FILE", &self.ws.review_relative(round)),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("REVIEW_FILE", &self.ws.review_display(round)),
                     ("REVIEW_NO", &round.to_string()),
                 ],
             );
@@ -1694,16 +1711,17 @@ impl Runner {
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
-                ("DOCS_DIR", &self.ws.docs_relative()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
                 ("REGRESSION", &self.ws.regression_context()),
                 ("REJECT_COUNT", &reject_no.to_string()),
-                ("REVIEW_FILE", &self.ws.review_relative(review_round)),
+                ("REVIEW_FILE", &self.ws.review_display(review_round)),
             ],
         );
         if resuming {
             fix_prompt.push_str(RESUME_NOTE);
             fix_prompt.push_str(
-                "重点：先检查当前 `code/` 和上一轮修复留下的事项，保留已完成的修改，只继续处理尚未修复的 REVIEW 项。\n",
+                "重点：先检查项目工作目录里当前实现和上一轮修复留下的事项，保留已完成的修改，只继续处理尚未修复的 REVIEW 项。\n",
             );
         }
 
@@ -1862,6 +1880,7 @@ impl Runner {
         };
 
         let docs_dir = self.ws.docs_relative();
+        let code_dir = self.ws.code_display();
         let accepted_at = timestamp();
         let dev_report = self
             .ws
@@ -1870,7 +1889,8 @@ impl Runner {
         let content = format!(
             "# 交付摘要\n\n\
              - 任务：{}（{}）\n\
-             - 任务目录：`{}`\n\
+             - 会话数据目录：`{}`\n\
+             - 代码工作目录：`{code_dir}`\n\
              - 检查结论：通过\n\
              - 打回次数：{}\n\
              - 完成时间：{}\n\n\
@@ -1878,29 +1898,29 @@ impl Runner {
              - 需求文档：`{docs_dir}/REQUIREMENT.md`\n\
              - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
              - 交接说明：`{docs_dir}/HANDOFF.md`\n\
-             - 代码目录：`code/`（{} 个文件，{:.1} KB）\n\
+             - 代码目录：`{code_dir}`（{} 个文件，{:.1} KB）\n\
              - 开发报告：`{dev_report}`\n\
              - 检查报告：{}\n\
              - 时间线：`logs/timeline.md`\n\
              - 原始事件流：`logs/*.jsonl`\n\n\
              ## 如何验收\n\n\
              1. 打开 `{docs_dir}/ACCEPTANCE.md`，逐条对照。\n\
-             2. 在 `code/` 目录按 `{dev_report}` 的「如何运行」启动，实际点一遍。\n\n\
+             2. 在 `{code_dir}` 按 `{dev_report}` 的「如何运行」启动，实际点一遍。\n\n\
              ## 代码文件示例\n\n{}\n",
             self.state.title,
             self.state.task_id,
-            self.ws.root.display(),
+            self.ws.display_root(),
             self.state.reject_count,
             accepted_at,
             code.files,
             code.bytes as f64 / 1024.0,
             review_list,
             if code.sample.is_empty() {
-                "（code/ 目录没有文件）".to_string()
+                "（代码目录没有可统计的文件）".to_string()
             } else {
                 code.sample
                     .iter()
-                    .map(|name| format!("- `code/{name}`"))
+                    .map(|name| format!("- `{code_dir}/{name}`"))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
@@ -1917,7 +1937,7 @@ impl Runner {
              - 验收时间：{}\n\
              - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
              - 交付摘要：`{delivery_rel}`\n\
-             - 代码：`code/`（{} 个文件，{:.1} KB）\n\
+             - 代码目录：`{code_dir}`（{} 个文件，{:.1} KB）\n\
              - 检查报告：`{}`\n",
             self.ws.active_iteration_id(),
             self.state.title,
@@ -1929,7 +1949,7 @@ impl Runner {
         self.ws
             .append_changelog(&self.ws.active_iteration_id(), &entry)?;
         self.state.artifacts.delivery = Some(delivery_path.display().to_string());
-        self.state.artifacts.code_dir = Some(self.ws.code_dir().display().to_string());
+        self.state.artifacts.code_dir = Some(self.ws.code_display());
         self.save()?;
 
         self.reporter.stage("交付完成");
@@ -1938,9 +1958,10 @@ impl Runner {
             self.state.task_id, self.state.title
         ));
         self.reporter
-            .info(&format!("任务目录：{}", self.ws.root.display()));
+            .info(&format!("会话数据目录：{}", self.ws.display_root()));
         self.reporter.info(&format!(
-            "代码：code/（{} 个文件，{:.1} KB）；打回 {} 次",
+            "代码目录：{}（{} 个文件，{:.1} KB）；打回 {} 次",
+            self.ws.code_display(),
             code.files,
             code.bytes as f64 / 1024.0,
             self.state.reject_count

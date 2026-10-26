@@ -6,12 +6,213 @@ use chrono::Local;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const DIRS: [&str; 5] = ["input", "docs", "code", "report", "logs"];
+/// 目标项目目录下存放调度器数据的隐藏目录。
+pub const META_DIR: &str = ".ai-team";
+
+/// 会话元数据目录的子目录；代码不在元数据目录里，而是用户打开的目标目录。
+pub const DIRS: [&str; 4] = ["input", "docs", "report", "logs"];
+/// 旧布局（代码写在 `code/`）仍然需要这个目录。
+#[cfg_attr(not(test), allow(dead_code))]
+pub const LEGACY_DIRS: [&str; 5] = ["input", "docs", "code", "report", "logs"];
+
+/// 旧布局（会话和代码都在 `workspaceRoot/task-*` 下）在列表里的虚拟工作区 ID。
+pub const LEGACY_WORKSPACE_ID: &str = "legacy";
+
+/// 一个可供扫描的工作区：注册表里的真实项目目录，或旧布局根目录。
+#[derive(Debug, Clone)]
+pub struct WorkspaceScope {
+    pub workspace_id: String,
+    pub name: String,
+    /// 工作目录（旧布局下是任务根目录）。
+    pub path: PathBuf,
+    /// 会话元数据目录（`<path>/.ai-team`，旧布局就是 `<path>`）。
+    pub meta: PathBuf,
+    pub legacy: bool,
+}
+
+impl WorkspaceScope {
+    /// 分组标题用的名字。
+    pub fn display(&self) -> String {
+        if self.legacy {
+            "旧会话".to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// 扫描范围：已登记的工作区 + 旧布局根目录（永远在最后）。
+pub fn workspace_scopes(store: &crate::store::SettingsStore, legacy_root: &Path) -> Vec<WorkspaceScope> {
+    let mut scopes = Vec::new();
+    if let Ok(records) = store.list_workspaces() {
+        for record in records {
+            let path = PathBuf::from(&record.path);
+            scopes.push(WorkspaceScope {
+                workspace_id: record.id,
+                name: record.name,
+                meta: meta_base(&path),
+                path,
+                legacy: false,
+            });
+        }
+    }
+    // 旧布局根目录在配置里常写成相对路径（`../workspace`），展示前取绝对路径。
+    let legacy_path =
+        std::fs::canonicalize(legacy_root).unwrap_or_else(|_| legacy_root.to_path_buf());
+    scopes.push(WorkspaceScope {
+        workspace_id: LEGACY_WORKSPACE_ID.to_string(),
+        name: "旧会话".to_string(),
+        meta: legacy_path.clone(),
+        path: legacy_path,
+        legacy: true,
+    });
+    scopes
+}
+
+/// 按任务 ID 在所有工作区里找会话。任务 ID 带工作区序号，不会跨区重名。
+pub fn find_task(
+    store: &crate::store::SettingsStore,
+    legacy_root: &Path,
+    task_id: &str,
+) -> Option<TaskWorkspace> {
+    for scope in workspace_scopes(store, legacy_root) {
+        if let Ok(ws) = TaskWorkspace::open(&scope.meta, task_id) {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+/// 最近更新的会话（CLI `show` 不带 ID 时使用）。优先可见会话，其次才是软删除的。
+pub fn latest_task(
+    store: &crate::store::SettingsStore,
+    legacy_root: &Path,
+) -> Result<TaskWorkspace> {
+    let mut visible: Option<(String, TaskWorkspace)> = None;
+    let mut any: Option<(String, TaskWorkspace)> = None;
+    for scope in workspace_scopes(store, legacy_root) {
+        for ws in TaskWorkspace::list(&scope.meta)? {
+            let Ok(state) = TaskState::load(&ws.state_path()) else {
+                continue;
+            };
+            let newer = |slot: &Option<(String, TaskWorkspace)>| {
+                slot.as_ref()
+                    .map(|(at, _)| state.updated_at.as_str() > at.as_str())
+                    .unwrap_or(true)
+            };
+            if newer(&any) {
+                any = Some((state.updated_at.clone(), ws.clone()));
+            }
+            if !state.hidden && newer(&visible) {
+                visible = Some((state.updated_at.clone(), ws));
+            }
+        }
+    }
+    visible
+        .or(any)
+        .map(|(_, ws)| ws)
+        .with_context(|| format!("还没有任何会话：{}", legacy_root.display()))
+}
 
 #[derive(Debug, Clone)]
 pub struct TaskWorkspace {
     pub task_id: String,
+    /// 会话元数据目录（docs/report/logs/state.json 都在这里）。
     pub root: PathBuf,
+    /// 代码所在的目标目录；`None` 表示旧布局，代码在 `root/code`。
+    pub work_dir: Option<PathBuf>,
+    /// 所属工作区 ID（新建会话时写入，读取时从 state.json 取）。
+    pub workspace_id: Option<String>,
+}
+
+/// 目录形状：新布局（`<work>/.ai-team/task-*`）还是旧布局（`<root>/task-*`）。
+fn layout_work_dir(meta_base: &Path) -> Option<PathBuf> {
+    let is_meta = meta_base
+        .file_name()
+        .map(|name| name.to_string_lossy() == META_DIR)
+        .unwrap_or(false);
+    if is_meta {
+        meta_base.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// 解析用户输入的目录：必须是已存在的目录，返回规范化后的绝对路径。
+pub fn canonical_dir(raw: &str) -> Result<PathBuf> {
+    let text = raw.trim();
+    if text.is_empty() {
+        bail!("目录路径不能为空");
+    }
+    let path = Path::new(text);
+    if !path.is_absolute() {
+        bail!("请填写绝对路径：{text}");
+    }
+    let canonical =
+        std::fs::canonicalize(path).with_context(|| format!("目录不存在或无法访问：{text}"))?;
+    if !canonical.is_dir() {
+        bail!("不是目录：{text}");
+    }
+    Ok(canonical)
+}
+
+/// 展示用路径：去掉 `canonicalize` 在 Windows 上加的 `\\?\` 前缀，并统一成正斜杠。
+///
+/// 提示词、状态台账和接口里都用这种形式：路径直接写进给模型的文本，
+/// 统一分隔符可以避免 `D:\x\docs\REQ-001/REQUIREMENT.md` 这种混写。
+/// Windows API 与各语言运行时都接受正斜杠，PathBuf::from 也能正常解析。
+pub fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    stripped.replace('\\', "/")
+}
+
+/// 目标目录下的元数据根：`<work>/.ai-team`。
+pub fn meta_base(work_dir: &Path) -> PathBuf {
+    work_dir.join(META_DIR)
+}
+
+/// 在元数据根下原子占位一个会话目录；同一秒重复时追加 `-2`、`-3`。
+fn create_task_dir(base: &Path, prefix: &str) -> Result<(String, PathBuf)> {
+    let mut seq = 1u32;
+    loop {
+        let task_id = if seq == 1 {
+            prefix.to_string()
+        } else {
+            format!("{prefix}-{seq}")
+        };
+        let root = base.join(&task_id);
+        match std::fs::create_dir(&root) {
+            Ok(()) => return Ok((task_id, root)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                seq += 1;
+                if seq > 999 {
+                    bail!("同一秒内创建的任务过多，请稍后再试");
+                }
+            }
+            Err(err) => bail!("创建任务目录失败：{}（{err}）", root.display()),
+        }
+    }
+}
+
+/// 首次在某个项目目录下建会话时，让 `.ai-team/` 不被用户版本库跟踪。
+fn ensure_meta_gitignore(meta: &Path) -> Result<()> {
+    let path = meta.join(".gitignore");
+    if path.is_file() {
+        return Ok(());
+    }
+    std::fs::write(
+        &path,
+        "# ai-team 调度器的会话数据（文档/报告/日志），不进入用户版本库\n*\n!.gitignore\n",
+    )
+    .with_context(|| format!("写入 {} 失败", path.display()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,57 +244,74 @@ impl DocsValidation {
 }
 
 impl TaskWorkspace {
+    /// 在用户打开的项目目录下新建会话：元数据落 `<work>/.ai-team/task-*`，
+    /// 代码直接写在该项目目录里。
+    ///
+    /// `workspace_seq` 是工作区序号，会话 ID 带上它可以保证不同工作区里
+    /// 同一秒创建的会话也不会重名（API 只用任务 ID 定位会话）。
+    pub fn create_in(
+        work_dir: &Path,
+        workspace_seq: u32,
+        workspace_id: Option<&str>,
+        title_hint: Option<&str>,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(work_dir)
+            .with_context(|| format!("无法创建/访问工作目录：{}", work_dir.display()))?;
+        let meta = meta_base(work_dir);
+        std::fs::create_dir_all(&meta)
+            .with_context(|| format!("创建 {} 失败", meta.display()))?;
+        ensure_meta_gitignore(&meta)?;
+
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        // 用 create_dir 的原子性占位，避免并发请求挑到同一个目录、互相覆盖 state.json。
+        let (task_id, root) = create_task_dir(&meta, &format!("task-{workspace_seq}-{stamp}"))?;
+        Self::init_layout(&root, &DIRS)?;
+
+        let ws = Self {
+            task_id,
+            root,
+            work_dir: Some(work_dir.to_path_buf()),
+            workspace_id: workspace_id.map(str::to_string),
+        };
+        if let Some(title) = title_hint {
+            std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"))?;
+        }
+        Ok(ws)
+    }
+
+    /// 旧布局：任务目录与代码都放在指定根目录下（`<base>/task-*/code`）。
+    /// 保留给历史数据和测试，网页新建会话一律走 [`Self::create_in`]。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create(base: &Path, title_hint: Option<&str>) -> Result<Self> {
         std::fs::create_dir_all(base)
             .with_context(|| format!("创建工作区根目录失败：{}", base.display()))?;
 
         let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-        // 用 create_dir 的原子性占位，而不是先 exists() 再 create_dir_all：
-        // 后者在两次创建并发时会同时通过存在性检查、选中同一个目录，
-        // 导致两个会话共用 state.json 并互相清空 chat.jsonl。
-        let mut seq = 1u32;
-        let (task_id, root) = loop {
-            let task_id = if seq == 1 {
-                format!("task-{stamp}")
-            } else {
-                format!("task-{stamp}-{seq}")
-            };
-            let root = base.join(&task_id);
-            match std::fs::create_dir(&root) {
-                Ok(()) => break (task_id, root),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    seq += 1;
-                    if seq > 999 {
-                        bail!("同一秒内创建的任务过多，请稍后再试");
-                    }
-                }
-                Err(err) => bail!("创建任务目录失败：{}（{err}）", root.display()),
-            }
+        let (task_id, root) = create_task_dir(base, &format!("task-{stamp}"))?;
+        Self::init_layout(&root, &LEGACY_DIRS)?;
+
+        let ws = Self {
+            task_id,
+            root,
+            work_dir: None,
+            workspace_id: None,
         };
-
-        for dir in DIRS {
-            std::fs::create_dir_all(root.join(dir))
-                .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
-        }
-        // 新任务按项目/迭代布局存放当前 REQ；旧任务仍然走 docs/ 兼容分支。
-        std::fs::create_dir_all(root.join("docs/iterations/REQ-001")).with_context(|| {
-            format!(
-                "创建迭代文档目录失败：{}",
-                root.join("docs/iterations/REQ-001").display()
-            )
-        })?;
-        std::fs::create_dir_all(root.join("report/iterations/REQ-001")).with_context(|| {
-            format!(
-                "创建迭代报告目录失败：{}",
-                root.join("report/iterations/REQ-001").display()
-            )
-        })?;
-
-        let ws = Self { task_id, root };
         if let Some(title) = title_hint {
             std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"))?;
         }
         Ok(ws)
+    }
+
+    fn init_layout(root: &Path, dirs: &[&str]) -> Result<()> {
+        for dir in dirs {
+            std::fs::create_dir_all(root.join(dir))
+                .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
+        }
+        for relative in ["docs/iterations/REQ-001", "report/iterations/REQ-001"] {
+            std::fs::create_dir_all(root.join(relative))
+                .with_context(|| format!("创建迭代目录失败：{}", root.join(relative).display()))?;
+        }
+        Ok(())
     }
 
     pub fn open(base: &Path, task_id: &str) -> Result<Self> {
@@ -115,14 +333,17 @@ impl TaskWorkspace {
         Ok(Self {
             task_id: task_id.to_string(),
             root,
+            work_dir: layout_work_dir(base),
+            workspace_id: None,
         })
     }
 
-    /// 列出工作区下所有任务（按修改时间倒序）。
+    /// 列出元数据根目录下所有会话（按 state.json 修改时间倒序）。
     pub fn list(base: &Path) -> Result<Vec<Self>> {
         if !base.is_dir() {
             return Ok(Vec::new());
         }
+        let work_dir = layout_work_dir(base);
         let mut tasks = Vec::new();
         for entry in std::fs::read_dir(base)
             .with_context(|| format!("读取工作区失败：{}", base.display()))?
@@ -131,12 +352,21 @@ impl TaskWorkspace {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().to_string();
+            // 目标目录可能同时被别的工作区登记，元数据里只认 task-*。
+            if !name.starts_with("task-") {
+                continue;
+            }
             let root = entry.path();
             if !root.join("state.json").is_file() {
                 continue;
             }
-            let task_id = entry.file_name().to_string_lossy().to_string();
-            tasks.push(Self { task_id, root });
+            tasks.push(Self {
+                task_id: name,
+                root,
+                work_dir: work_dir.clone(),
+                workspace_id: None,
+            });
         }
         tasks.sort_by(|a, b| {
             let ta = a.state_path().metadata().and_then(|m| m.modified()).ok();
@@ -144,13 +374,6 @@ impl TaskWorkspace {
             tb.cmp(&ta)
         });
         Ok(tasks)
-    }
-
-    pub fn latest(base: &Path) -> Result<Self> {
-        Self::list(base)?
-            .into_iter()
-            .next()
-            .with_context(|| format!("工作区里还没有任何任务：{}", base.display()))
     }
 
     pub fn state_path(&self) -> PathBuf {
@@ -246,8 +469,10 @@ impl TaskWorkspace {
                 continue;
             }
             lines.push(format!(
-                "- {}「{}」：`{docs_dir}/ACCEPTANCE.md`",
-                iteration.id, iteration.title
+                "- {}「{}」：`{}`",
+                iteration.id,
+                iteration.title,
+                display_path(&acceptance)
             ));
         }
         if lines.is_empty() {
@@ -286,8 +511,32 @@ impl TaskWorkspace {
         self.docs_dir().join("HANDOFF.md")
     }
 
+    /// 代码目录：新布局就是用户打开的项目目录，旧布局是 `root/code`。
     pub fn code_dir(&self) -> PathBuf {
-        self.root.join("code")
+        match &self.work_dir {
+            Some(dir) => dir.clone(),
+            None => self.root.join("code"),
+        }
+    }
+
+    /// 代码目录的展示路径（去掉 Windows 的 `\\?\` 前缀）。
+    pub fn code_display(&self) -> String {
+        display_path(&self.code_dir())
+    }
+
+    /// 当前 REQ 文档目录的绝对路径，供提示词使用。
+    pub fn docs_display(&self) -> String {
+        display_path(&self.docs_dir())
+    }
+
+    /// 当前 REQ 报告目录的绝对路径，供提示词使用。
+    pub fn report_display(&self) -> String {
+        display_path(&self.report_dir())
+    }
+
+    /// 检查报告的绝对路径，供提示词使用。
+    pub fn review_display(&self, round: u32) -> String {
+        display_path(&self.review_path(round))
     }
 
     pub fn dev_report(&self) -> PathBuf {
@@ -444,7 +693,7 @@ impl TaskWorkspace {
     }
 
     pub fn display_root(&self) -> String {
-        self.root.display().to_string()
+        display_path(&self.root)
     }
 
     /// 把 state/artifacts 里的绝对路径转成适合展示的任务相对路径。
@@ -496,7 +745,8 @@ impl TaskWorkspace {
         max + 1
     }
 
-    /// 列出任务内可预览的文件（docs / report / code / logs / input）。
+    /// 列出会话元数据里可预览的文件（docs / report / changes / logs / input）。
+    /// 项目源码不在元数据目录里，文件面板不展示大仓库内容。
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
         for sub in ["input", "docs", "report", "code", "changes", "logs"] {
@@ -595,10 +845,24 @@ impl TaskWorkspace {
     }
 
     /// 代码目录概况：文件数与总字节数，用于交付摘要。
+    ///
+    /// 新布局下代码目录是用户的项目，必须限制深度与文件数，
+    /// 否则在大仓库上统计会拖慢交付。
     pub fn code_summary(&self) -> CodeSummary {
-        let mut summary = CodeSummary::default();
         let root = self.code_dir();
-        collect_files(&root, &root, 0, &mut summary);
+        let mut summary = CodeSummary::default();
+        let limits = if self.work_dir.is_some() {
+            CodeLimits {
+                max_depth: 3,
+                max_files: 5000,
+            }
+        } else {
+            CodeLimits {
+                max_depth: 5,
+                max_files: usize::MAX,
+            }
+        };
+        collect_files(&root, &root, 0, limits, &mut summary);
         summary
     }
 }
@@ -670,34 +934,65 @@ fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntr
     }
 }
 
-fn collect_files(dir: &Path, root: &Path, depth: usize, summary: &mut CodeSummary) {
-    if depth > 5 {
+/// 代码统计的边界：项目目录可能是任意仓库，不能无限递归。
+#[derive(Debug, Clone, Copy)]
+struct CodeLimits {
+    max_depth: usize,
+    max_files: usize,
+}
+
+/// 统计代码规模时跳过的目录：构建产物、依赖与调度器自己的元数据。
+const SKIP_DIRS: [&str; 14] = [
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".idea",
+    ".vscode",
+    "vendor",
+    META_DIR,
+];
+
+fn collect_files(
+    dir: &Path,
+    root: &Path,
+    depth: usize,
+    limits: CodeLimits,
+    summary: &mut CodeSummary,
+) {
+    if depth > limits.max_depth || summary.files >= limits.max_files {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if summary.files >= limits.max_files {
+            return;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(
-            name.as_str(),
-            "node_modules" | ".git" | "dist" | "target" | ".venv" | "__pycache__"
-        ) {
+        if SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            collect_files(&path, root, depth + 1, summary);
+            collect_files(&path, root, depth + 1, limits, summary);
         } else if ft.is_file() {
             summary.files += 1;
             if let Ok(meta) = entry.metadata() {
                 summary.bytes += meta.len();
             }
             if summary.sample.len() < 12 {
-                // 相对 code/ 根目录展示，嵌套文件才不会只剩文件名。
+                // 相对代码目录展示，嵌套文件才不会只剩文件名。
                 if let Ok(rel) = path.strip_prefix(root) {
-                    summary.sample.push(rel.display().to_string());
+                    summary.sample.push(rel.display().to_string().replace('\\', "/"));
                 }
             }
         }
@@ -1006,6 +1301,8 @@ mod tests {
         let ws = TaskWorkspace {
             task_id: "test".to_string(),
             root: root.clone(),
+            work_dir: None,
+            workspace_id: None,
         };
         let items = ws.acceptance_items();
         assert_eq!(items.len(), 2);
@@ -1026,8 +1323,83 @@ mod tests {
         let ws = TaskWorkspace {
             task_id: "test".to_string(),
             root: root.clone(),
+            work_dir: None,
+            workspace_id: None,
         };
         assert_eq!(ws.next_review_round(), 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_in_puts_metadata_under_hidden_dir_and_uses_project_as_code_dir() {
+        let project = std::env::temp_dir().join(format!("ai-team-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let ws =
+            TaskWorkspace::create_in(&project, 2, Some("ws-2"), Some("改造项目")).unwrap();
+        assert!(ws.task_id.starts_with("task-2-"));
+        assert_eq!(ws.root, project.join(META_DIR).join(&ws.task_id));
+        assert_eq!(ws.code_dir(), project);
+        assert_eq!(ws.workspace_id.as_deref(), Some("ws-2"));
+        assert!(ws.docs_dir().is_dir());
+        assert!(ws.root.join("logs/task.txt").is_file());
+        // 元数据不能进用户版本库
+        let gitignore = std::fs::read_to_string(project.join(META_DIR).join(".gitignore")).unwrap();
+        assert!(gitignore.contains('*'));
+        // 项目里没有 code/ 目录被创建
+        assert!(!project.join("code").exists());
+
+        // 重新扫描：按 state.json 认会话，并识别出工作目录。
+        let mut state = TaskState::new(&ws.task_id, "改造项目", 5);
+        state.set_workspace(Some("ws-2"), Some(&display_path(&project)));
+        state.save(&ws.state_path()).unwrap();
+        let listed = TaskWorkspace::list(&meta_base(&project)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].code_dir(), project);
+        let opened = TaskWorkspace::open(&meta_base(&project), &ws.task_id).unwrap();
+        assert_eq!(opened.root, ws.root);
+        assert_eq!(opened.work_dir.as_deref(), Some(project.as_path()));
+
+        let summary = ws.code_summary();
+        assert!(summary.files >= 1);
+        assert!(summary.sample.iter().any(|item| item == "src/main.rs"));
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn code_summary_skips_metadata_and_dependencies() {
+        let project = std::env::temp_dir().join(format!("ai-team-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join("node_modules/dep")).unwrap();
+        std::fs::create_dir_all(project.join(META_DIR).join("task-1")).unwrap();
+        std::fs::write(project.join("src/app.js"), "console.log(1)").unwrap();
+        std::fs::write(project.join("node_modules/dep/index.js"), "x").unwrap();
+        std::fs::write(project.join(META_DIR).join("task-1/state.json"), "{}").unwrap();
+
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: project.join(META_DIR).join("task-1"),
+            work_dir: Some(project.clone()),
+            workspace_id: None,
+        };
+        let summary = ws.code_summary();
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.sample, vec!["src/app.js".to_string()]);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn canonical_dir_requires_existing_absolute_directory() {
+        let dir = std::env::temp_dir().join(format!("ai-team-canon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = canonical_dir(&dir.display().to_string()).unwrap();
+        assert!(ok.is_dir());
+        assert!(canonical_dir("relative/path").is_err());
+        assert!(canonical_dir(dir.join("missing").to_string_lossy().as_ref()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
