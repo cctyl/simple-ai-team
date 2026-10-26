@@ -79,8 +79,12 @@ workspace/task-20261024-104336/
 │       ├── ACCEPTANCE.md     # 验收标准，AC-1 起编号（PM 写）
 │       └── HANDOFF.md        # 技术建议与边界（PM 写）
 ├── code/                     # 代码（开发写）
+├── changes/                  # 后续变更单（调度器写）
+│   └── CHG-001.md            # Patch/Ops 的分类、理由和执行结果
 ├── report/
 │   ├── REPORT.md             # 当前 REQ 的开发工作副本（开发写，完成后归档）
+│   ├── changes/
+│   │   └── CHG-001.md        # 补丁开发报告（开发写）
 │   ├── iterations/
 │   │   ├── REQ-001/
 │   │   │   ├── REPORT.md     # REQ-001 开发报告归档（返工更新）
@@ -104,6 +108,8 @@ workspace/task-20261024-104336/
 新任务使用 `docs/iterations/REQ-001/`；旧任务仍然使用 `docs/`，打开时自动包装成 `REQ-001`，不搬迁原文件。下文为了简洁仍写 `docs/`，实际指向当前迭代目录。
 
 验收就看三样：`docs/iterations/REQ-001/ACCEPTANCE.md`（靶子）、`code/`（实现）、`report/iterations/REQ-001/REVIEW-*.md`（PM 的逐条判定）。
+
+Ops 的 git 提交由调度器执行：任务目录首次提交时自动 `git init`，只提交 `README.md`、`docs/`、`code/`、`changes/`、`report/`，禁止 push、force 和 reset；PM 自己不允许执行 shell 或 git 命令。
 
 ## 5. 常用命令
 
@@ -185,6 +191,8 @@ npm run dev
 | POST | `/api/tasks` | 新建会话 |
 | PATCH | `/api/tasks/{id}` | 重命名 |
 | POST | `/api/tasks/{id}/iterations` | 已交付后手动开启下一需求，新建 `REQ-002` |
+| POST | `/api/tasks/{id}/change/confirm` | 按变更单类型执行：补丁、Ops 或新建 REQ |
+| DELETE | `/api/tasks/{id}/change` | 忽略当前变更单 |
 | POST | `/api/tasks/{id}/change/confirm` | 按 PM 的变更建议创建新 REQ |
 | DELETE | `/api/tasks/{id}/change` | 忽略当前变更建议 |
 | GET | `/api/tasks/{id}/chat` | 聊天记录 |
