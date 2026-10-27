@@ -2,6 +2,7 @@
 
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
+use crate::opener;
 use crate::orchestrator::{RejectTarget, Runner};
 use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
@@ -414,6 +415,32 @@ async fn open_workspace(
         session_count,
         last_opened_at: Some(record.last_opened_at),
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenExternal {
+    /// explorer / vscode / terminal；留空按文件管理器处理。
+    #[serde(default)]
+    target: String,
+}
+
+/// `POST /api/workspaces/{id}/open`：用外部程序打开工作区目录。
+async fn open_workspace_external(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenExternal>,
+) -> Result<StatusCode, ApiError> {
+    let target = opener::OpenTarget::parse(&req.target).ok_or_else(|| {
+        ApiError::bad_request(format!("不支持的外部程序：{}", req.target))
+    })?;
+    let scope = app
+        .scopes()
+        .into_iter()
+        .find(|scope| scope.workspace_id == id)
+        .ok_or_else(|| ApiError::not_found("工作区不存在，请重新打开目录"))?;
+    opener::open_path(&scope.path, target)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /api/workspaces/{id}`：只移除注册表记录，会话与目录都不动。
@@ -870,11 +897,23 @@ async fn confirm_change(
             "请先验收当前需求，验收通过后再创建 REQ",
         ));
     }
-    ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
     let proposal = state
         .pending_change
         .clone()
         .ok_or_else(|| ApiError::bad_request("当前没有待确认的变更建议"))?;
+    if proposal.kind == crate::state::ChangeKind::Ops {
+        // 小任务是纯文档工作，新会话（还没交付过需求）里也可以直接做。
+        ensure_status(
+            &state,
+            &[
+                StageStatus::Chatting,
+                StageStatus::Accepted,
+                StageStatus::Delivered,
+            ],
+        )?;
+    } else {
+        ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
+    }
     let _guard = app
         .locks
         .try_acquire(&id)
@@ -1672,6 +1711,7 @@ pub async fn serve(
         .route("/models", get(list_models))
         .route("/workspaces", get(list_workspaces).post(open_workspace))
         .route("/workspaces/{id}", delete(remove_workspace))
+        .route("/workspaces/{id}/open", post(open_workspace_external))
         .route("/browse", get(browse_dir))
         .route("/tasks", get(list_tasks).post(create_task))
         .route(

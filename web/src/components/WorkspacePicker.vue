@@ -2,10 +2,38 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { api, type BrowseResult, type Workspace } from '../api'
 
+const props = defineProps<{ initialPath?: string }>()
+
 const emit = defineEmits<{
   close: []
   opened: [workspace: Workspace]
 }>()
+
+const LAST_DIR_KEY = 'ai-team.last-opened-dir'
+
+function readLastDir(): string {
+  try {
+    return localStorage.getItem(LAST_DIR_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function saveLastDir(path: string) {
+  try {
+    localStorage.setItem(LAST_DIR_KEY, path)
+  } catch {
+    /* 隐私模式下写不了 localStorage，忽略 */
+  }
+}
+
+function forgetLastDir() {
+  try {
+    localStorage.removeItem(LAST_DIR_KEY)
+  } catch {
+    /* 同上 */
+  }
+}
 
 const input = ref('')
 const result = ref<BrowseResult | null>(null)
@@ -13,7 +41,7 @@ const loading = ref(false)
 const submitting = ref(false)
 const error = ref('')
 
-async function go(path?: string) {
+async function go(path?: string, fallback = true) {
   loading.value = true
   error.value = ''
   try {
@@ -21,6 +49,12 @@ async function go(path?: string) {
     result.value = next
     input.value = next.path
   } catch (err) {
+    // 记住的目录可能已被删除或改名，退回默认位置重新开始。
+    if (fallback && path) {
+      forgetLastDir()
+      loading.value = false
+      return go('', false)
+    }
     error.value = (err as Error).message
   } finally {
     loading.value = false
@@ -42,6 +76,7 @@ async function confirm() {
   error.value = ''
   try {
     const workspace = await api.openWorkspace(path)
+    saveLastDir(workspace.path || path)
     emit('opened', workspace)
   } catch (err) {
     error.value = (err as Error).message
@@ -56,7 +91,8 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  void go('')
+  // 优先打开上次用过的目录，其次当前会话所在目录，最后才是默认位置。
+  void go(readLastDir() || props.initialPath || '')
 })
 
 onUnmounted(() => {

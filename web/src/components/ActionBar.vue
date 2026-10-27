@@ -36,11 +36,39 @@ const pausedFromLabel = computed(() => {
   return labels[pausedFrom.value ?? ''] ?? '上一阶段'
 })
 const hasPendingChange = computed(() => Boolean(props.task?.pendingChange))
+
+/** 需求真正开工过的状态；没有这些记录说明还在讨论、没定类型。 */
+const REQ_STARTED = [
+  'docsGenerating',
+  'awaitingDocConfirm',
+  'devRunning',
+  'devFixing',
+  'reviewing',
+  'awaitingAcceptance',
+]
+
+/** 空闲：PM 还没判断出这是需求/补丁/小任务，此时不给任何操作按钮。 */
+const idle = computed(
+  () =>
+    status.value === 'chatting' &&
+    !hasPendingChange.value &&
+    !(props.task?.history ?? []).some((item) => REQ_STARTED.includes(item.to)),
+)
+
+/**
+ * 「生成文档」是兜底入口：只在已经进入 REQ 讨论、且 PM 没有给出变更建议时显示。
+ * 空闲时由 PM 判断类型；判断成小任务/补丁后，用聊天里的变更卡片操作。
+ */
+const showDocsButton = computed(() => status.value === 'chatting' && !idle.value && !hasPendingChange.value)
+
+const visible = computed(
+  () => Boolean(props.task) && !props.pendingAction && (status.value !== 'chatting' || showDocsButton.value),
+)
 </script>
 
 <template>
-  <section v-if="task && !pendingAction" class="action-bar">
-    <template v-if="status === 'chatting'">
+  <section v-if="visible" class="action-bar">
+    <template v-if="showDocsButton">
       <button
         type="button"
         class="btn primary"

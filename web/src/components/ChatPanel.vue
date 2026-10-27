@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import type { ChatMessage, Task } from '../api'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { ActivityEvent, ChatMessage, Task } from '../api'
 import { renderMarkdown } from '../markdown'
 
 const props = defineProps<{
   task: Task | null
   messages: ChatMessage[]
+  /** 动作流水（timeline.md 回放 + SSE），与聊天合并为一条时间轴。 */
+  events: ActivityEvent[]
   pendingMessage?: string | null
   sending: boolean
 }>()
@@ -48,6 +50,109 @@ const canRetry = computed(() => {
     ['chatting', 'awaitingDocConfirm'].includes(props.task?.status ?? '')
   )
 })
+const lockHint = computed(() => {
+  if (!props.task || canChat.value) return ''
+  if (readonlyBusy.value) return ''
+  if (['docsGenerating', 'reviewing', 'patchRunning', 'opsRunning'].includes(props.task.status)) {
+    return 'PM 正在执行，聊天暂不可用；结束后可继续对话。'
+  }
+  return 'Agent 正在执行，结束后可继续对话。'
+})
+
+/* ---------- 对话 / 轨迹 两条信息流 ---------- */
+
+function fmtTime(at: string): string {
+  const part = at.includes(' ') ? at.split(' ').pop() ?? at : at.split('T').pop() ?? at
+  return part.slice(0, 5) || at
+}
+
+/** 对话：chat.jsonl 的消息与事件，按文件顺序（本身就是时间序）。 */
+interface ChatRow {
+  key: string
+  role: 'user' | 'pm' | 'report' | 'sys'
+  time: string
+  text: string
+}
+
+const chatRows = computed<ChatRow[]>(() =>
+  props.messages
+    .filter((message) => message.text.trim())
+    .map((message, index) => ({
+      key: `m${index}-${message.at}`,
+      role: message.role === 'event' ? 'sys' : message.role,
+      time: fmtTime(message.at),
+      text: message.text,
+    })),
+)
+
+/** 轨迹：agent 的动作流水，按事件流到达顺序展示。 */
+interface TraceRow {
+  key: string
+  time: string
+  text: string
+  agent: 'pm' | 'dev'
+  kind: string
+}
+
+const traceRows = computed<TraceRow[]>(() =>
+  props.events.map((event, index) => ({
+    key: `e${index}-${event.at}`,
+    time: fmtTime(event.at),
+    text: event.text,
+    agent:
+      (event.agent ?? '').toLowerCase().includes('dev') || event.text.includes('开发')
+        ? 'dev'
+        : 'pm',
+    kind: event.kind,
+  })),
+)
+
+const tab = ref<'chat' | 'trace'>('chat')
+const counts = computed(() => ({ chat: chatRows.value.length, trace: traceRows.value.length }))
+
+/* ---------- 实时状态：单行原地刷新，不堆叠 ---------- */
+
+const now = ref(Date.now())
+const busySince = ref(Date.now())
+let ticker: number | undefined
+
+onMounted(() => {
+  ticker = window.setInterval(() => {
+    now.value = Date.now()
+  }, 1000)
+})
+
+onUnmounted(() => {
+  if (ticker) window.clearInterval(ticker)
+})
+
+watch(
+  () => props.task?.busy,
+  (busy) => {
+    if (busy) busySince.value = Date.now()
+  },
+)
+
+const liveRow = computed<TraceRow | null>(() => {
+  if (!props.task?.busy) return null
+  return traceRows.value.length ? traceRows.value[traceRows.value.length - 1] : null
+})
+
+const liveElapsed = computed(() => {
+  if (!liveRow.value) return ''
+  const seconds = Math.max(0, Math.round((now.value - busySince.value) / 1000))
+  if (seconds < 60) return `用时 ${seconds} 秒`
+  return `用时 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+})
+
+/** 从轨迹文本里取出工具名，例如「调用 write（…）」→ write。 */
+function toolName(text: string): string {
+  const matched = text.match(/^(?:调用\s*)?([A-Za-z_][A-Za-z0-9_-]*)/)
+  return matched ? matched[1] : 'agent'
+}
+
+/* ---------- 动作与变更卡片 ---------- */
+
 const pendingAction = computed(() => props.task?.pendingAction ?? null)
 const actionLabel = computed(() => {
   const labels = {
@@ -110,11 +215,23 @@ const changeHint = computed(() => {
     return 'PM 会先补充当前 REQ 文档，再让开发在原来的会话里修改。'
   }
   if (change.value.kind === 'ops') {
-    return change.value.commit
-      ? 'PM 直接处理文档，完成后由调度器提交 git。'
-      : 'PM 直接处理 README、文档或 CHANGELOG，不启动开发。'
+    const base = change.value.commit
+      ? 'PM 直接处理文档，完成后由调度器提交到项目仓库（只包含本次改动的文件）。'
+      : 'PM 直接写 README、文档或 CHANGELOG，不启动开发、不开 REQ。'
+    return props.task?.status === 'chatting'
+      ? `${base}当前会话还没交付过需求，这次小任务会直接执行。`
+      : base
   }
   return `会创建 ${nextIterationId.value}，旧需求文档保持不变。`
+})
+
+/** 小任务在需求讨论阶段也能直接确认；其余变更仍要等需求交付。 */
+const canConfirmChange = computed(() => {
+  if (!change.value || props.task?.busy) return false
+  if (awaitingAcceptance.value) return false
+  const status = props.task?.status ?? ''
+  if (['accepted', 'delivered'].includes(status)) return true
+  return change.value.kind === 'ops' && status === 'chatting'
 })
 const awaitingAcceptance = computed(() => props.task?.status === 'awaitingAcceptance')
 const nextIterationId = computed(() => {
@@ -137,13 +254,21 @@ watch(
   () => scrollToBottom(),
 )
 watch(
+  () => props.events.length,
+  () => scrollToBottom(),
+)
+watch(
   () => props.pendingMessage,
   () => scrollToBottom(),
 )
 watch(
   () => props.task?.id,
-  () => scrollToBottom(),
+  () => {
+    tab.value = 'chat'
+    scrollToBottom()
+  },
 )
+watch(tab, () => scrollToBottom())
 
 function send() {
   const text = draft.value.trim()
@@ -162,100 +287,206 @@ function onKeydown(event: KeyboardEvent) {
 
 <template>
   <section class="chat">
-    <div ref="scroller" class="messages">
+    <div class="chat-tabs">
+      <button type="button" class="ctab" :class="{ on: tab === 'chat' }" @click="tab = 'chat'">
+        对话 <span class="n">{{ counts.chat }}</span>
+      </button>
+      <button type="button" class="ctab" :class="{ on: tab === 'trace' }" @click="tab = 'trace'">
+        轨迹 <span class="n">{{ counts.trace }}</span>
+      </button>
+      <span class="spacer"></span>
+      <span v-if="task?.busy" class="live-chip"><i></i>执行中</span>
+    </div>
+
+    <div ref="scroller" class="stream">
+      <!-- 实时状态：单行原地刷新，不堆叠 -->
+      <div v-if="liveRow && tab === 'chat'" class="live-line">
+        <span class="live-spinner"></span>
+        <span class="live-label">正在执行</span>
+        <span class="live-text" :title="liveRow.text">{{ liveRow.text }}</span>
+        <span class="live-time">{{ liveElapsed }}</span>
+      </div>
+
       <div v-if="!task" class="placeholder">
         <h2>选择一个会话，或新建一个</h2>
-        <p>左边是会话，中间和 PM 聊需求，右边看进度和文件。</p>
+        <p>左边是会话，中间是对话与轨迹，右边看遥测和文件。</p>
       </div>
 
-      <div v-else-if="!messages.length" class="placeholder">
-        <h2>和项目经理聊聊你的需求</h2>
-        <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
-        <p class="hint">聊清楚后，点上方「生成文档」。</p>
-      </div>
-
-      <template v-for="(message, index) in messages" :key="`${message.at}-${index}`">
-        <div v-if="message.role === 'event'" class="event-row">
-          <span class="event-badge">系统</span>
-          <span class="event-text">{{ message.text }}</span>
-          <span class="event-time">{{ message.at.slice(11) }}</span>
+      <!-- 轨迹：agent 的 read / write / bash 等动作，按到达顺序 -->
+      <template v-else-if="tab === 'trace'">
+        <div v-if="!traceRows.length" class="placeholder">
+          <h2>还没有轨迹</h2>
+          <p>Agent 执行时的 read、write、bash 等动作会实时出现在这里。</p>
         </div>
-        <div v-else-if="message.role === 'report'" class="msg report">
-          <div class="bubble">
-            <div class="text markdown" v-html="renderMarkdown(message.text)"></div>
-            <span class="time">PM · 审查报告 · {{ message.at.slice(11) }}</span>
-          </div>
-        </div>
-        <div v-else class="msg" :class="message.role">
-          <div class="bubble">
-            <div class="text markdown" v-html="renderMarkdown(message.text)"></div>
-            <span class="time">{{ message.role === 'user' ? '你' : 'PM' }} · {{ message.at.slice(11) }}</span>
-          </div>
+        <div
+          v-for="row in traceRows"
+          :key="row.key"
+          class="trace-row"
+          :class="[row.kind, { fail: row.text.includes('失败') }]"
+        >
+          <span class="trace-time">{{ row.time }}</span>
+          <span class="trace-tool">{{ toolName(row.text) }}</span>
+          <span class="trace-agent">{{ row.agent === 'dev' ? '开发' : 'PM' }}</span>
+          <span class="trace-text">{{ row.text }}</span>
         </div>
       </template>
 
-      <div v-if="pendingAction" class="change-card action-card">
-        <div class="change-head">
-          PM 动作提案
-          <span class="change-kind">{{ actionLabel }}</span>
+      <!-- 对话：PM/你的消息与事件 -->
+      <template v-else>
+        <div v-if="!chatRows.length && !pendingAction && !change" class="placeholder">
+          <h2>和项目经理聊聊你的需求</h2>
+          <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
+          <p class="hint">聊清楚后，点上方「生成文档」。</p>
         </div>
-        <p class="change-reason">{{ pendingAction.reason }}</p>
-        <p v-if="pendingAction.kind === 'rejectAcceptance'" class="change-hint">
-          {{ actionHint }}
-        </p>
-        <p
-          v-if="pendingAction.kind === 'rejectAcceptance' && pendingAction.note"
-          class="change-reason"
-        >
-          {{ pendingAction.note }}
-        </p>
-        <p class="change-hint">
-          确认后才会执行；取消不会改变当前状态。
-        </p>
-        <div class="change-actions">
-          <button
-            type="button"
-            class="btn primary small"
-            :disabled="Boolean(task?.busy)"
-            @click="emit('confirmAction')"
+
+        <template v-for="row in chatRows" :key="row.key">
+          <!-- 对话 -->
+          <div
+            v-if="row.role === 'user' || row.role === 'pm'"
+            class="row"
+            :class="`r-${row.role}`"
           >
-            确认执行
-          </button>
-          <button type="button" class="btn ghost small" @click="emit('dismissAction')">
-            取消
-          </button>
+            <span class="gut">{{ row.time }}</span>
+            <span class="spine"><span class="avatar" :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</span></span>
+            <div class="cont">
+              <div class="row-head">
+                <b :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</b>
+                <span class="tag">{{ row.role === 'user' ? 'user' : 'assistant' }}</span>
+                <time>{{ row.time }}</time>
+              </div>
+              <div class="bubble" :class="row.role">
+                <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 复审报告 -->
+          <div v-else-if="row.role === 'report'" class="row r-report">
+            <span class="gut">{{ row.time }}</span>
+            <span class="spine"><span class="avatar report">
+              <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
+            </span></span>
+            <div class="cont">
+              <div class="row-head">
+                <b class="report">PM · 审查报告</b>
+                <span class="tag">review</span>
+                <time>{{ row.time }}</time>
+              </div>
+              <div class="report-card">
+                <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 事件 -->
+          <div v-else class="row r-evt">
+            <span class="gut">{{ row.time }}</span>
+            <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
+            <div class="cont">
+              <div class="evt-line">
+                <span class="evt-kind">事件</span>
+                <span class="evt-text">{{ row.text }}</span>
+                <time>{{ row.time }}</time>
+              </div>
+            </div>
+          </div>
+        </template>
+
+      <!-- 发送中的消息 -->
+        <div v-if="sending && pendingMessage" class="row r-user">
+        <span class="gut">now</span>
+        <span class="spine"><span class="avatar user">你</span></span>
+        <div class="cont">
+          <div class="row-head"><b class="user">你</b><span class="tag">user</span><time>发送中</time></div>
+          <div class="bubble user">
+            <div class="text markdown" v-html="renderMarkdown(pendingMessage)"></div>
+          </div>
         </div>
       </div>
 
-      <div v-if="change" class="change-card">
-        <div class="change-head">
-          PM 变更建议
-          <span class="change-kind">{{ changeKindLabel }}</span>
-        </div>
-        <strong class="change-title">{{ change.title }}</strong>
-        <p class="change-reason">{{ change.reason }}</p>
-        <p class="change-hint">{{ changeHint }}</p>
-        <div class="change-actions">
-          <button
-            v-if="createableChange || actionableChange"
-            type="button"
-            class="btn primary small"
-            :disabled="
-              awaitingAcceptance ||
-              Boolean(task?.busy) ||
-              !['accepted', 'delivered'].includes(task?.status ?? '')
-            "
-            @click="emit('confirmChange')"
-          >
-            {{ changeActionLabel }}
-          </button>
-          <button type="button" class="btn ghost small" @click="emit('dismissChange')">
-            暂不处理
-          </button>
+      <!-- PM 思考中 -->
+        <div v-if="sending" class="row r-pm">
+        <span class="gut">now</span>
+        <span class="spine"><span class="avatar pm typing"><span></span><span></span><span></span></span></span>
+        <div class="cont">
+          <div class="tool-line muted">PM 正在思考…</div>
         </div>
       </div>
 
-      <div v-else-if="suspendedChange" class="change-card paused">
+      <!-- 动作提案 -->
+        <div v-if="pendingAction" class="row r-act">
+        <span class="gut">now</span>
+        <span class="spine"><span class="avatar act">
+          <svg viewBox="0 0 24 24" class="i"><path d="M8 5l11 7-11 7z" /></svg>
+        </span></span>
+        <div class="cont">
+          <div class="row-head">
+            <b class="act">PM 动作提案</b>
+            <span class="tag accent">{{ actionLabel }}</span>
+            <time>待确认</time>
+          </div>
+          <div class="act-card">
+            <p class="change-reason">{{ pendingAction.reason }}</p>
+            <p v-if="pendingAction.kind === 'rejectAcceptance'" class="change-hint">
+              {{ actionHint }}
+            </p>
+            <p
+              v-if="pendingAction.kind === 'rejectAcceptance' && pendingAction.note"
+              class="change-reason"
+            >
+              {{ pendingAction.note }}
+            </p>
+            <p class="change-hint">确认后才会执行；取消不会改变当前状态。</p>
+            <div class="change-actions">
+              <button
+                type="button"
+                class="btn primary small"
+                :disabled="Boolean(task?.busy)"
+                @click="emit('confirmAction')"
+              >
+                确认执行
+              </button>
+              <button type="button" class="btn ghost small" @click="emit('dismissAction')">
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 变更建议 -->
+        <div v-if="change" class="row r-act">
+        <span class="gut">now</span>
+        <span class="spine"><span class="avatar pm">PM</span></span>
+        <div class="cont">
+          <div class="row-head">
+            <b class="pm">PM 变更建议</b>
+            <span class="tag">{{ changeKindLabel }}</span>
+            <time>待处理</time>
+          </div>
+          <div class="change-card">
+            <strong class="change-title">{{ change.title }}</strong>
+            <p class="change-reason">{{ change.reason }}</p>
+            <p class="change-hint">{{ changeHint }}</p>
+            <div class="change-actions">
+              <button
+                v-if="createableChange || actionableChange"
+                type="button"
+                class="btn primary small"
+                :disabled="!canConfirmChange"
+                @click="emit('confirmChange')"
+              >
+                {{ changeActionLabel }}
+              </button>
+              <button type="button" class="btn ghost small" @click="emit('dismissChange')">
+                暂不处理
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+        <div v-else-if="suspendedChange" class="change-card paused suspended-card">
         <div class="change-head">
           REQ 草稿已暂停
           <span class="change-kind">{{ changeKindLabel }}</span>
@@ -267,23 +498,13 @@ function onKeydown(event: KeyboardEvent) {
         </p>
       </div>
 
-      <div v-if="sending && pendingMessage" class="msg user">
-        <div class="bubble">
-          <div class="text markdown" v-html="renderMarkdown(pendingMessage)"></div>
-          <span class="time">你 · 发送中</span>
+        <div v-if="canRetry" class="retry-row">
+          <span>PM 没有回复这条消息，可能已被中断。</span>
+          <button type="button" class="btn ghost small" @click="emit('retry')">
+            重试 PM 回复
+          </button>
         </div>
-      </div>
-
-      <div v-if="sending" class="msg pm">
-        <div class="bubble typing"><span></span><span></span><span></span> PM 正在思考…</div>
-      </div>
-
-      <div v-if="canRetry" class="retry-row">
-        <span>PM 没有回复这条消息，可能已被中断。</span>
-        <button type="button" class="btn ghost small" @click="emit('retry')">
-          重试 PM 回复
-        </button>
-      </div>
+      </template>
     </div>
 
     <div v-if="task && $slots.actions" class="chat-actions">
@@ -291,41 +512,49 @@ function onKeydown(event: KeyboardEvent) {
     </div>
 
     <div class="composer">
-      <textarea
-        v-model="draft"
-        rows="2"
-        :disabled="!canChat || sending"
-        :placeholder="
-          !task
-            ? '先选择或新建会话'
-            : readonlyBusy
-              ? '开发执行中，可以问 PM 进度；PM 只读回答，不会改文件'
-              : task.busy
-                ? 'PM 正在执行，结束后可继续聊'
-                : task.status === 'awaitingDocConfirm'
-                  ? '告诉 PM 要改哪里，例如：AC-3 写得不清楚，标题改成 V2'
-                  : '描述你的需求，Enter 发送，Shift+Enter 换行'
-        "
-        @keydown="onKeydown"
-      ></textarea>
-      <div class="composer-tools">
-        <button
-          v-if="canPause"
-          type="button"
-          class="composer-pause"
-          @click="emit('pause')"
-        >
-          暂停
-        </button>
-        <button
-          type="button"
-          class="send"
-          :disabled="!draft.trim() || !canChat || sending"
-          @click="send"
-        >
-          发送
-        </button>
+      <p v-if="lockHint" class="composer-lock">
+        <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8v.5" /></svg>
+        {{ lockHint }}
+      </p>
+      <div class="composer-box" :class="{ locked: !canChat }">
+        <textarea
+          v-model="draft"
+          rows="1"
+          :disabled="!canChat || sending"
+          :placeholder="
+            !task
+              ? '先选择或新建会话'
+              : readonlyBusy
+                ? '开发执行中，可以问 PM 进度；PM 只读回答，不会改文件'
+                : task.busy
+                  ? 'PM 正在执行，结束后可继续聊'
+                  : task.status === 'awaitingDocConfirm'
+                    ? '告诉 PM 要改哪里，例如：AC-3 写得不清楚，标题改成 V2'
+                    : '描述你的需求，Enter 发送，Shift+Enter 换行'
+          "
+          @keydown="onKeydown"
+        ></textarea>
+        <div class="composer-tools">
+          <button
+            v-if="canPause"
+            type="button"
+            class="composer-pause"
+            title="暂停当前 Agent"
+            @click="emit('pause')"
+          >
+            <svg viewBox="0 0 24 24" class="i"><rect x="7" y="5" width="3.4" height="14" rx="1" /><rect x="13.6" y="5" width="3.4" height="14" rx="1" /></svg>
+          </button>
+          <button
+            type="button"
+            class="send"
+            :disabled="!draft.trim() || !canChat || sending"
+            @click="send"
+          >
+            <svg viewBox="0 0 24 24" class="i"><path d="M4.5 12l15-7.5-4 15-4-5.5-7-2z" /></svg>
+          </button>
+        </div>
       </div>
+      <p class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</p>
     </div>
   </section>
 </template>

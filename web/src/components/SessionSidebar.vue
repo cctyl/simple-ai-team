@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import type { Task, Workspace } from '../api'
 
 const props = defineProps<{
@@ -17,6 +17,7 @@ const emit = defineEmits<{
   rename: [id: string, title: string]
   delete: [id: string]
   openDir: []
+  openSettings: []
 }>()
 
 interface Group {
@@ -24,7 +25,6 @@ interface Group {
   name: string
   path: string
   exists: boolean
-  legacy: boolean
   tasks: Task[]
 }
 
@@ -53,46 +53,97 @@ function toggle(id: string) {
   }
 }
 
-function isCollapsed(group: Group): boolean {
-  // 当前会话所在分组永远展开，避免选中后“看不见自己”。
-  if (group.tasks.some((task) => task.id === props.currentId)) return false
-  return collapsed.value.includes(group.id)
+/* ---------- 搜索 ---------- */
+
+const searching = ref(false)
+const query = ref('')
+const searchInput = ref<HTMLInputElement | null>(null)
+
+function toggleSearch() {
+  searching.value = !searching.value
+  if (!searching.value) query.value = ''
+  else void nextTick(() => searchInput.value?.focus())
 }
+
+function closeSearch() {
+  searching.value = false
+  query.value = ''
+}
+
+/* ---------- 分组与过滤 ---------- */
 
 const groups = computed<Group[]>(() => {
   const byId = new Map<string, Group>()
   for (const workspace of props.workspaces) {
+    // 旧布局的虚拟工作区不再展示。
+    if (workspace.legacy) continue
     byId.set(workspace.id, {
       id: workspace.id,
       name: workspace.name,
       path: workspace.path,
       exists: workspace.exists,
-      legacy: workspace.legacy,
       tasks: [],
     })
   }
   for (const task of props.tasks) {
+    if (task.workspaceId === 'legacy') continue
     let group = byId.get(task.workspaceId)
     if (!group) {
       // 工作区列表还没刷新时，用任务自带的目录先兜住，避免会话凭空消失。
       group = {
         id: task.workspaceId,
-        name: task.workspaceId === 'legacy' ? '旧会话' : '未登记的工作区',
+        name: '未登记的工作区',
         path: task.workDir,
         exists: true,
-        legacy: task.workspaceId === 'legacy',
         tasks: [],
       }
       byId.set(task.workspaceId, group)
     }
     group.tasks.push(task)
   }
-  return [...byId.values()].filter(
-    (group) => group.tasks.length > 0 || !group.legacy,
-  )
+  return [...byId.values()]
 })
 
-const totalSessions = computed(() => props.tasks.length)
+const filteredGroups = computed<Group[]>(() => {
+  const keyword = query.value.trim().toLowerCase()
+  if (!keyword) return groups.value
+  return groups.value
+    .map((group) => {
+      const wsMatch = group.name.toLowerCase().includes(keyword) || group.path.toLowerCase().includes(keyword)
+      const tasks = wsMatch
+        ? group.tasks
+        : group.tasks.filter((task) => task.title.toLowerCase().includes(keyword))
+      if (!wsMatch && !tasks.length) return null
+      return { ...group, tasks }
+    })
+    .filter((group): group is Group => Boolean(group))
+})
+
+function expanded(group: Group): boolean {
+  // 搜索时自动展开有匹配的分组；平时尊重用户折叠记录。
+  if (searching.value && query.value.trim()) return true
+  return !collapsed.value.includes(group.id)
+}
+
+function isCurrentGroup(group: Group): boolean {
+  return group.tasks.some((task) => task.id === props.currentId)
+}
+
+/* ---------- 相对时间 ---------- */
+
+function relTime(value: string): string {
+  const time = Date.parse(value.includes('T') ? value : value.replace(' ', 'T'))
+  if (!Number.isFinite(time)) return value.slice(5, 10)
+  const diff = Date.now() - time
+  const minute = 60_000
+  const hour = 60 * minute
+  const day = 24 * hour
+  if (diff < minute) return '刚刚'
+  if (diff < hour) return `${Math.floor(diff / minute)} 分钟`
+  if (diff < day) return `${Math.floor(diff / hour)} 小时`
+  if (diff < 30 * day) return `${Math.floor(diff / day)} 天`
+  return `${Math.floor(diff / (30 * day))} 个月`
+}
 
 function statusTone(task: Task): string {
   if (task.status === 'paused') return 'paused'
@@ -102,8 +153,42 @@ function statusTone(task: Task): string {
   return 'idle'
 }
 
-function shortTime(value: string): string {
-  return value.slice(5, 16)
+/* ---------- 深色悬浮提示 ---------- */
+
+const tip = ref<{ show: boolean; x: number; y: number; title: string; lines: string[] }>({
+  show: false,
+  x: 0,
+  y: 0,
+  title: '',
+  lines: [],
+})
+
+function placeTip(event: MouseEvent, title: string, lines: string[]) {
+  // 提示框显示在行的正下方，避免盖住行右侧的悬停按钮。
+  const el = event.currentTarget as HTMLElement | null
+  const rect = el?.getBoundingClientRect()
+  if (!rect) {
+    tip.value = { show: false, x: 0, y: 0, title: '', lines: [] }
+    return
+  }
+  const width = Math.max(rect.width, 220)
+  const x = Math.max(8, Math.min(rect.left, window.innerWidth - width - 12))
+  const estimatedHeight = 36 + lines.length * 17
+  let y = rect.bottom + 6
+  if (y + estimatedHeight > window.innerHeight - 8) y = rect.top - estimatedHeight - 6
+  tip.value = { show: true, x, y, title, lines }
+}
+
+function showWorkspaceTip(event: MouseEvent, group: Group) {
+  placeTip(event, group.name, [group.path, `会话 ${group.tasks.length}`])
+}
+
+function showSessionTip(event: MouseEvent, task: Task) {
+  placeTip(event, task.title, [task.statusLabel, `更新于 ${task.updatedAt.slice(0, 16).replace('T', ' ')}`])
+}
+
+function hideTip() {
+  tip.value.show = false
 }
 
 function rename(task: Task) {
@@ -117,90 +202,131 @@ function rename(task: Task) {
 <template>
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-mark">AI</div>
-      <div>
-        <h1>AI Team</h1>
-        <p>PM × 开发调度台</p>
-      </div>
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" class="i"><path d="M4 7l8-4 8 4v10l-8 4-8-4z" /><path d="M12 3v18M4 7l8 4 8-4" /></svg>
+      </span>
+      <h1>AI Team</h1>
+      <span class="brand-badge">调度台</span>
     </div>
 
-    <button class="new-session" type="button" :disabled="creating" @click="emit('openDir')">
-      <span class="plus">+</span> 打开目录
+    <button class="primary-action" type="button" :disabled="creating" @click="emit('openDir')">
+      <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 8.5v7M8.5 12h7" /></svg>
+      打开目录
     </button>
 
-    <div class="session-head">
+    <div class="section-head">
       <span>工作区</span>
-      <span class="count">{{ totalSessions }}</span>
+      <span class="sp"></span>
+      <button
+        type="button"
+        class="tool-btn"
+        :class="{ on: searching }"
+        title="搜索工作区或会话"
+        @click="toggleSearch"
+      >
+        <svg viewBox="0 0 24 24" class="i"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></svg>
+      </button>
+      <button type="button" class="tool-btn" title="打开一个项目目录" @click="emit('openDir')">
+        <svg viewBox="0 0 24 24" class="i"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
     </div>
 
-    <div class="session-list" role="list">
-      <section v-for="group in groups" :key="group.id" class="ws-group">
+    <div v-if="searching" class="search-row">
+      <input
+        ref="searchInput"
+        v-model="query"
+        type="text"
+        class="search-input"
+        placeholder="搜索工作区或会话…"
+        @keydown.esc="closeSearch"
+      />
+    </div>
+
+    <div class="nav-list" @scroll="hideTip">
+      <section v-for="group in filteredGroups" :key="group.id" class="ws-node">
         <button
           type="button"
-          class="ws-head"
+          class="ws-row"
+          :class="{ active: isCurrentGroup(group) && !expanded(group) }"
           :title="group.path"
           @click="toggle(group.id)"
+          @mouseenter="showWorkspaceTip($event, group)"
+          @mouseleave="hideTip"
         >
-          <span class="ws-caret" :class="{ open: !isCollapsed(group) }">▸</span>
-          <span class="ws-main">
-            <span class="ws-name">
-              {{ group.name }}
-              <span v-if="!group.exists" class="ws-missing">目录不存在</span>
+          <svg viewBox="0 0 24 24" class="i ws-caret" :class="{ open: expanded(group) }"><path d="M9 6l6 6-6 6" /></svg>
+          <svg viewBox="0 0 24 24" class="i ws-folder"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+          <span class="ws-name">{{ group.name }}</span>
+          <span v-if="!group.exists" class="ws-missing">目录不存在</span>
+          <span v-else class="ws-count-badge">{{ group.tasks.length }}</span>
+          <span
+            v-if="group.exists"
+            class="ws-actions"
+            :class="{ pending: creating && creatingIn === group.id }"
+          >
+            <span
+              class="icon-btn"
+              :title="creating && creatingIn === group.id ? '创建中…' : '在此目录新建会话'"
+              @click.stop="emit('create', group.id)"
+            >
+              <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 8.5v7M8.5 12h7" /></svg>
             </span>
-            <span class="ws-path">{{ group.path }}</span>
           </span>
-          <span class="ws-count">{{ group.tasks.length }}</span>
         </button>
 
-        <div v-show="!isCollapsed(group)" class="ws-body">
+        <div v-show="expanded(group)" class="ws-children">
           <button
             v-for="task in group.tasks"
             :key="task.id"
             type="button"
-            class="session-item"
+            class="sess-row"
             :class="{ active: task.id === currentId }"
-            role="listitem"
             @click="emit('select', task.id)"
+            @mouseenter="showSessionTip($event, task)"
+            @mouseleave="hideTip"
           >
             <span class="dot" :class="statusTone(task)"></span>
-            <span class="session-main">
-              <span class="session-title" :title="task.title">{{ task.title }}</span>
-              <span class="session-meta">
-                {{ task.statusLabel }}
-                <span v-if="task.rejectCount"> · 打回 {{ task.rejectCount }}</span>
-                · {{ shortTime(task.updatedAt) }}
+            <span class="sess-title" :title="task.title">{{ task.title }}</span>
+            <span class="sess-time">{{ relTime(task.updatedAt) }}</span>
+            <span class="sess-actions">
+              <span class="icon-btn" title="重命名" @click.stop="rename(task)">
+                <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg>
               </span>
-            </span>
-            <span class="session-actions">
-              <span class="icon-btn" title="重命名" @click.stop="rename(task)">✎</span>
               <span
                 class="icon-btn danger"
                 title="删除会话（只从列表移除，文件保留）"
                 @click.stop="emit('delete', task.id)"
-                >✕</span
               >
+                <svg viewBox="0 0 24 24" class="i"><path d="M6 6l12 12M18 6L6 18" /></svg>
+              </span>
             </span>
           </button>
 
           <p v-if="!group.tasks.length" class="ws-empty">
-            {{ group.legacy ? '没有历史会话' : '还没有会话' }}
+            还没有会话，悬停工作区行点 ⊕ 新建
           </p>
-          <button
-            v-if="!group.legacy && group.exists"
-            type="button"
-            class="ws-new"
-            :disabled="creating"
-            @click="emit('create', group.id)"
-          >
-            {{ creating && creatingIn === group.id ? '创建中…' : '+ 在此目录新建会话' }}
-          </button>
         </div>
       </section>
 
-      <p v-if="!loading && !groups.length" class="empty">
-        还没有工作区。点上面「打开目录」，选一个项目目录开始。
+      <p v-if="!loading && !filteredGroups.length" class="empty">
+        {{ query ? '没有匹配的工作区或会话' : '还没有工作区。点上面「打开目录」，选一个项目目录开始。' }}
       </p>
       <p v-if="loading && !groups.length" class="empty">加载中…</p>
+    </div>
+
+    <div class="sidebar-foot">
+      <button type="button" class="foot-btn" @click="emit('openSettings')">
+        <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.9.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.7 8a1.7 1.7 0 0 0-.4-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
+        设置
+      </button>
+    </div>
+
+    <div
+      v-if="tip.show"
+      class="tip"
+      :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
+    >
+      <b>{{ tip.title }}</b>
+      <span v-for="(line, index) in tip.lines" :key="index">{{ line }}</span>
     </div>
   </aside>
 </template>

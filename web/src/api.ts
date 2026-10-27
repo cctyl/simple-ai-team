@@ -215,6 +215,12 @@ export const api = {
     request<Workspace>('/workspaces', { method: 'POST', body: JSON.stringify({ path, name }) }),
   removeWorkspace: (id: string) =>
     request<void>(`/workspaces/${id}`, { method: 'DELETE' }),
+  /** 用外部程序打开工作区目录：文件管理器 / VS Code / 终端。 */
+  openInApp: (id: string, target: 'explorer' | 'vscode' | 'terminal') =>
+    request<void>(`/workspaces/${id}/open`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
   browse: (path?: string) =>
     request<BrowseResult>(`/browse?path=${encodeURIComponent(path ?? '')}`),
   /** requestId 用于幂等：同一次点击重复提交时后端只建一个会话。 */

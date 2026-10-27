@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod doctor;
 mod models;
+mod opener;
 mod orchestrator;
 mod prompts;
 mod protocol;

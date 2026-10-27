@@ -594,7 +594,7 @@ impl Runner {
                     | StageStatus::AwaitingDocConfirm
                     | StageStatus::AwaitingAcceptance
             );
-        let action_rule = if can_propose_action {
+        let mut action_rule = if can_propose_action {
             let allowed = match self.state.status {
                 StageStatus::Chatting => "generate_docs",
                 StageStatus::AwaitingDocConfirm => "start_dev",
@@ -607,6 +607,11 @@ impl Runner {
         } else {
             String::new()
         };
+        if self.state.status == StageStatus::Chatting && !readonly {
+            action_rule.push_str(
+                "\n注意：如果用户要的是纯文档类小任务（写 README、CHANGELOG、说明文档，不改代码），不要用 `generate_docs`，那会开一轮完整的 REQ；改用下面的 `change` 块 `kind: \"ops\"` 直接做。\n",
+            );
+        }
         let mut change_rule = if !readonly && can_propose_change {
             r#"# 变更判断
 
@@ -639,6 +644,11 @@ impl Runner {
         if !readonly && awaiting_acceptance {
             change_rule.push_str(
                 "\n当前需求仍处于「待验收」阶段：这里只暂存建议，不要创建 REQ、不要声称已创建。回复必须说明「请先验收当前需求；验收通过后再点创建 REQ，之后才生成文档」。\n",
+            );
+        }
+        if !readonly && self.state.status == StageStatus::Chatting {
+            change_rule.push_str(
+                "\n当前是「需求讨论」阶段，这个会话还没有交付过任何需求：这里只允许 `kind: \"ops\"` 的纯文档类小任务（写 README、CHANGELOG、说明文档等，不动代码）。如果用户要的是新增功能或修改代码，不要输出 `change` 块，直接告诉用户点「生成文档」走一轮 REQ。\n",
             );
         }
         let recent = self.ws.recent_timeline(12);
@@ -1017,7 +1027,7 @@ impl Runner {
     pub fn begin_change(&mut self, to: StageStatus, phase: &str, reason: &str) -> Result<()> {
         if matches!(
             self.state.status,
-            StageStatus::Accepted | StageStatus::Delivered
+            StageStatus::Chatting | StageStatus::Accepted | StageStatus::Delivered
         ) {
             self.state.change_return_status = Some(self.state.status);
         }
@@ -1293,6 +1303,17 @@ impl Runner {
         self.state.pending_change = Some(change.clone());
         self.save_change_record(&change)?;
         self.save()?;
+        // 开工前给项目目录拍快照，结束时用它精确算出本次改了哪些文件。
+        let code_root = self.ws.code_dir();
+        let snapshot_root = code_root.clone();
+        let baseline = match tokio::task::spawn_blocking(move || {
+            crate::workspace::snapshot_tree(&snapshot_root)
+        })
+        .await
+        {
+            Ok(Ok(map)) => Some(map),
+            _ => None,
+        };
         let prompt = prompts::render(
             prompts::PM_OPS,
             &[
@@ -1339,11 +1360,31 @@ impl Runner {
         // 先写变更单和 CHANGELOG，再提交，保证提交内容包含这次记录。
         self.save_change_record(&done)?;
         if change.commit {
-            match self.ws.commit_delivery(&change.id, &change.title) {
+            let Some(baseline) = baseline else {
+                self.pause("运维文档已修改，但无法统计本次改动范围，未做 git 提交")?;
+                return Ok(());
+            };
+            let diff_root = code_root.clone();
+            let changed = match tokio::task::spawn_blocking(move || {
+                crate::workspace::changed_paths(&diff_root, &baseline)
+            })
+            .await
+            {
+                Ok(Ok(paths)) => paths,
+                _ => {
+                    self.pause("运维文档已修改，但统计改动文件失败，未做 git 提交")?;
+                    return Ok(());
+                }
+            };
+            match self.ws.commit_paths(&change.id, &change.title, &changed) {
                 Ok(hash) => {
+                    let files = changed.len();
                     self.reporter
-                        .info(&format!("{} 已提交 git：{hash}", change.id));
-                    self.append_event(&format!("{} 运维任务已提交 git：{hash}", change.id));
+                        .info(&format!("{} 已提交 {files} 个文件：{hash}", change.id));
+                    self.append_event(&format!(
+                        "{} 运维任务已提交到项目仓库（{files} 个文件）：{hash}",
+                        change.id
+                    ));
                 }
                 Err(err) => {
                     self.pause(format!("运维文档已修改，但 git 提交失败：{err:#}"))?;
@@ -2111,10 +2152,14 @@ fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposa
 }
 
 /// 待验收阶段可以先暂存后续需求建议；最终创建仍需用户验收后确认。
+/// 需求讨论阶段（新会话）也允许提变更，但只能是小任务（纯文档），见 `change_rule`。
 fn can_propose_followup(status: StageStatus) -> bool {
     matches!(
         status,
-        StageStatus::AwaitingAcceptance | StageStatus::Accepted | StageStatus::Delivered
+        StageStatus::Chatting
+            | StageStatus::AwaitingAcceptance
+            | StageStatus::Accepted
+            | StageStatus::Delivered
     )
 }
 
@@ -2303,11 +2348,12 @@ mod tests {
     }
 
     #[test]
-    fn only_delivery_related_statuses_allow_followup_proposals() {
+    fn only_delivery_and_chatting_statuses_allow_followup_proposals() {
         assert!(can_propose_followup(StageStatus::AwaitingAcceptance));
         assert!(can_propose_followup(StageStatus::Accepted));
         assert!(can_propose_followup(StageStatus::Delivered));
-        assert!(!can_propose_followup(StageStatus::Chatting));
+        // 需求讨论阶段允许提变更，但只允许 ops（见 change_rule）。
+        assert!(can_propose_followup(StageStatus::Chatting));
         assert!(!can_propose_followup(StageStatus::DevRunning));
         assert!(!can_propose_followup(StageStatus::Reviewing));
     }

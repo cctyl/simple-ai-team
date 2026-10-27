@@ -59,7 +59,7 @@ Web 端有 `GET/PUT /api/config`（设置面板），保存前校验、单事务
 
 **工作区 = 用户打开的真实项目目录**。会话数据落 `<项目目录>/.ai-team/task-<工作区序号>-<时间戳>/`：`input/REQUIREMENT.md`（调度器写）、`docs/iterations/REQ-00x/`（PM 写三份文档，按 REQ 隔离）、`changes/CHG-xxx.md`（后续变更单，调度器写）、`report/iterations/REQ-00x/REVIEW-n.md`（检查报告，编号扫描目录取 max+1，与打回次数无关）、`report/changes/CHG-xxx.md`（补丁报告，开发写）、`logs/`（`<阶段>.jsonl` 事件流、`<阶段>.prompt.md` 提示词存档、`timeline.md` 中文时间线、`scheduler.log`）、`chat.jsonl`（user/pm/event，`event` 是页面系统通知、不进 PM 上下文）、`state.json`（状态台账，tmp+rename 原子写，含 `workspaceId`/`workDir`/`hidden`）。**代码不在会话目录里**：开发 agent 的 `cwd` 就是项目目录，直接改真实源码。
 
-`.ai-team/` 首次创建时写入 `.gitignore`（`*` + `!.gitignore`），保证会话数据不进用户版本库。历史任务保留旧布局 `workspaceRoot/task-<时间戳>/`（代码在该目录的 `code/` 下），`TaskWorkspace::work_dir` 为 `None` 即旧布局，按目录名是否叫 `.ai-team` 自动识别，零搬迁；网页左侧归到「旧会话」分组。
+`.ai-team/` 首次创建时写入 `.gitignore`（`*` + `!.gitignore`），保证会话数据不进用户版本库。历史任务保留旧布局 `workspaceRoot/task-<时间戳>/`（代码在该目录的 `code/` 下），`TaskWorkspace::work_dir` 为 `None` 即旧布局，按目录名是否叫 `.ai-team` 自动识别，零搬迁；后端仍会返回 `legacy` 虚拟工作区，但网页侧栏与任务列表已过滤，不再展示。
 
 **会话软删除**：`state.hidden` + `hidden_at` 只影响列表展示，会话目录与项目代码都不动；执行中的会话（`is_busy()` 或有 pause 信号）拒绝删除。会话 ID 带工作区序号（`ws-N` → `task-N-...`），所以接口只用任务 ID 就能跨工作区唯一定位。
 

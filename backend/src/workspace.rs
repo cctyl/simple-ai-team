@@ -3,8 +3,92 @@
 use crate::state::TaskState;
 use anyhow::{Context, Result, bail};
 use chrono::Local;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+/// 遍历项目目录时跳过的目录：版本库、会话数据、依赖与构建产物。
+const SNAPSHOT_SKIP: [&str; 11] = [
+    ".git",
+    META_DIR,
+    "node_modules",
+    "dist",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    "build",
+    ".idea",
+];
+
+/// 快照文件数上限；超过就不做快照，避免扫描超大仓库。
+const SNAPSHOT_LIMIT: usize = 20_000;
+
+/// 项目目录里每个文件的大小与修改时间，用来判断一次任务到底改了哪些文件。
+pub type TreeSnapshot = HashMap<String, (u64, u128)>;
+
+/// 给目录拍一张快照（相对路径 → 大小 + 修改时间）。
+pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
+    let mut map: TreeSnapshot = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if SNAPSHOT_SKIP.contains(&name.as_str()) {
+                    continue;
+                }
+                stack.push(path);
+            } else if meta.is_file() {
+                if map.len() >= SNAPSHOT_LIMIT {
+                    bail!(
+                        "项目目录文件超过 {SNAPSHOT_LIMIT} 个，无法精确统计本次改动，已跳过提交"
+                    );
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                map.insert(rel, (meta.len(), mtime));
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// 对比快照，返回本次新增 / 修改 / 删除的文件（绝对路径）。
+pub fn changed_paths(root: &Path, baseline: &TreeSnapshot) -> Result<Vec<PathBuf>> {
+    let after = snapshot_tree(root)?;
+    let mut changed: Vec<PathBuf> = Vec::new();
+    for (rel, signature) in &after {
+        if baseline.get(rel) != Some(signature) {
+            changed.push(root.join(rel));
+        }
+    }
+    for rel in baseline.keys() {
+        if !after.contains_key(rel) {
+            changed.push(root.join(rel));
+        }
+    }
+    changed.sort();
+    Ok(changed)
+}
 
 /// 目标项目目录下存放调度器数据的隐藏目录。
 pub const META_DIR: &str = ".ai-team";
@@ -566,37 +650,41 @@ impl TaskWorkspace {
         self.root.join("report/changes").join(format!("{id}.md"))
     }
 
-    /// 执行受控 git 提交：只允许交付相关路径，不 push、不 force。
+    /// 在**项目目录**里执行受控 git 提交：只提交本次任务真正改过的文件。
     ///
-    /// 任务目录第一次提交时自动 `git init`，并使用本次命令的临时身份，
-    /// 不修改用户的全局 git 配置。
-    pub fn commit_delivery(&self, change_id: &str, title: &str) -> Result<String> {
-        if !self.root.join(".git").is_dir() {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&self.root)
-                .args(["init", "-q"])
-                .status()
-                .with_context(|| "执行 git init 失败")?;
-            if !status.success() {
-                bail!("git init 失败");
-            }
+    /// - 项目目录不是 git 仓库时直接报错，不会自动 `git init` 污染用户仓库；
+    /// - 只 `git add` 传入的路径，不扫无关改动；
+    /// - 使用本次命令的临时身份，不修改用户的全局 git 配置；不 push、不 force。
+    pub fn commit_paths(&self, change_id: &str, title: &str, paths: &[PathBuf]) -> Result<String> {
+        let repo = self.code_dir();
+        if !repo.join(".git").exists() {
+            bail!(
+                "项目目录不是 git 仓库：{}。调度器不会自动创建仓库，请先在该目录 git init 或改到已有仓库的目录",
+                display_path(&repo)
+            );
         }
-
-        let allowed = ["README.md", "docs", "code", "changes", "report"];
-        let mut paths = Vec::new();
-        for path in allowed {
-            if self.root.join(path).exists() {
-                paths.push(path);
+        let mut rels: Vec<String> = Vec::new();
+        for path in paths {
+            let Ok(rel) = path.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || rel.starts_with(META_DIR) {
+                continue;
             }
+            rels.push(rel);
         }
-        if paths.is_empty() {
-            bail!("没有可提交的交付文件");
+        rels.sort();
+        rels.dedup();
+        if rels.is_empty() {
+            bail!("本次没有可提交的项目文件改动");
         }
 
         let mut add = Command::new("git");
-        add.arg("-C").arg(&self.root).arg("add").arg("--");
-        add.args(&paths);
+        add.arg("-C")
+            .arg(&repo)
+            .args(["add", "-A", "--"])
+            .args(&rels);
         let status = add.status().with_context(|| "执行 git add 失败")?;
         if !status.success() {
             bail!("git add 失败");
@@ -604,7 +692,7 @@ impl TaskWorkspace {
 
         let cached = Command::new("git")
             .arg("-C")
-            .arg(&self.root)
+            .arg(&repo)
             .args(["diff", "--cached", "--quiet"])
             .status()
             .with_context(|| "检查 git 暂存区失败")?;
@@ -621,7 +709,7 @@ impl TaskWorkspace {
                 "user.email=ai-team@local",
                 "-C",
             ])
-            .arg(&self.root)
+            .arg(&repo)
             .args(["commit", "-q", "-m", &message])
             .status()
             .with_context(|| "执行 git commit 失败")?;
@@ -1165,15 +1253,88 @@ mod tests {
     }
 
     #[test]
-    fn commit_delivery_creates_repo_and_commits_allowed_files() {
+    fn commit_paths_commits_only_given_files_in_project_repo() {
         let base = std::env::temp_dir().join(format!("ai-team-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        std::fs::write(ws.root.join("README.md"), "# test\n").unwrap();
-        let hash = ws.commit_delivery("CHG-001", "测试提交").unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        let init = Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(base.join("README.md"), "# test\n").unwrap();
+        std::fs::write(base.join("other.txt"), "keep\n").unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(&ws.root).unwrap();
+
+        let hash = ws
+            .commit_paths("CHG-001", "测试提交", &[base.join("README.md")])
+            .unwrap();
         assert!(!hash.trim().is_empty());
-        assert!(ws.root.join(".git").is_dir());
-        assert!(ws.commit_delivery("CHG-002", "空提交").is_err());
+
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(["show", "--name-only", "--pretty=format:"])
+            .output()
+            .unwrap();
+        let files = String::from_utf8_lossy(&out.stdout);
+        assert!(files.contains("README.md"));
+        assert!(!files.contains("other.txt"), "无关文件不应被提交");
+        // 会话数据目录里不会再建仓库。
+        assert!(!ws.root.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_paths_refuses_non_repo_without_init() {
+        let base = std::env::temp_dir().join(format!("ai-team-git-norepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        let err = ws
+            .commit_paths("CHG-001", "x", &[base.join("README.md")])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("不是 git 仓库"));
+        assert!(!base.join(".git").exists(), "不应偷偷 git init");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_diff_only_reports_touched_files() {
+        let base = std::env::temp_dir().join(format!("ai-team-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::write(base.join("docs/a.md"), "old").unwrap();
+        std::fs::write(base.join("keep.txt"), "keep").unwrap();
+        let baseline = snapshot_tree(&base).unwrap();
+
+        std::fs::write(base.join("docs/a.md"), "old but much longer now").unwrap();
+        std::fs::write(base.join("docs/b.md"), "new").unwrap();
+
+        let changed = changed_paths(&base, &baseline).unwrap();
+        let names: Vec<String> = changed
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, vec!["docs/a.md".to_string(), "docs/b.md".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

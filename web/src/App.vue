@@ -39,7 +39,7 @@ const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
 const events = ref<ActivityEvent[]>([])
 const files = ref<FileEntry[]>([])
-const tab = ref<'activity' | 'files'>('activity')
+const tab = ref<'tele' | 'files'>('tele')
 const selectedPath = ref<string | null>(null)
 const fileContent = ref('')
 const truncated = ref(false)
@@ -81,6 +81,44 @@ const currentWorkspace = computed<Workspace | null>(() => {
 const currentWorkspacePath = computed(
   () => currentWorkspace.value?.path ?? current.value?.workDir ?? '',
 )
+
+/** 外部打开：文件管理器 / VS Code / 终端。 */
+const openMenu = ref(false)
+const openingApp = ref('')
+const OPEN_TARGETS = [
+  { key: 'explorer', label: '文件管理器', hint: '默认' },
+  { key: 'vscode', label: 'VS Code', hint: '' },
+  { key: 'terminal', label: '终端', hint: '' },
+] as const
+
+const OPEN_LABELS: Record<string, string> = {
+  explorer: '文件管理器',
+  vscode: 'VS Code',
+  terminal: '终端',
+}
+
+function toggleOpenMenu() {
+  openMenu.value = !openMenu.value
+}
+
+async function openIn(target: 'explorer' | 'vscode' | 'terminal') {
+  openMenu.value = false
+  const workspace = currentWorkspace.value
+  if (!workspace) {
+    notify('当前会话没有关联工作区')
+    return
+  }
+  if (openingApp.value) return
+  openingApp.value = target
+  try {
+    await api.openInApp(workspace.id, target)
+    notify(`已用${OPEN_LABELS[target] ?? target}打开：${workspace.path}`)
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '打开失败')
+  } finally {
+    openingApp.value = ''
+  }
+}
 
 function notify(text: string) {
   toast.value = text
@@ -127,7 +165,8 @@ function startPolling() {
 
 async function loadTasks() {
   try {
-    tasks.value = await api.listTasks()
+    // 旧布局（workspace/task-*）里的历史会话不再展示。
+    tasks.value = (await api.listTasks()).filter((task) => task.workspaceId !== 'legacy')
   } catch (error) {
     notify((error as Error).message)
   } finally {
@@ -227,7 +266,7 @@ async function selectTask(id: string) {
   await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
   openStream(id)
   startPolling()
-  if ((current.value as Task | null)?.status === 'chatting') tab.value = 'activity'
+  if ((current.value as Task | null)?.status === 'chatting') tab.value = 'tele'
 }
 
 function newRequestId(): string {
@@ -471,7 +510,7 @@ async function submitNewRequirement() {
     newRequirementModal.value = null
     selectedPath.value = null
     fileContent.value = ''
-    tab.value = 'activity'
+    tab.value = 'tele'
     await Promise.all([loadChat(task.id), loadFiles(task.id), loadActivity(task.id)])
     notify(`已创建 ${task.iterationId}，请确认需求后生成文档`)
   } catch (error) {
@@ -492,7 +531,7 @@ async function confirmChange() {
     if (index >= 0) tasks.value[index] = task
     selectedPath.value = null
     fileContent.value = ''
-    tab.value = 'activity'
+    tab.value = 'tele'
     await Promise.all([loadChat(task.id), loadFiles(task.id), loadActivity(task.id)])
     notify(`已按建议创建 ${task.iterationId}`)
   } catch (error) {
@@ -647,12 +686,13 @@ onUnmounted(() => {
       @rename="renameTask"
       @delete="deleteTask"
       @open-dir="showPicker = true"
+      @open-settings="showSettings = true"
     />
 
     <main class="main">
       <header class="topbar">
         <div class="title-block">
-          <h2>{{ current?.title || 'AI Team 调度台' }}</h2>
+          <h2>{{ current?.title || '调度台' }}</h2>
           <p class="sub">
             <template v-if="current">
               <span class="task-id">{{ current.id }}</span>
@@ -662,7 +702,7 @@ onUnmounted(() => {
                 :title="currentWorkspacePath"
                 @click="showPicker = true"
               >
-                {{ currentWorkspace?.name || (current.workspaceId === 'legacy' ? '旧会话' : '工作区') }}
+                {{ currentWorkspace?.name || '工作区' }}
               </button>
               <span class="ws-path-inline" :title="currentWorkspacePath">
                 {{ currentWorkspacePath }}
@@ -672,10 +712,38 @@ onUnmounted(() => {
           </p>
         </div>
         <div class="top-actions">
+          <span v-if="current?.busy" class="live-chip"><i></i>执行中</span>
           <span v-if="toast" class="toast">{{ toast }}</span>
-          <button type="button" class="btn ghost small" @click="showSettings = true">
-            ⚙ 设置
-          </button>
+          <div v-if="current && currentWorkspace" class="open-wrap">
+            <button
+              type="button"
+              class="btn ghost small open-trigger"
+              :disabled="Boolean(openingApp)"
+              :title="`用外部程序打开：${currentWorkspace.path}`"
+              @click.stop="toggleOpenMenu"
+            >
+              <svg viewBox="0 0 24 24" class="i">
+                <path d="M3 7h6l2 2h10v9H3z" />
+                <path d="M12 16.5V11M9.5 13.5L12 11l2.5 2.5" />
+              </svg>
+              打开
+              <svg viewBox="0 0 24 24" class="caret"><path d="M7 10l5 5 5-5" /></svg>
+            </button>
+            <div v-if="openMenu" class="menu-scrim" @click="openMenu = false"></div>
+            <div v-if="openMenu" class="open-menu">
+              <button
+                v-for="item in OPEN_TARGETS"
+                :key="item.key"
+                type="button"
+                class="open-item"
+                :disabled="Boolean(openingApp)"
+                @click="openIn(item.key)"
+              >
+                <span>{{ item.label }}</span>
+                <em v-if="item.hint">{{ item.hint }}</em>
+              </button>
+            </div>
+          </div>
           <button
             v-if="current"
             type="button"
@@ -692,6 +760,7 @@ onUnmounted(() => {
       <ChatPanel
         :task="current"
         :messages="messages"
+        :events="events"
         :pending-message="pendingMessage"
         :sending="sending"
         @send="sendMessage"
@@ -722,7 +791,7 @@ onUnmounted(() => {
     <RightPanel
       v-if="panelVisible && current"
       :tab="tab"
-      :events="events"
+      :task="current"
       :files="files"
       :selected-path="selectedPath"
       :work-dir="currentWorkspacePath"
@@ -798,6 +867,7 @@ onUnmounted(() => {
 
     <WorkspacePicker
       v-if="showPicker"
+      :initial-path="currentWorkspacePath"
       @close="showPicker = false"
       @opened="onWorkspaceOpened"
     />
