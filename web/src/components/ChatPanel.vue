@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ActivityEvent, ChatMessage, Task } from '../api'
 import { renderMarkdown } from '../markdown'
+import FileIcon from './FileIcon.vue'
 
 const props = defineProps<{
   task: Task | null
@@ -14,6 +15,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   send: [text: string]
+  /** 点消息里的附件：交给上层弹预览窗。 */
+  openFile: [path: string]
   retry: []
   pause: []
   confirmAction: []
@@ -72,6 +75,8 @@ interface ChatRow {
   role: 'user' | 'pm' | 'report' | 'sys'
   time: string
   text: string
+  /** 消息附带的可点击文件（相对会话目录）。 */
+  files: string[]
 }
 
 const chatRows = computed<ChatRow[]>(() =>
@@ -82,8 +87,14 @@ const chatRows = computed<ChatRow[]>(() =>
       role: message.role === 'event' ? 'sys' : message.role,
       time: fmtTime(message.at),
       text: message.text,
+      files: message.files ?? [],
     })),
 )
+
+/** 附件按钮只显示文件名，完整路径放在 title 里。 */
+function baseName(path: string): string {
+  return path.split('/').pop() ?? path
+}
 
 /** 轨迹：agent 的动作流水，按事件流到达顺序展示。 */
 interface TraceRow {
@@ -395,6 +406,20 @@ function onKeydown(event: KeyboardEvent) {
               </div>
               <div class="bubble" :class="row.role">
                 <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+              </div>
+              <!-- 消息附件：文档生成后列出三份文档，点开就是预览弹窗 -->
+              <div v-if="row.files.length" class="msg-files">
+                <button
+                  v-for="file in row.files"
+                  :key="file"
+                  type="button"
+                  class="msg-file"
+                  :title="`预览 ${file}`"
+                  @click="emit('openFile', file)"
+                >
+                  <FileIcon :path="file" />
+                  <span>{{ baseName(file) }}</span>
+                </button>
               </div>
             </div>
           </div>

@@ -858,6 +858,7 @@ onUnmounted(() => {
         :pending-message="pendingForCurrent"
         :sending="sendingHere"
         @send="sendMessage"
+        @open-file="openFile"
         @retry="retryLastChat"
         @pause="pauseTask"
         @confirm-action="confirmPendingAction"

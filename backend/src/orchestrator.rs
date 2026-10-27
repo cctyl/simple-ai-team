@@ -359,6 +359,30 @@ impl Runner {
         }
     }
 
+    /// 文档齐备后以 PM 口吻汇报「生成了哪些文件」，并把文件挂成可点击的附件，
+    /// 用户在聊天里点一下就能弹窗看计划，不必再翻右侧「产物」。
+    fn announce_docs(&self, note: &str) {
+        let dir = self.ws.docs_relative();
+        let files = vec![
+            format!("{dir}/REQUIREMENT.md"),
+            format!("{dir}/ACCEPTANCE.md"),
+            format!("{dir}/HANDOFF.md"),
+        ];
+        let text = format!(
+            "{note}\n\n\
+             - 需求文档：`REQUIREMENT.md`\n\
+             - 验收标准：`ACCEPTANCE.md`\n\
+             - 交接说明：`HANDOFF.md`\n\n\
+             点下面的文件名可以直接预览；要改哪里告诉我，没问题我就开始开发。"
+        );
+        if let Err(err) =
+            chat::append(&self.ws.chat_path(), &ChatMessage::with_files("pm", &text, files))
+        {
+            self.reporter
+                .warn(&format!("写入文档清单到聊天记录失败：{err}"));
+        }
+    }
+
     fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
         self.reporter.error(&reason);
@@ -775,6 +799,7 @@ impl Runner {
                     Some(self.ws.handoff_doc().display().to_string());
                 self.state.last_error = None;
                 self.reporter.info("PM 已通过聊天更新文档");
+                self.announce_docs("文档已按刚才的讨论更新：");
             } else {
                 let reason = validation.describe();
                 self.reporter
@@ -937,6 +962,9 @@ impl Runner {
                         self.reporter
                             .warn(&format!("写入 PM 文档回复到聊天记录失败：{err}"));
                     }
+                    self.announce_docs("上面的修改已经写进文档，当前版本：");
+                } else {
+                    self.announce_docs("三份文档已经写好了：");
                 }
                 self.set_status(confirm_status, "三份文档齐备")?;
                 return Ok(());

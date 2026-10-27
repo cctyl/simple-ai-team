@@ -140,6 +140,8 @@ export interface ChatMessage {
   role: 'user' | 'pm' | 'event' | 'report'
   text: string
   at: string
+  /** 随消息附带的可点击文件（相对会话目录），点了直接弹预览。 */
+  files?: string[]
 }
 
 export interface ActivityEvent {

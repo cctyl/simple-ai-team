@@ -12,6 +12,10 @@ pub struct ChatMessage {
     pub role: String,
     pub text: String,
     pub at: String,
+    /// 随消息附带的可点击文件（相对会话目录）；前端渲染成按钮，点开就是预览弹窗。
+    /// 老记录没有这个字段，默认空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl ChatMessage {
@@ -20,6 +24,15 @@ impl ChatMessage {
             role: role.to_string(),
             text: text.to_string(),
             at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            files: Vec::new(),
+        }
+    }
+
+    /// 带附件的消息：files 用相对会话目录的路径，前端点了直接走文件预览。
+    pub fn with_files(role: &str, text: &str, files: Vec<String>) -> Self {
+        Self {
+            files,
+            ..Self::new(role, text)
         }
     }
 }
@@ -102,6 +115,26 @@ pub fn last_pending_user(messages: &[ChatMessage]) -> Option<&ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_with_files_round_trips_and_old_lines_still_parse() {
+        let msg = ChatMessage::with_files(
+            "pm",
+            "文档已生成",
+            vec!["docs/iterations/REQ-001/REQUIREMENT.md".to_string()],
+        );
+        let line = serde_json::to_string(&msg).unwrap();
+        assert!(line.contains("REQUIREMENT.md"));
+        let back: ChatMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.files.len(), 1);
+
+        // 老记录没有 files 字段，仍然要能读，且序列化时不再写空数组。
+        let old: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","text":"旧消息","at":"2026-10-01 10:00:00"}"#)
+                .unwrap();
+        assert!(old.files.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("files"));
+    }
 
     #[test]
     fn transcript_skips_event_and_report_messages() {
