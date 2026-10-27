@@ -565,9 +565,11 @@ impl Runner {
         let path = self.ws.chat_path();
         if append_user {
             chat::append(&path, &ChatMessage::new("user", message))?;
-            // 还没聊过天：用第一条用户消息当会话标题，别一直叫「新会话」。
+            // 还没聊过天：用聊天记录里的第一条用户消息当标题，
+            // 老会话首次发言时也不会被最新一句顶掉。
             if self.state.title.trim() == crate::state::DEFAULT_TITLE {
-                let title = crate::state::title_from_message(message);
+                let first = chat::first_user_text(&path).unwrap_or_else(|| message.to_string());
+                let title = crate::state::title_from_message(&first);
                 if title != crate::state::DEFAULT_TITLE {
                     self.state.set_title(title);
                     self.save()?;
@@ -643,6 +645,10 @@ impl Runner {
 - 只有用户明确说“提交/commit”且类型是 `ops` 时，在 JSON 里加 `"commit":true`；
 - 只有用户确实提出变更时才输出 `change` 块；
 - 如果用户只是问问题、聊天、确认或否定，不要输出 `change` 块；
+- **这一轮你如果还在向用户提问（有需要用户回答的问题），就不要输出 `change` 块**：先把问题问完，等用户回答后的下一轮再提议；
+- 万不得已要边问边提议时，必须在 JSON 里写 `"needsAnswer":true`，并把问题原文放进 `"questions":["...","..."]`；调度器看到这个标记会等你回答，不会自己开工；
+- 需求已经完全明确、可以直接动手时，在 JSON 里写 `"ready":true`；只是「大概知道要做什么、细节还要确认」就写 `"ready":false`（或干脆不输出 change 块）；
+- `ops` 由调度器直接执行，不要写「确认后我就开始」这类请求确认的话：信息够就直接做，信息不够就只提问、不要输出 `change` 块；
 - 不要修改任何文件，不要声称已经创建需求。
 "#
             .to_string()
@@ -2033,6 +2039,14 @@ struct RawChange {
     reason: String,
     #[serde(default)]
     commit: bool,
+    /// PM 自己声明「这一轮还在等用户回答」。
+    #[serde(default, alias = "needs_answer")]
+    needs_answer: bool,
+    #[serde(default)]
+    questions: Vec<String>,
+    /// PM 明确声明「信息齐全、可以直接动手」；缺省视为齐全，写 false 则等用户。
+    #[serde(default)]
+    ready: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2146,6 +2160,15 @@ fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposa
     } else {
         raw.kind
     };
+    // 只认结构化声明。不再用「问号 / 请确认」这类文字猜测：
+    // PM 常写「确认后我就开始」，那是陈述计划，猜错会让小任务又退回到等确认。
+    let questions: Vec<String> = raw
+        .questions
+        .into_iter()
+        .map(|question| question.trim().to_string())
+        .filter(|question| !question.is_empty())
+        .collect();
+    let needs_answer = raw.needs_answer || !questions.is_empty() || raw.ready == Some(false);
     Some(ChangeProposal {
         id: String::new(),
         kind,
@@ -2153,6 +2176,8 @@ fn parse_change_proposal(reply: &str, requirement: &str) -> Option<ChangeProposa
         reason,
         requirement: requirement.to_string(),
         status: ChangeStatus::Proposed,
+        needs_answer,
+        questions,
         result: None,
         commit: raw.commit,
         created_at: timestamp(),
@@ -2178,6 +2203,19 @@ fn stage_event_text(
     to: StageStatus,
     reason: &str,
 ) -> Option<String> {
+    // 回到「需求讨论」只在新会话里做小任务时发生（Ops/Patch 结束），
+    // 这时候必须给用户一条完成回执，否则聊天里只剩「开始处理」。
+    if to == StageStatus::Chatting {
+        return match from {
+            StageStatus::OpsRunning => Some(format!(
+                "{req_id} 运维小任务已完成：PM 已改好文档；改动可在「项目」页签对照，变更单见 CHG 记录。"
+            )),
+            StageStatus::PatchRunning => {
+                Some(format!("{req_id} 补丁已完成，回到需求讨论。"))
+            }
+            _ => None,
+        };
+    }
     let message = match to {
         StageStatus::DocsGenerating => {
             if from == StageStatus::AwaitingDocConfirm {
@@ -2217,8 +2255,8 @@ fn stage_event_text(
             format!("{req_id} PM 复审通过，请验收。")
         }
         StageStatus::Delivered => {
-            if from == StageStatus::PatchRunning {
-                format!("{req_id} 补丁已完成，回到已交付状态。")
+            if from == StageStatus::PatchRunning || from == StageStatus::OpsRunning {
+                format!("{req_id} 后续变更已完成，回到已交付状态。")
             } else {
                 format!("{req_id} PM 复审通过，已交付。")
             }
@@ -2373,6 +2411,58 @@ mod tests {
         let proposal = parse_change_proposal(reply, "按钮文字改一下").unwrap();
         assert_eq!(proposal.kind, ChangeKind::Patch);
         assert!(!proposal.kind.can_create_iteration());
+    }
+
+    #[test]
+    fn change_with_open_question_will_not_auto_start() {
+        // 显式结构化声明：带问题清单 → 不自动执行。
+        let reply = "```change\n{\"kind\":\"ops\",\"title\":\"写速览文档\",\"needsAnswer\":true,\"questions\":[\"语言用中文还是中英双份\"]}\n```";
+        let proposal = parse_change_proposal(reply, "写份说明文档").unwrap();
+        assert!(proposal.needs_answer);
+        assert_eq!(
+            proposal.questions,
+            vec!["语言用中文还是中英双份".to_string()]
+        );
+        assert!(!proposal.can_auto_start());
+
+        // 结构化声明 ready:false。
+        let reply = "```change\n{\"kind\":\"ops\",\"title\":\"写说明文档\",\"ready\":false}\n```";
+        let proposal = parse_change_proposal(reply, "写份说明文档").unwrap();
+        assert!(proposal.needs_answer);
+        assert!(!proposal.can_auto_start());
+
+        // 只是正文里出现问号/「确认后」，属于陈述计划，不据此拦自动执行。
+        let reply = "确认两点：中文还是中英双份？\n\n我先提议这个 ops 任务，确认后我就开始读项目并产出说明文件。\n\n```change\n{\"kind\":\"ops\",\"title\":\"写说明文档\"}\n```";
+        let proposal = parse_change_proposal(reply, "写份说明文档").unwrap();
+        assert!(!proposal.needs_answer, "文字猜测已移除，不再误判");
+        assert!(proposal.can_auto_start());
+
+        // 明确 ready:true：正常自动执行。
+        let reply = "纯文档任务，我按 ops 走。\n\n```change\n{\"kind\":\"ops\",\"title\":\"补 CHANGELOG\",\"ready\":true}\n```";
+        let proposal = parse_change_proposal(reply, "补一条 CHANGELOG").unwrap();
+        assert!(!proposal.needs_answer);
+        assert!(proposal.can_auto_start());
+    }
+
+    #[test]
+    fn ops_finishing_inside_new_session_emits_completion_event() {
+        let text = stage_event_text(
+            "REQ-001",
+            StageStatus::OpsRunning,
+            StageStatus::Chatting,
+            "运维任务完成",
+        )
+        .expect("新会话里的小任务结束必须给完成回执");
+        assert!(text.contains("已完成"), "实际：{text}");
+
+        // 其他回到聊天的路径不制造噪音事件。
+        assert!(stage_event_text(
+            "REQ-001",
+            StageStatus::Accepted,
+            StageStatus::Chatting,
+            "新建需求 REQ-002"
+        )
+        .is_none());
     }
 
     #[test]

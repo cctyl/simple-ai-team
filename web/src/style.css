@@ -1816,6 +1816,22 @@ button {
   line-height: 1.6;
 }
 
+/* PM 待回答的问题清单 */
+
+.change-questions {
+  margin: 7px 0 0;
+  padding: 7px 10px 7px 26px;
+  border-radius: 7px;
+  background: var(--warn-soft);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.change-questions li {
+  margin: 0;
+}
+
 .change-hint {
   margin: 6px 0 0;
   color: var(--warn);

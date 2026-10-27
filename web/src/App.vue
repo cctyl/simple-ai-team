@@ -70,6 +70,13 @@ const creatingIn = ref<string | null>(null)
 const showPicker = ref(false)
 const sending = ref(false)
 const pendingMessage = ref('')
+/** 「发送中」属于哪个会话：切走再切回时不能把气泡算到别的会话头上。 */
+const pendingTaskId = ref('')
+/** 当前会话是否正在等 PM 回复（乐观气泡只属于发起它的那个会话）。 */
+const sendingHere = computed(
+  () => sending.value && Boolean(currentId.value) && pendingTaskId.value === currentId.value,
+)
+const pendingForCurrent = computed(() => (sendingHere.value ? pendingMessage.value : ''))
 const toast = ref('')
 const showPanel = ref(true)
 const modal = ref<RejectModal | null>(null)
@@ -448,6 +455,7 @@ async function sendMessage(text: string) {
   if (!currentId.value) return
   const id = currentId.value
   sending.value = true
+  pendingTaskId.value = id
   pendingMessage.value = text
   try {
     await api.sendChat(id, text)
@@ -460,6 +468,7 @@ async function sendMessage(text: string) {
     if (current.value?.status === 'awaitingDocConfirm') await refreshDocView(id)
   } finally {
     pendingMessage.value = ''
+    pendingTaskId.value = ''
     sending.value = false
   }
 }
@@ -468,7 +477,9 @@ async function retryLastChat() {
   if (!currentId.value || sending.value) return
   const id = currentId.value
   sending.value = true
-  pendingMessage.value = messages.value.at(-1)?.text ?? ''
+  pendingTaskId.value = id
+  // 重试的是已经在列表里的那条消息，不能再叠一个乐观气泡。
+  pendingMessage.value = ''
   try {
     await api.retryChat(id)
     await loadTask(id)
@@ -479,6 +490,7 @@ async function retryLastChat() {
     if (currentId.value) await loadChat(currentId.value)
   } finally {
     pendingMessage.value = ''
+    pendingTaskId.value = ''
     sending.value = false
   }
 }
@@ -843,8 +855,8 @@ onUnmounted(() => {
         :task="current"
         :messages="messages"
         :events="events"
-        :pending-message="pendingMessage"
-        :sending="sending"
+        :pending-message="pendingForCurrent"
+        :sending="sendingHere"
         @send="sendMessage"
         @retry="retryLastChat"
         @pause="pauseTask"

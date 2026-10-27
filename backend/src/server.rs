@@ -1065,7 +1065,41 @@ async fn send_chat(
             .map_err(ApiError::internal)?
     };
     app.clear_pause(&id);
-    Ok(Json(json!({ "reply": reply })))
+
+    // 小任务（ops）是纯文档改动：PM 提出后直接开工，不再让用户点「交给 PM 处理」。
+    if !readonly {
+        if let Some(guard) = _task_guard {
+            let auto = runner
+                .state
+                .pending_change
+                .clone()
+                .filter(|change| change.can_auto_start())
+                .filter(|_| {
+                    matches!(
+                        runner.state.status,
+                        StageStatus::Chatting | StageStatus::Accepted | StageStatus::Delivered
+                    )
+                });
+            if let Some(change) = auto {
+                runner
+                    .begin_change(StageStatus::OpsRunning, "ops", "小任务自动开始")
+                    .map_err(ApiError::internal)?;
+                let app_bg = app.clone();
+                let pause_rx = app.register_pause(&id);
+                runner.set_cancel(pause_rx);
+                let task_id = id.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Err(err) = runner.run_ops(change).await {
+                        eprintln!("[运维] 执行失败：{err:#}");
+                    }
+                    app_bg.clear_pause(&task_id);
+                });
+                return Ok(Json(json!({ "reply": reply, "autoOps": true })));
+            }
+        }
+    }
+    Ok(Json(json!({ "reply": reply, "autoOps": false })))
 }
 
 async fn resume_task(

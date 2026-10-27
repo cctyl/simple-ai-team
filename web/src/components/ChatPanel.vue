@@ -203,6 +203,37 @@ const createableChange = computed(
 const actionableChange = computed(
   () => Boolean(change.value) && ['patch', 'ops'].includes(change.value?.kind ?? ''),
 )
+/** 只有「待处理」才给按钮；小任务会自动开工，卡片只做进度展示。 */
+const changePending = computed(() => (change.value?.status ?? 'proposed') === 'proposed')
+/** 小任务（ops）永远不需要点确认：要确认就直接在聊天里问。 */
+const showChangeActions = computed(
+  () => changePending.value && (change.value?.kind ?? '') !== 'ops',
+)
+const changeStatusLabel = computed(() => {
+  if (change.value?.needsAnswer && (change.value?.status ?? 'proposed') === 'proposed') {
+    return '等你回答'
+  }
+  const map: Record<string, string> = {
+    proposed: '待处理',
+    running: '执行中',
+    done: '已完成',
+    rejected: '已忽略',
+    superseded: '已替换',
+  }
+  return map[change.value?.status ?? 'proposed'] ?? '待处理'
+})
+const changeQuestions = computed(() => change.value?.questions ?? [])
+
+/**
+ * 发送中的乐观气泡：如果服务端已经把同一条用户消息写进记录（切走再切回会重新拉取），
+ * 就不要再画一遍，否则界面上会出现两条一模一样的消息。
+ */
+const showPending = computed(() => {
+  const pending = (props.pendingMessage ?? '').trim()
+  if (!props.sending || !pending) return false
+  const lastUser = [...props.messages].reverse().find((message) => message.role === 'user')
+  return (lastUser?.text ?? '').trim() !== pending
+})
 const changeActionLabel = computed(() => {
   if (change.value?.kind === 'patch') return '按补丁执行'
   if (change.value?.kind === 'ops') return '交给 PM 处理'
@@ -214,13 +245,21 @@ const changeHint = computed(() => {
   if (change.value.kind === 'patch') {
     return 'PM 会先补充当前 REQ 文档，再让开发在原来的会话里修改。'
   }
+  if (change.value.needsAnswer) {
+    return change.value.kind === 'ops'
+      ? 'PM 说还有细节要确认：直接在聊天里回它就行，不需要点按钮。'
+      : 'PM 还有问题没得到回答：先回它上面的问题；补丁类变更仍需点按钮确认。'
+  }
   if (change.value.kind === 'ops') {
+    if (!changePending.value) {
+      return change.value.status === 'done'
+        ? '小任务已完成，改动已回到对话。'
+        : '小任务已自动开始，PM 正在改文档；完成后会在这里汇报，不需要你确认。'
+    }
     const base = change.value.commit
       ? 'PM 直接处理文档，完成后由调度器提交到项目仓库（只包含本次改动的文件）。'
       : 'PM 直接写 README、文档或 CHANGELOG，不启动开发、不开 REQ。'
-    return props.task?.status === 'chatting'
-      ? `${base}当前会话还没交付过需求，这次小任务会直接执行。`
-      : base
+    return `${base}提出后会自动开始，不需要点确认。`
   }
   return `会创建 ${nextIterationId.value}，旧需求文档保持不变。`
 })
@@ -393,13 +432,13 @@ function onKeydown(event: KeyboardEvent) {
         </template>
 
       <!-- 发送中的消息 -->
-        <div v-if="sending && pendingMessage" class="row r-user">
+        <div v-if="showPending" class="row r-user">
         <span class="gut">now</span>
         <span class="spine"><span class="avatar user">你</span></span>
         <div class="cont">
           <div class="row-head"><b class="user">你</b><span class="tag">user</span><time>发送中</time></div>
           <div class="bubble user">
-            <div class="text markdown" v-html="renderMarkdown(pendingMessage)"></div>
+            <div class="text markdown" v-html="renderMarkdown(pendingMessage ?? '')"></div>
           </div>
         </div>
       </div>
@@ -462,13 +501,16 @@ function onKeydown(event: KeyboardEvent) {
           <div class="row-head">
             <b class="pm">PM 变更建议</b>
             <span class="tag">{{ changeKindLabel }}</span>
-            <time>待处理</time>
+            <time>{{ changeStatusLabel }}</time>
           </div>
           <div class="change-card">
             <strong class="change-title">{{ change.title }}</strong>
             <p class="change-reason">{{ change.reason }}</p>
+            <ul v-if="changeQuestions.length" class="change-questions">
+              <li v-for="(question, index) in changeQuestions" :key="index">{{ question }}</li>
+            </ul>
             <p class="change-hint">{{ changeHint }}</p>
-            <div class="change-actions">
+            <div v-if="showChangeActions" class="change-actions">
               <button
                 v-if="createableChange || actionableChange"
                 type="button"

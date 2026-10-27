@@ -53,6 +53,10 @@ export interface ChangeProposal {
   reason: string
   requirement: string
   status?: 'proposed' | 'running' | 'done' | 'rejected' | 'superseded'
+  /** PM 同一轮里还有待用户回答的问题：调度器不会自动执行。 */
+  needsAnswer?: boolean
+  /** 具体待回答的问题。 */
+  questions?: string[]
   result?: string | null
   commit?: boolean
   createdAt: string

@@ -268,12 +268,26 @@ pub struct ChangeProposal {
     pub requirement: String,
     #[serde(default)]
     pub status: ChangeStatus,
+    /// PM 在同一轮里还有待用户回答的问题：调度器据此不自动执行。
+    #[serde(default)]
+    pub needs_answer: bool,
+    /// 具体待回答的问题，显示在变更卡片上。
+    #[serde(default)]
+    pub questions: Vec<String>,
     #[serde(default)]
     pub result: Option<String>,
     /// 用户明确说“提交一下”时，Ops 完成后由调度器提交文档。
     #[serde(default)]
     pub commit: bool,
     pub created_at: String,
+}
+
+impl ChangeProposal {
+    /// 能否不等用户点确认就自动执行：只有纯文档小任务，
+    /// 且 PM 没有在同一条回复里留着待回答的问题。
+    pub fn can_auto_start(&self) -> bool {
+        self.kind == ChangeKind::Ops && !self.needs_answer && self.questions.is_empty()
+    }
 }
 
 /// 一个需求迭代（REQ-001、REQ-002...）。
@@ -795,6 +809,35 @@ mod tests {
     }
 
     #[test]
+    fn ops_auto_starts_only_without_open_questions() {
+        let mut proposal = ChangeProposal {
+            id: "CHG-001".to_string(),
+            kind: ChangeKind::Ops,
+            title: "补 CHANGELOG".to_string(),
+            reason: "纯文档".to_string(),
+            requirement: "补一条记录".to_string(),
+            status: ChangeStatus::Proposed,
+            needs_answer: false,
+            questions: Vec::new(),
+            result: None,
+            commit: false,
+            created_at: timestamp(),
+        };
+        assert!(proposal.can_auto_start(), "纯文档且无提问可自动执行");
+
+        proposal.needs_answer = true;
+        assert!(!proposal.can_auto_start(), "PM 声明待回答时不自动执行");
+
+        proposal.needs_answer = false;
+        proposal.questions = vec!["中文还是中英双份？".to_string()];
+        assert!(!proposal.can_auto_start(), "有问题清单时不自动执行");
+
+        proposal.kind = ChangeKind::Patch;
+        proposal.questions.clear();
+        assert!(!proposal.can_auto_start(), "补丁永远要用户确认");
+    }
+
+    #[test]
     fn suspended_change_pauses_and_resumes() {
         let mut state = TaskState::new("task-new", "新任务", 5);
         state.pending_change = Some(ChangeProposal {
@@ -804,6 +847,8 @@ mod tests {
             reason: "新增 AC".to_string(),
             requirement: "增加导出".to_string(),
             status: ChangeStatus::Proposed,
+            needs_answer: false,
+            questions: Vec::new(),
             result: None,
             commit: false,
             created_at: timestamp(),
