@@ -181,6 +181,26 @@ export interface ModelInfo {
   images?: boolean
 }
 
+/** 项目目录里的一个 git 改动。 */
+export interface GitChange {
+  /** 相对项目目录的路径（正斜杠）。 */
+  path: string
+  /** 两字母状态，如 M / A / D / R / ??。 */
+  status: string
+  /** 中文标签：新增 / 修改 / 删除 / 重命名 / 冲突。 */
+  label: string
+  /** 未跟踪的新文件：没有 diff，展示全文。 */
+  untracked: boolean
+}
+
+export interface GitChanges {
+  isRepo: boolean
+  workDir: string
+  /** 项目目录所属仓库的根（项目目录本身就是仓库根时与 workDir 一致）。 */
+  repoRoot: string | null
+  files: GitChange[]
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
     headers: { 'Content-Type': 'application/json' },
@@ -266,6 +286,14 @@ export const api = {
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
     ),
+  /** 项目目录里的 git 改动（只读）。 */
+  gitChanges: (id: string) => request<GitChanges>(`/tasks/${id}/git`),
+  gitDiff: (id: string, path: string) =>
+    request<{
+      path: string
+      lines: Array<{ op: 'add' | 'del' | 'ctx'; text: string }>
+      truncated: boolean
+    }>(`/tasks/${id}/git/diff?path=${encodeURIComponent(path)}`),
   generateDocs: (id: string, feedback?: string) =>
     request<void>(`/tasks/${id}/docs`, {
       method: 'POST',

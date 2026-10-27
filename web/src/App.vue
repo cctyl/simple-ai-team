@@ -15,6 +15,7 @@ import ActionBar from './components/ActionBar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import RightPanel from './components/RightPanel.vue'
 import FilePreviewModal from './components/FilePreviewModal.vue'
+import DiffModal from './components/DiffModal.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import WorkspacePicker from './components/WorkspacePicker.vue'
 
@@ -39,7 +40,7 @@ const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
 const events = ref<ActivityEvent[]>([])
 const files = ref<FileEntry[]>([])
-const tab = ref<'tele' | 'files'>('tele')
+const tab = ref<'tele' | 'files' | 'diff'>('tele')
 const selectedPath = ref<string | null>(null)
 const fileContent = ref('')
 const truncated = ref(false)
@@ -237,6 +238,7 @@ async function loadFiles(id: string) {
 
 async function openFile(path: string, popup = true) {
   if (!currentId.value) return
+  showDiffPreview.value = false
   selectedPath.value = path
   tab.value = 'files'
   if (popup) showFilePreview.value = true
@@ -253,6 +255,36 @@ async function openFile(path: string, popup = true) {
   }
 }
 
+/** 改动弹窗：文件 diff 一律以弹窗展示，不再塞在右下角。 */
+const diffPath = ref<string | null>(null)
+const diffLines = ref<Array<{ op: 'add' | 'del' | 'ctx'; text: string }>>([])
+const diffTruncated = ref(false)
+const diffLoading = ref(false)
+const showDiffPreview = ref(false)
+
+async function openDiff(path: string) {
+  if (!currentId.value) return
+  showFilePreview.value = false
+  diffPath.value = path
+  showDiffPreview.value = true
+  diffLoading.value = true
+  diffLines.value = []
+  diffTruncated.value = false
+  try {
+    const result = await api.gitDiff(currentId.value, path)
+    diffLines.value = result.lines
+    diffTruncated.value = result.truncated
+  } catch (error) {
+    diffLines.value = [{ op: 'ctx', text: `读取失败：${(error as Error).message}` }]
+  } finally {
+    diffLoading.value = false
+  }
+}
+
+function closeDiff() {
+  showDiffPreview.value = false
+}
+
 async function selectTask(id: string) {
   if (currentId.value === id) return
   currentId.value = id
@@ -263,6 +295,9 @@ async function selectTask(id: string) {
   selectedPath.value = null
   fileContent.value = ''
   showFilePreview.value = false
+  showDiffPreview.value = false
+  diffPath.value = null
+  diffLines.value = []
   await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
   openStream(id)
   startPolling()
@@ -794,9 +829,11 @@ onUnmounted(() => {
       :task="current"
       :files="files"
       :selected-path="selectedPath"
+      :diff-path="diffPath"
       :work-dir="currentWorkspacePath"
       @tab="tab = $event"
       @open-file="openFile"
+      @open-diff="openDiff"
     />
 
     <div v-if="modal" class="modal-mask" @click.self="modal = null">
@@ -857,6 +894,15 @@ onUnmounted(() => {
       :truncated="truncated"
       :loading="loadingFile"
       @close="showFilePreview = false"
+    />
+
+    <DiffModal
+      v-if="showDiffPreview && diffPath"
+      :path="diffPath"
+      :lines="diffLines"
+      :truncated="diffTruncated"
+      :loading="diffLoading"
+      @close="closeDiff"
     />
 
     <SettingsPanel

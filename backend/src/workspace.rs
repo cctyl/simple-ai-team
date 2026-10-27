@@ -29,6 +29,19 @@ const SNAPSHOT_LIMIT: usize = 20_000;
 /// 项目目录里每个文件的大小与修改时间，用来判断一次任务到底改了哪些文件。
 pub type TreeSnapshot = HashMap<String, (u64, u128)>;
 
+/// Windows 上 `git.exe` 是控制台程序，不设 `CREATE_NO_WINDOW` 每次调用都会闪黑窗。
+fn git_command() -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// 给目录拍一张快照（相对路径 → 大小 + 修改时间）。
 pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
     let mut map: TreeSnapshot = HashMap::new();
@@ -680,7 +693,7 @@ impl TaskWorkspace {
             bail!("本次没有可提交的项目文件改动");
         }
 
-        let mut add = Command::new("git");
+        let mut add = git_command();
         add.arg("-C")
             .arg(&repo)
             .args(["add", "-A", "--"])
@@ -690,7 +703,7 @@ impl TaskWorkspace {
             bail!("git add 失败");
         }
 
-        let cached = Command::new("git")
+        let cached = git_command()
             .arg("-C")
             .arg(&repo)
             .args(["diff", "--cached", "--quiet"])
@@ -701,7 +714,7 @@ impl TaskWorkspace {
         }
 
         let message = format!("{change_id}: {title}");
-        let status = Command::new("git")
+        let status = git_command()
             .args([
                 "-c",
                 "user.name=AI Team",
@@ -717,9 +730,9 @@ impl TaskWorkspace {
             bail!("git commit 失败");
         }
 
-        let output = Command::new("git")
+        let output = git_command()
             .arg("-C")
-            .arg(&self.root)
+            .arg(&repo)
             .args(["rev-parse", "--short", "HEAD"])
             .output()
             .with_context(|| "读取 commit hash 失败")?;

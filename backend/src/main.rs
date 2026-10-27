@@ -5,6 +5,7 @@ mod chat;
 mod cli;
 mod config;
 mod doctor;
+mod git;
 mod models;
 mod opener;
 mod orchestrator;

@@ -197,6 +197,7 @@ npm run dev
 | GET | `/api/tasks/{id}/events` | SSE 实时事件 |
 | GET | `/api/tasks/{id}/activity` | 从时间线回放历史动作 |
 | GET | `/api/tasks/{id}/files`、`/file?path=` | 文件列表 / 文本预览 |
+| GET | `/api/tasks/{id}/git`、`/git/diff?path=` | 项目目录的 git 改动列表 / 单文件逐行 diff（只读；用 `gix`（gitoxide）+ `similar` 在进程内算，不启动 `git` 子进程、不要求机器装 Git；项目目录是仓库子目录时只列它下面，`.ai-team/` 永远排除） |
 | GET | `/api/tasks/{id}/acceptance` | 验收打回弹窗用的 AC 清单 |
 | POST | `/api/tasks/{id}/docs` | 生成文档（202，后台执行） |
 | POST | `/api/tasks/{id}/docs/confirm` | 确认文档并开始开发（202） |

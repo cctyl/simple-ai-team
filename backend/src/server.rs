@@ -1289,6 +1289,57 @@ async fn read_file(
     })))
 }
 
+/// `GET /api/tasks/{id}/git`：项目目录里当前有哪些改动（只读）。
+async fn git_changes(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    let display = workspace::display_path(&dir);
+    if !crate::git::is_repo(&dir) {
+        return Ok(Json(json!({
+            "isRepo": false,
+            "workDir": display,
+            "repoRoot": serde_json::Value::Null,
+            "files": [],
+        })));
+    }
+    let files =
+        crate::git::changes(&dir).map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    // 项目目录可能只是某个仓库的子目录，这时把仓库根也告诉前端。
+    let repo_root = crate::git::repo_root(&dir).map(|path| workspace::display_path(&path));
+    Ok(Json(json!({
+        "isRepo": true,
+        "workDir": display,
+        "repoRoot": repo_root,
+        "files": files,
+    })))
+}
+
+/// `GET /api/tasks/{id}/git/diff?path=`：单个文件的 diff 文本（未跟踪文件给全文）。
+async fn git_file_diff(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    if !crate::git::is_repo(&dir) {
+        return Err(ApiError::bad_request(format!(
+            "项目目录不是 git 仓库：{}",
+            workspace::display_path(&dir)
+        )));
+    }
+    let (lines, truncated) = crate::git::file_diff(&dir, &query.path, 4000)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(json!({
+        "path": query.path,
+        "lines": lines,
+        "truncated": truncated,
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 struct DocsRequest {
     #[serde(default)]
@@ -1730,6 +1781,8 @@ pub async fn serve(
         .route("/tasks/{id}/files", get(list_files))
         .route("/tasks/{id}/acceptance", get(acceptance_items))
         .route("/tasks/{id}/file", get(read_file))
+        .route("/tasks/{id}/git", get(git_changes))
+        .route("/tasks/{id}/git/diff", get(git_file_diff))
         .route("/tasks/{id}/docs", post(generate_docs))
         .route("/tasks/{id}/docs/confirm", post(confirm_docs))
         .route("/tasks/{id}/docs/reject", post(reject_docs))

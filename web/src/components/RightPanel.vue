@@ -1,20 +1,68 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { FileEntry, Task } from '../api'
+import { computed, onMounted, ref, watch } from 'vue'
+import { api, type FileEntry, type GitChange, type Task } from '../api'
+
+type PanelTab = 'tele' | 'files' | 'diff'
 
 const props = defineProps<{
-  tab: 'tele' | 'files'
+  tab: PanelTab
   task: Task | null
   files: FileEntry[]
   selectedPath: string | null
+  /** 当前弹窗里正在看的改动文件，用于列表高亮。 */
+  diffPath?: string | null
   /** 会话数据目录与代码目录，帮助用户分清“文档在哪、代码在哪”。 */
   workDir?: string
 }>()
 
 const emit = defineEmits<{
-  tab: [value: 'tele' | 'files']
+  tab: [value: PanelTab]
   openFile: [path: string]
+  openDiff: [path: string]
 }>()
+
+/* ---- 改动 tab：项目目录的 git 状态（只读）；diff 在弹窗里看 ---- */
+
+const gitFiles = ref<GitChange[]>([])
+const gitRepo = ref(true)
+const gitRepoRoot = ref<string | null>(null)
+const gitLoading = ref(false)
+const gitError = ref('')
+
+async function loadGit() {
+  if (!props.task?.id || gitLoading.value) return
+  gitLoading.value = true
+  gitError.value = ''
+  try {
+    const res = await api.gitChanges(props.task.id)
+    gitRepo.value = res.isRepo
+    gitRepoRoot.value = res.repoRoot
+    gitFiles.value = res.files
+  } catch (err) {
+    gitError.value = err instanceof Error ? err.message : '读取改动失败'
+  } finally {
+    gitLoading.value = false
+  }
+}
+
+watch(
+  () => props.tab,
+  (value) => {
+    if (value === 'diff') loadGit()
+  },
+)
+
+watch(
+  () => props.task?.id,
+  () => {
+    gitFiles.value = []
+    gitError.value = ''
+    loadGit()
+  },
+)
+
+// 打开会话就先数一次改动，页签上的角标不用切换过去才准。
+onMounted(loadGit)
 
 const groups = computed(() => {
   const map = new Map<string, FileEntry[]>()
@@ -105,6 +153,9 @@ const phaseRows = computed(() => {
       </button>
       <button type="button" :class="{ active: tab === 'files' }" @click="emit('tab', 'files')">
         文件 <span class="count">{{ files.length }}</span>
+      </button>
+      <button type="button" :class="{ active: tab === 'diff' }" @click="emit('tab', 'diff')">
+        改动 <span class="count">{{ gitFiles.length }}</span>
       </button>
     </header>
 
@@ -204,6 +255,50 @@ const phaseRows = computed(() => {
         </div>
         <p v-if="!files.length" class="empty">这个任务还没有文件。</p>
       </div>
+    </section>
+
+    <section v-show="tab === 'diff'" class="panel-body git">
+      <p v-if="workDir" class="files-hint" :title="workDir">
+        项目目录：<span class="mono">{{ workDir }}</span>（只读对比，不会提交）
+      </p>
+
+      <p v-if="gitRepo && gitRepoRoot && gitRepoRoot !== workDir" class="git-sub">
+        项目目录是仓库 <span class="mono">{{ gitRepoRoot }}</span> 的子目录，这里只列出它下面的改动。
+      </p>
+
+      <div class="git-head">
+        <span class="git-count">
+          {{ gitLoading && !gitFiles.length ? '读取中…' : `${gitFiles.length} 个改动` }}
+        </span>
+        <button type="button" class="link-btn" :disabled="gitLoading" @click="loadGit">
+          {{ gitLoading ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
+
+      <p v-if="gitError" class="empty">{{ gitError }}</p>
+      <p v-else-if="!gitRepo" class="empty">这个目录不是 git 仓库，改动对比不可用。</p>
+      <template v-else>
+        <div class="git-list">
+          <button
+            v-for="file in gitFiles"
+            :key="file.path"
+            type="button"
+            class="git-item"
+            :class="{ active: file.path === diffPath }"
+            :title="`查看 ${file.path} 的改动`"
+            @click="emit('openDiff', file.path)"
+          >
+            <span class="git-badge" :class="{ add: file.untracked || file.status.includes('A') }">
+              {{ file.label }}
+            </span>
+            <span class="git-path">{{ file.path }}</span>
+          </button>
+          <p v-if="!gitFiles.length && !gitLoading" class="empty">
+            工作区很干净，没有未提交的改动。
+          </p>
+        </div>
+        <p class="git-tip">点任意文件，在弹出的窗口里看逐行对比。</p>
+      </template>
     </section>
   </aside>
 </template>

@@ -29,13 +29,6 @@ impl OpenTarget {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Explorer => "文件管理器",
-            Self::Code => "VS Code",
-            Self::Terminal => "终端",
-        }
-    }
 }
 
 /// 用指定程序打开目录；进程后台拉起，不等它退出。
