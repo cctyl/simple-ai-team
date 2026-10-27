@@ -151,6 +151,23 @@ export interface FileEntry {
   size: number
 }
 
+/** 项目目录里的一个文件。 */
+export interface CodeFileEntry {
+  /** 相对项目目录的路径（正斜杠）。 */
+  path: string
+  size: number
+  /** 二进制文件：不提供文本预览。 */
+  binary: boolean
+  /** 图片文件：走图片预览。 */
+  image: boolean
+}
+
+export interface CodeFiles {
+  workDir: string
+  exists: boolean
+  files: CodeFileEntry[]
+}
+
 export interface AcceptanceItem {
   id: string
   text: string
@@ -286,6 +303,15 @@ export const api = {
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
     ),
+  /** 项目目录里的文件列表；binary 为真时不给预览。 */
+  codeFiles: (id: string) => request<CodeFiles>(`/tasks/${id}/code`),
+  codeFile: (id: string, path: string) =>
+    request<{ path: string; content: string; truncated: boolean }>(
+      `/tasks/${id}/code/file?path=${encodeURIComponent(path)}`,
+    ),
+  /** 图片字节地址，直接给 `<img src>` 用（`request()` 会补 `/api`，这里自己带上）。 */
+  codeRawUrl: (id: string, path: string) =>
+    `/api/tasks/${id}/code/raw?path=${encodeURIComponent(path)}`,
   /** 项目目录里的 git 改动（只读）。 */
   gitChanges: (id: string) => request<GitChanges>(`/tasks/${id}/git`),
   gitDiff: (id: string, path: string) =>

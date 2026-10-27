@@ -565,6 +565,14 @@ impl Runner {
         let path = self.ws.chat_path();
         if append_user {
             chat::append(&path, &ChatMessage::new("user", message))?;
+            // 还没聊过天：用第一条用户消息当会话标题，别一直叫「新会话」。
+            if self.state.title.trim() == crate::state::DEFAULT_TITLE {
+                let title = crate::state::title_from_message(message);
+                if title != crate::state::DEFAULT_TITLE {
+                    self.state.set_title(title);
+                    self.save()?;
+                }
+            }
         }
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();

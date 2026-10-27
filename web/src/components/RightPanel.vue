@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { api, type FileEntry, type GitChange, type Task } from '../api'
+import { api, type CodeFileEntry, type FileEntry, type GitChange, type Task } from '../api'
+import FileIcon from './FileIcon.vue'
 
-type PanelTab = 'tele' | 'files' | 'diff'
+type PanelTab = 'tele' | 'files' | 'code' | 'diff'
 
 const props = defineProps<{
   tab: PanelTab
@@ -11,6 +12,8 @@ const props = defineProps<{
   selectedPath: string | null
   /** 当前弹窗里正在看的改动文件，用于列表高亮。 */
   diffPath?: string | null
+  /** 当前弹窗里正在看的项目目录文件，用于列表高亮。 */
+  codePath?: string | null
   /** 会话数据目录与代码目录，帮助用户分清“文档在哪、代码在哪”。 */
   workDir?: string
 }>()
@@ -18,8 +21,46 @@ const props = defineProps<{
 const emit = defineEmits<{
   tab: [value: PanelTab]
   openFile: [path: string]
+  openCode: [path: string]
   openDiff: [path: string]
 }>()
+
+/* ---- 目录 tab：项目目录里的文件（二进制不给预览） ---- */
+
+const codeFiles = ref<CodeFileEntry[]>([])
+const codeWorkDir = ref('')
+const codeExists = ref(true)
+const codeLoading = ref(false)
+const codeLoaded = ref(false)
+const codeError = ref('')
+
+async function loadCode() {
+  if (!props.task?.id || codeLoading.value) return
+  codeLoading.value = true
+  codeError.value = ''
+  try {
+    const res = await api.codeFiles(props.task.id)
+    codeWorkDir.value = res.workDir
+    codeExists.value = res.exists
+    codeFiles.value = res.files
+    codeLoaded.value = true
+  } catch (err) {
+    codeError.value = err instanceof Error ? err.message : '读取项目目录失败'
+  } finally {
+    codeLoading.value = false
+  }
+}
+
+const codeGroups = computed(() => {
+  const map = new Map<string, CodeFileEntry[]>()
+  for (const file of codeFiles.value) {
+    const head = file.path.includes('/') ? file.path.split('/')[0] : '根目录'
+    const bucket = map.get(head) ?? []
+    bucket.push(file)
+    map.set(head, bucket)
+  }
+  return Array.from(map.entries())
+})
 
 /* ---- 改动 tab：项目目录的 git 状态（只读）；diff 在弹窗里看 ---- */
 
@@ -49,6 +90,8 @@ watch(
   () => props.tab,
   (value) => {
     if (value === 'diff') loadGit()
+    // 每次切到「项目」都重扫一遍：目录里的文件随时会被 agent 或编辑器改动。
+    if (value === 'code') loadCode()
   },
 )
 
@@ -57,6 +100,10 @@ watch(
   () => {
     gitFiles.value = []
     gitError.value = ''
+    codeFiles.value = []
+    codeLoaded.value = false
+    codeError.value = ''
+    if (props.tab === 'code') loadCode()
     loadGit()
   },
 )
@@ -151,8 +198,21 @@ const phaseRows = computed(() => {
       >
         遥测
       </button>
-      <button type="button" :class="{ active: tab === 'files' }" @click="emit('tab', 'files')">
-        文件 <span class="count">{{ files.length }}</span>
+      <button
+        type="button"
+        :class="{ active: tab === 'files' }"
+        title="会话产物：需求、验收、报告、变更记录、日志（.ai-team/task-*）"
+        @click="emit('tab', 'files')"
+      >
+        产物 <span class="count">{{ files.length }}</span>
+      </button>
+      <button
+        type="button"
+        :class="{ active: tab === 'code' }"
+        title="项目目录里的源码文件（可预览文本，二进制置灰）"
+        @click="emit('tab', 'code')"
+      >
+        项目 <span v-if="codeLoaded" class="count">{{ codeFiles.length }}</span>
       </button>
       <button type="button" :class="{ active: tab === 'diff' }" @click="emit('tab', 'diff')">
         改动 <span class="count">{{ gitFiles.length }}</span>
@@ -235,11 +295,11 @@ const phaseRows = computed(() => {
 
     <section v-show="tab === 'files'" class="panel-body files">
       <p v-if="workDir" class="files-hint" :title="workDir">
-        会话数据：<code>.ai-team/task-*</code>；代码在 <span class="mono">{{ workDir }}</span>
+        本会话的产物：<code>.ai-team/task-*</code>（需求、验收、报告、变更、日志）
       </p>
       <div class="file-list">
         <div v-for="[group, items] in groups" :key="group" class="file-group">
-          <p class="group-name">{{ group }}</p>
+          <p class="group-name"><FileIcon path="." folder />{{ group }}</p>
           <button
             v-for="file in items"
             :key="file.path"
@@ -249,11 +309,57 @@ const phaseRows = computed(() => {
             :title="file.path"
             @click="emit('openFile', file.path)"
           >
+            <FileIcon :path="file.path" />
             <span class="file-path">{{ file.path }}</span>
             <span class="file-size">{{ size(file.size) }}</span>
           </button>
         </div>
-        <p v-if="!files.length" class="empty">这个任务还没有文件。</p>
+        <p v-if="!files.length" class="empty">本会话还没有产物。</p>
+      </div>
+    </section>
+
+    <section v-show="tab === 'code'" class="panel-body files">
+      <p v-if="codeWorkDir" class="files-hint" :title="codeWorkDir">
+        项目目录：<span class="mono">{{ codeWorkDir }}</span>
+      </p>
+      <div class="git-head">
+        <span class="git-count">
+          {{ codeLoading ? '读取中…' : `${codeFiles.length} 个文件` }}
+        </span>
+        <button type="button" class="link-btn" :disabled="codeLoading" @click="loadCode">
+          {{ codeLoading ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
+      <div class="file-list">
+        <p v-if="codeError" class="empty">{{ codeError }}</p>
+        <p v-else-if="!codeExists" class="empty">项目目录不存在，无法浏览。</p>
+        <p v-else-if="codeLoading && !codeFiles.length" class="empty">读取中…</p>
+        <template v-else>
+          <div v-for="[group, items] in codeGroups" :key="group" class="file-group">
+            <p class="group-name"><FileIcon path="." folder />{{ group }}</p>
+            <button
+              v-for="file in items"
+              :key="file.path"
+              type="button"
+              class="file-item"
+              :class="{ active: file.path === codePath, disabled: file.binary }"
+              :disabled="file.binary"
+              :title="
+                file.image
+                  ? `${file.path}（图片预览）`
+                  : file.binary
+                    ? `${file.path}（二进制文件，不支持预览）`
+                    : file.path
+              "
+              @click="emit('openCode', file.path)"
+            >
+              <FileIcon :path="file.path" />
+              <span class="file-path">{{ file.path }}</span>
+              <span class="file-size">{{ file.binary ? '二进制' : size(file.size) }}</span>
+            </button>
+          </div>
+          <p v-if="!codeFiles.length" class="empty">项目目录里没有可浏览的文件。</p>
+        </template>
       </div>
     </section>
 

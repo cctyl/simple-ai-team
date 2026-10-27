@@ -45,6 +45,23 @@ pub fn append(path: &Path, message: &ChatMessage) -> Result<()> {
     Ok(())
 }
 
+/// 从聊天记录开头找第一条用户消息；只读文件头，避免长会话整文件解析。
+pub fn first_user_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let read = file.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..read]);
+    for line in text.lines() {
+        if let Ok(msg) = serde_json::from_str::<ChatMessage>(line) {
+            if msg.role == "user" && !msg.text.trim().is_empty() {
+                return Some(msg.text);
+            }
+        }
+    }
+    None
+}
+
 /// 取最近若干轮，拼成给 PM 的上下文。
 /// event/report 只用于页面展示，不进入模型上下文，避免系统动作或长文档重复占用上下文。
 pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {

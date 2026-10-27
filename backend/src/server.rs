@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -225,9 +225,17 @@ fn status_key(status: StageStatus) -> String {
 }
 
 fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
+    // 老会话的标题还停在「新会话」：用聊天记录里的第一条用户消息兜底。
+    let title = if state.title.trim() == crate::state::DEFAULT_TITLE {
+        crate::chat::first_user_text(&ws.chat_path())
+            .map(|text| crate::state::title_from_message(&text))
+            .unwrap_or_else(|| state.title.clone())
+    } else {
+        state.title.clone()
+    };
     TaskDto {
         id: state.task_id.clone(),
-        title: state.title.clone(),
+        title,
         status: status_key(state.status),
         status_label: state.status.label().to_string(),
         actor: state.status.actor().to_string(),
@@ -651,7 +659,7 @@ async fn create_task(
         .title
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "新会话".to_string());
+        .unwrap_or_else(|| crate::state::DEFAULT_TITLE.to_string());
     let request_id = req
         .request_id
         .as_deref()
@@ -1340,6 +1348,63 @@ async fn git_file_diff(
     })))
 }
 
+/// `GET /api/tasks/{id}/code`：项目目录里的文件列表（「目录」页签）。
+async fn list_code_files(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    let work_dir = workspace::display_path(&dir);
+    if !dir.is_dir() {
+        return Ok(Json(json!({
+            "workDir": work_dir,
+            "exists": false,
+            "files": [],
+        })));
+    }
+    let files = ws.code_entries(3000);
+    Ok(Json(json!({
+        "workDir": work_dir,
+        "exists": true,
+        "files": files,
+    })))
+}
+
+/// `GET /api/tasks/{id}/code/file?path=`：读项目目录里的文本文件；二进制直接拒绝。
+async fn read_code_file(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let (content, truncated) = ws
+        .read_code_file(&query.path, 512 * 1024)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(json!({
+        "path": query.path,
+        "content": content,
+        "truncated": truncated,
+    })))
+}
+
+/// `GET /api/tasks/{id}/code/raw?path=`：项目目录里的图片字节（图片预览用）。
+async fn read_code_image(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let (bytes, mime) = ws
+        .read_code_image(&query.path, 12 * 1024 * 1024)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
 #[derive(Debug, Deserialize)]
 struct DocsRequest {
     #[serde(default)]
@@ -1783,6 +1848,9 @@ pub async fn serve(
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
+        .route("/tasks/{id}/code", get(list_code_files))
+        .route("/tasks/{id}/code/file", get(read_code_file))
+        .route("/tasks/{id}/code/raw", get(read_code_image))
         .route("/tasks/{id}/docs", post(generate_docs))
         .route("/tasks/{id}/docs/confirm", post(confirm_docs))
         .route("/tasks/{id}/docs/reject", post(reject_docs))

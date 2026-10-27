@@ -309,6 +309,23 @@ pub struct Project {
     pub iterations: Vec<Iteration>,
 }
 
+/// 会话标题占位符：还没聊过天时用它，聊过之后用第一条用户消息生成。
+pub const DEFAULT_TITLE: &str = "新会话";
+
+/// 用第一条用户消息生成标题：压成一行，最多 24 个字符，超出加省略号。
+pub fn title_from_message(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat.trim();
+    if flat.is_empty() {
+        return DEFAULT_TITLE.to_string();
+    }
+    let mut title: String = flat.chars().take(24).collect();
+    if flat.chars().count() > 24 {
+        title.push('…');
+    }
+    title
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskState {
@@ -685,6 +702,21 @@ pub fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_from_first_message_flattens_and_truncates() {
+        assert_eq!(title_from_message("  给项目写 README  "), "给项目写 README");
+        assert_eq!(
+            title_from_message("第一行\n第二行\t第三行"),
+            "第一行 第二行 第三行"
+        );
+        assert_eq!(title_from_message("   "), DEFAULT_TITLE);
+
+        let long = "这是一个非常长的需求描述用来验证标题会被截断而不是整段塞进顶栏里";
+        let title = title_from_message(long);
+        assert_eq!(title.chars().count(), 25, "24 个字符 + 省略号");
+        assert!(title.ends_with('…'));
+    }
 
     #[test]
     fn wraps_legacy_state_as_req_001() {

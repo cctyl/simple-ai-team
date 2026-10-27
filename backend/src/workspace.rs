@@ -899,6 +899,111 @@ impl TaskWorkspace {
         Ok(target)
     }
 
+    /// 列出项目目录里的文件（「目录」页签用）：跳过依赖与构建产物，按路径排序。
+    pub fn code_entries(&self, limit: usize) -> Vec<CodeFile> {
+        let root = self.code_dir();
+        let mut out: Vec<CodeFile> = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if SNAPSHOT_SKIP.contains(&name.as_str()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    stack.push(path);
+                } else if file_type.is_file() {
+                    let Ok(rel) = path.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let rel_text = rel.to_string_lossy().replace('\\', "/");
+                    if rel_text.starts_with(META_DIR) {
+                        continue;
+                    }
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    let image = image_mime(&path).is_some();
+                    out.push(CodeFile {
+                        path: rel_text,
+                        size,
+                        binary: !image && looks_binary_file(&path),
+                        image,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.truncate(limit);
+        out
+    }
+
+    /// 读取项目目录里的文本文件；二进制文件直接拒绝，不返回乱码。
+    pub fn read_code_file(&self, relative: &str, max_bytes: usize) -> Result<(String, bool)> {
+        let path = self.resolve_in_code(relative)?;
+        if !path.is_file() {
+            bail!("文件不存在：{relative}");
+        }
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("读取文件失败：{}", path.display()))?;
+        if looks_binary(&bytes) {
+            bail!("二进制文件不支持预览：{relative}");
+        }
+        let (slice, truncated) = if bytes.len() > max_bytes {
+            (&bytes[..max_bytes], true)
+        } else {
+            (&bytes[..], false)
+        };
+        Ok((String::from_utf8_lossy(slice).to_string(), truncated))
+    }
+
+    /// 读取项目目录里的图片字节，返回（内容, MIME）。只认图片扩展名。
+    pub fn read_code_image(&self, relative: &str, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
+        let path = self.resolve_in_code(relative)?;
+        let mime = image_mime(&path).with_context(|| format!("不是图片文件：{relative}"))?;
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+        if meta.len() > max_bytes {
+            bail!(
+                "图片过大：{} 字节，超过 {} 字节上限",
+                meta.len(),
+                max_bytes
+            );
+        }
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("读取文件失败：{}", path.display()))?;
+        Ok((bytes, mime))
+    }
+
+    /// 把项目目录内的相对路径解析成绝对路径，并确保没有跳出项目目录。
+    pub fn resolve_in_code(&self, relative: &str) -> Result<PathBuf> {
+        let rel = Path::new(relative);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            bail!("非法的文件路径：{relative}");
+        }
+        let root = self.code_dir();
+        let root = std::fs::canonicalize(&root)
+            .with_context(|| format!("项目目录不存在：{}", root.display()))?;
+        let target = std::fs::canonicalize(self.code_dir().join(rel))
+            .with_context(|| format!("文件不存在：{relative}"))?;
+        if !target.starts_with(&root) {
+            bail!("非法的文件路径：{relative}");
+        }
+        Ok(target)
+    }
+
     /// 写入用户原始需求。
     pub fn write_input(&self, title: &str, requirement: &str) -> Result<PathBuf> {
         let path = self.input_path();
@@ -975,6 +1080,49 @@ pub struct CodeSummary {
     pub sample: Vec<String>,
 }
 
+/// 项目目录里的一个文件；`binary` 为真时前端不提供文本预览，
+/// 但 `image` 为真（png/jpg/svg…）可以走图片预览。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeFile {
+    pub path: String,
+    pub size: u64,
+    pub binary: bool,
+    pub image: bool,
+}
+
+/// 按扩展名判断图片并给出 MIME 类型。
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+/// 二进制判定：前 8KB 出现 NUL 字节就当二进制。
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|byte| *byte == 0)
+}
+
+fn looks_binary_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = vec![0u8; 8192];
+    let read = file.read(&mut head).unwrap_or(0);
+    looks_binary(&head[..read])
+}
+
+/// 会话内可预览的文件条目。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
@@ -1348,6 +1496,51 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["docs/a.md".to_string(), "docs/b.md".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn code_entries_skip_internal_and_flag_binary() {
+        let base = std::env::temp_dir().join(format!("ai-team-code-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(base.join(META_DIR).join("task-1")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules")).unwrap();
+        std::fs::write(base.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(base.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(base.join(".git/config"), "x").unwrap();
+        std::fs::write(base.join(META_DIR).join("state.json"), "{}").unwrap();
+        std::fs::write(base.join("node_modules/x.js"), "x").unwrap();
+
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        let entries = ws.code_entries(100);
+        let paths: Vec<&str> = entries.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "bin.dat"]);
+        assert!(!entries[0].binary);
+        assert!(entries[1].binary, "含 NUL 字节应判为二进制");
+
+        assert!(ws.read_code_file("a.txt", 1024).is_ok());
+        let err = ws.read_code_file("bin.dat", 1024).unwrap_err();
+        assert!(format!("{err:#}").contains("二进制文件不支持预览"));
+        assert!(ws.read_code_file("../secret.txt", 1024).is_err());
+
+        std::fs::write(base.join("logo.png"), [0x89u8, 0x50, 0x4E, 0x47]).unwrap();
+        let entries = ws.code_entries(100);
+        let icon = entries
+            .iter()
+            .find(|item| item.path == "logo.png")
+            .expect("图片应出现在列表里");
+        assert!(icon.image);
+        assert!(!icon.binary, "图片不算不可预览的二进制");
+        let (bytes, mime) = ws.read_code_image("logo.png", 1024).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes.len(), 4);
+        assert!(ws.read_code_image("a.txt", 1024).is_err(), "非图片拒绝");
         let _ = std::fs::remove_dir_all(&base);
     }
 

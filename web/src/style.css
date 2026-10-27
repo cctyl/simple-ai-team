@@ -683,13 +683,28 @@ button {
 }
 
 .sub {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
   margin: 0;
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--dim);
   font-family: var(--mono);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+/* 小标签：工作区 / 目录 */
+.meta-label {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  color: var(--faint);
+  font-family: var(--font);
+  font-size: 10px;
+  font-style: normal;
+  letter-spacing: 0.02em;
 }
 
 .top-actions {
@@ -819,19 +834,18 @@ button {
   display: none;
 }
 
-.task-id {
-  margin-right: 8px;
-  color: var(--faint);
-}
-
 .ws-badge {
-  padding: 1px 8px;
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  align-items: center;
+  padding: 1px 8px 1px 3px;
   border: 1px solid var(--accent-line);
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
   font-family: var(--font);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   transition:
     border-color 0.15s ease,
@@ -843,10 +857,17 @@ button {
 }
 
 .ws-path-inline {
-  margin-left: 8px;
+  display: inline-flex;
+  flex: 0 1 auto;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- 阶段 ribbon ---------- */
@@ -2638,6 +2659,9 @@ button {
 }
 
 .group-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   margin: 8px 4px 4px;
   font-size: 10px;
   letter-spacing: 0.06em;
@@ -2666,6 +2690,18 @@ button {
 .file-item.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* 二进制文件：看得见、点不开 */
+.file-item.disabled,
+.file-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.file-item.disabled:hover,
+.file-item:disabled:hover {
+  background: transparent;
 }
 
 .file-path {
@@ -2802,6 +2838,30 @@ button {
 .file-modal-body .empty {
   color: var(--dim);
   font-size: 13px;
+}
+
+/* 图片预览 */
+
+.file-modal-body.image-body {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 20px 24px;
+}
+
+.image-preview {
+  max-width: 100%;
+  max-height: calc(88vh - 150px);
+  object-fit: contain;
+  border-radius: 10px;
+  background: repeating-conic-gradient(#f4f5f7 0% 25%, #ffffff 0% 50%) 50% / 16px 16px;
+  box-shadow: 0 2px 14px rgba(17, 24, 39, 0.14);
+}
+
+.file-modal-actions a.btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
 }
 
 @media (max-width: 720px) {

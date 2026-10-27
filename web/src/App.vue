@@ -40,8 +40,19 @@ const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
 const events = ref<ActivityEvent[]>([])
 const files = ref<FileEntry[]>([])
-const tab = ref<'tele' | 'files' | 'diff'>('tele')
+const tab = ref<'tele' | 'files' | 'code' | 'diff'>('tele')
 const selectedPath = ref<string | null>(null)
+/** 正在预览的项目目录文件，与会话数据文件分开记，避免高亮串台。 */
+const codePath = ref<string | null>(null)
+const previewScope = ref<'task' | 'code'>('task')
+/** 图片预览地址；非空时弹窗显示图片而不是文本。 */
+const previewImage = ref<string | null>(null)
+
+const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']
+function isImagePath(path: string): boolean {
+  const ext = path.split('.').pop()?.toLowerCase() ?? ''
+  return IMAGE_EXTS.includes(ext)
+}
 const fileContent = ref('')
 const truncated = ref(false)
 const loadingFile = ref(false)
@@ -239,6 +250,9 @@ async function loadFiles(id: string) {
 async function openFile(path: string, popup = true) {
   if (!currentId.value) return
   showDiffPreview.value = false
+  previewScope.value = 'task'
+  codePath.value = null
+  previewImage.value = null
   selectedPath.value = path
   tab.value = 'files'
   if (popup) showFilePreview.value = true
@@ -250,6 +264,36 @@ async function openFile(path: string, popup = true) {
   } catch (error) {
     fileContent.value = `读取失败：${(error as Error).message}`
     truncated.value = false
+  } finally {
+    loadingFile.value = false
+  }
+}
+
+/** 预览项目目录里的文本文件（二进制由后端拒绝，前端也不会发起）。 */
+async function openCodeFile(path: string) {
+  if (!currentId.value) return
+  showDiffPreview.value = false
+  previewScope.value = 'code'
+  codePath.value = path
+  selectedPath.value = null
+  showFilePreview.value = true
+  truncated.value = false
+
+  // 图片直接交给 <img> 加载，不读成文本。
+  if (isImagePath(path)) {
+    previewImage.value = api.codeRawUrl(currentId.value, path)
+    fileContent.value = ''
+    loadingFile.value = false
+    return
+  }
+  previewImage.value = null
+  loadingFile.value = true
+  try {
+    const result = await api.codeFile(currentId.value, path)
+    fileContent.value = result.content
+    truncated.value = result.truncated
+  } catch (error) {
+    fileContent.value = `读取失败：${(error as Error).message}`
   } finally {
     loadingFile.value = false
   }
@@ -298,6 +342,9 @@ async function selectTask(id: string) {
   showDiffPreview.value = false
   diffPath.value = null
   diffLines.value = []
+  codePath.value = null
+  previewScope.value = 'task'
+  previewImage.value = null
   await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
   openStream(id)
   startPolling()
@@ -393,7 +440,8 @@ async function renameTask(id: string, title: string) {
 
 async function refreshDocView(id: string) {
   await loadFiles(id)
-  if (selectedPath.value) await openFile(selectedPath.value)
+  if (previewScope.value === 'code' && codePath.value) await openCodeFile(codePath.value)
+  else if (selectedPath.value) await openFile(selectedPath.value)
 }
 
 async function sendMessage(text: string) {
@@ -730,17 +778,16 @@ onUnmounted(() => {
           <h2>{{ current?.title || '调度台' }}</h2>
           <p class="sub">
             <template v-if="current">
-              <span class="task-id">{{ current.id }}</span>
               <button
                 type="button"
                 class="ws-badge"
-                :title="currentWorkspacePath"
+                :title="`切换工作区（当前 ${currentWorkspacePath}）`"
                 @click="showPicker = true"
               >
-                {{ currentWorkspace?.name || '工作区' }}
+                <em class="meta-label">工作区</em>{{ currentWorkspace?.name || '未命名' }}
               </button>
-              <span class="ws-path-inline" :title="currentWorkspacePath">
-                {{ currentWorkspacePath }}
+              <span class="ws-path-inline" :title="`项目目录：${currentWorkspacePath}`">
+                <em class="meta-label">目录</em>{{ currentWorkspacePath }}
               </span>
             </template>
             <template v-else>点左侧「打开目录」，选一个项目目录开始</template>
@@ -830,9 +877,11 @@ onUnmounted(() => {
       :files="files"
       :selected-path="selectedPath"
       :diff-path="diffPath"
+      :code-path="codePath"
       :work-dir="currentWorkspacePath"
       @tab="tab = $event"
       @open-file="openFile"
+      @open-code="openCodeFile"
       @open-diff="openDiff"
     />
 
@@ -888,9 +937,10 @@ onUnmounted(() => {
     </div>
 
     <FilePreviewModal
-      v-if="showFilePreview && selectedPath"
-      :path="selectedPath"
+      v-if="showFilePreview && (selectedPath || codePath)"
+      :path="selectedPath ?? codePath ?? ''"
       :content="fileContent"
+      :image-url="previewImage"
       :truncated="truncated"
       :loading="loadingFile"
       @close="showFilePreview = false"

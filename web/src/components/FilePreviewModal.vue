@@ -5,6 +5,8 @@ import { renderMarkdown } from '../markdown'
 const props = defineProps<{
   path: string
   content: string
+  /** 非空时按图片预览渲染。 */
+  imageUrl?: string | null
   truncated: boolean
   loading: boolean
 }>()
@@ -35,12 +37,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
     <section class="file-modal" role="dialog" aria-modal="true" aria-label="文件预览">
       <header class="file-modal-head">
         <div class="file-modal-title">
-          <span class="file-modal-kicker">文件预览</span>
+          <span class="file-modal-kicker">{{ imageUrl ? '图片预览' : '文件预览' }}</span>
           <h3>{{ path }}</h3>
         </div>
         <div class="file-modal-actions">
+          <a v-if="imageUrl" class="btn ghost small" :href="imageUrl" target="_blank" rel="noreferrer">
+            新窗口打开
+          </a>
           <button
-            v-if="isMarkdown && !loading && content"
+            v-if="isMarkdown && !loading && content && !imageUrl"
             type="button"
             class="btn ghost small"
             @click="raw = !raw"
@@ -53,8 +58,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
       <p v-if="truncated" class="file-modal-hint">文件较大，当前只显示前面一部分。</p>
 
-      <div class="file-modal-body">
+      <div class="file-modal-body" :class="{ 'image-body': imageUrl }">
         <p v-if="loading" class="empty">加载中…</p>
+        <img v-else-if="imageUrl" class="image-preview" :src="imageUrl" :alt="path" />
         <div
           v-else-if="isMarkdown && !raw"
           class="markdown file-markdown"
