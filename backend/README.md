@@ -181,7 +181,7 @@ npm run dev
 | GET/PUT | `/api/config` | 读取 / 保存调度设置（PM 与开发的 CLI 类型、模型、超时），保存后热加载 |
 | GET | `/api/models?cli=pi\|codebuddy` | 列出该 CLI 的可用模型（pi 走 `--list-models`，codebuddy 从 `--help` 提取），带 10 分钟缓存；`&refresh=true` 跳过缓存重新执行命令。前端不做自动拉取，由设置面板的 ↻ 按钮按需获取并存 localStorage |
 | GET/POST | `/api/workspaces` | 工作区列表（含旧布局分组）/ 打开一个目录（校验存在且可写，同一目录只登记一次） |
-| DELETE | `/api/workspaces/{id}` | 关闭工作区（只删注册记录，还有会话时返回 409） |
+| DELETE | `/api/workspaces/{id}` | 移除工作区（只删注册记录，会话与项目目录都保留，重开目录会重新加载历史会话；还有执行中的会话时返回 409） |
 | POST | `/api/workspaces/{id}/open` | 用外部程序打开工作区目录：`target` 取 `explorer` / `vscode` / `terminal`，只接受这三种，不允许任意命令 |
 | GET | `/api/browse?path=` | 目录浏览：子目录、面包屑、盘符；只返回目录名 |
 | GET | `/api/tasks` | 会话列表（不含已软删除的） |

@@ -416,6 +416,44 @@ async function deleteTask(id: string) {
   }
 }
 
+/** 移除整个工作区：只删软件里的记录，目录、会话文件与项目代码都保留，重开目录会重新加载。 */
+async function removeWorkspace(id: string) {
+  const workspace = workspaces.value.find((item) => item.id === id)
+  if (!workspace) return
+  const groupTasks = tasks.value.filter((task) => task.workspaceId === id)
+  const running = groupTasks.find((task) => task.busy)
+  if (running) {
+    notify(`会话「${running.title}」正在执行，先暂停再移除工作区`)
+    return
+  }
+  const ok = window.confirm(
+    `从列表移除工作区「${workspace.name}」？\n\n只删除 AI Team 里的工作区记录：${workspace.path} 下的会话文档、报告和项目代码都不会被删除。\n\n下次「打开目录」选中这个目录，以前的会话会重新加载出来。`,
+  )
+  if (!ok) return
+  try {
+    await api.removeWorkspace(id)
+    workspaces.value = workspaces.value.filter((item) => item.id !== id)
+    tasks.value = tasks.value.filter((task) => task.workspaceId !== id)
+    if (current.value?.workspaceId === id) {
+      closeStream()
+      current.value = null
+      currentId.value = null
+      messages.value = []
+      events.value = []
+      files.value = []
+      selectedPath.value = null
+      fileContent.value = ''
+      const next = tasks.value[0]
+      if (next) await selectTask(next.id)
+    }
+    await loadWorkspaces()
+    await loadTasks()
+    notify('工作区已移除，重新打开该目录即可找回历史会话')
+  } catch (error) {
+    notify((error as Error).message)
+  }
+}
+
 /** 打开目录后：已有会话就选最近的，否则直接开一个新会话。 */
 async function onWorkspaceOpened(workspace: Workspace) {
   showPicker.value = false
@@ -780,6 +818,7 @@ onUnmounted(() => {
       @create="createTask"
       @rename="renameTask"
       @delete="deleteTask"
+      @remove-workspace="removeWorkspace"
       @open-dir="showPicker = true"
       @open-settings="showSettings = true"
     />

@@ -167,13 +167,17 @@ pub fn workspace_scopes(store: &crate::store::SettingsStore, legacy_root: &Path)
 }
 
 /// 按任务 ID 在所有工作区里找会话。任务 ID 带工作区序号，不会跨区重名。
+///
+/// 找到后回填 `workspace_id`：归属由扫描到的目录决定，
+/// 工作区记录被移除又重新打开（拿到新 ID）时，旧会话也仍然归到当前工作区。
 pub fn find_task(
     store: &crate::store::SettingsStore,
     legacy_root: &Path,
     task_id: &str,
 ) -> Option<TaskWorkspace> {
     for scope in workspace_scopes(store, legacy_root) {
-        if let Ok(ws) = TaskWorkspace::open(&scope.meta, task_id) {
+        if let Ok(mut ws) = TaskWorkspace::open(&scope.meta, task_id) {
+            ws.workspace_id = Some(scope.workspace_id.clone());
             return Some(ws);
         }
     }
@@ -1755,6 +1759,38 @@ mod tests {
         let summary = ws.code_summary();
         assert_eq!(summary.files, 1);
         assert_eq!(summary.sample, vec!["src/app.js".to_string()]);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn find_task_reports_scope_workspace_id_after_reopen() {
+        let project = std::env::temp_dir().join(format!("ai-team-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&project).unwrap();
+        let store = crate::store::SettingsStore::new(project.join("db/ai-team.db"));
+        let path = display_path(&project);
+
+        let first = store.upsert_workspace(&path, "proj").unwrap();
+        // 再登记一个别的目录，让移除后重新打开拿到不同的 ID。
+        let _other = store.upsert_workspace("D:/ai-team-other", "other").unwrap();
+        let ws = TaskWorkspace::create_in(&project, 1, Some(&first.id), Some("会话")).unwrap();
+        let mut state = TaskState::new(&ws.task_id, "会话", 5);
+        state.set_workspace(Some(first.id.as_str()), Some(&path));
+        state.save(&ws.state_path()).unwrap();
+
+        // 移除记录后重新打开同一目录：会话文件没动，旧 state 里还写着旧 ID。
+        assert!(store.remove_workspace(&first.id).unwrap());
+        let reopened = store.upsert_workspace(&path, "proj").unwrap();
+        assert_ne!(reopened.id, first.id, "重新打开应当拿到新 ID");
+
+        let found =
+            find_task(&store, &project.join("no-legacy"), &ws.task_id).expect("应能找回旧会话");
+        assert_eq!(found.root, ws.root);
+        assert_eq!(
+            found.workspace_id.as_deref(),
+            Some(reopened.id.as_str()),
+            "归属应由扫描到的目录决定，而不是 state.json 里的旧 ID"
+        );
         let _ = std::fs::remove_dir_all(&project);
     }
 

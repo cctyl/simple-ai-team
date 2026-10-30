@@ -376,10 +376,12 @@ button {
   right: 5px;
   top: 50%;
   transform: translateY(-50%);
+  gap: 3px;
+  align-items: center;
 }
 
 .ws-row:hover .ws-actions {
-  display: block;
+  display: flex;
 }
 
 .ws-actions .icon-btn {

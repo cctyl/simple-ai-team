@@ -16,6 +16,7 @@ const emit = defineEmits<{
   create: [workspaceId: string]
   rename: [id: string, title: string]
   delete: [id: string]
+  removeWorkspace: [id: string]
   openDir: []
   openSettings: []
 }>()
@@ -25,6 +26,8 @@ interface Group {
   name: string
   path: string
   exists: boolean
+  /** 是否在注册表里（兜底分组来自尚未登记的任务，不能移除）。 */
+  registered: boolean
   tasks: Task[]
 }
 
@@ -82,6 +85,7 @@ const groups = computed<Group[]>(() => {
       name: workspace.name,
       path: workspace.path,
       exists: workspace.exists,
+      registered: true,
       tasks: [],
     })
   }
@@ -95,6 +99,7 @@ const groups = computed<Group[]>(() => {
         name: '未登记的工作区',
         path: task.workDir,
         exists: true,
+        registered: false,
         tasks: [],
       }
       byId.set(task.workspaceId, group)
@@ -258,17 +263,22 @@ function rename(task: Task) {
           <span class="ws-name">{{ group.name }}</span>
           <span v-if="!group.exists" class="ws-missing">目录不存在</span>
           <span v-else class="ws-count-badge">{{ group.tasks.length }}</span>
-          <span
-            v-if="group.exists"
-            class="ws-actions"
-            :class="{ pending: creating && creatingIn === group.id }"
-          >
+          <span class="ws-actions" :class="{ pending: creating && creatingIn === group.id }">
             <span
+              v-if="group.exists && group.registered"
               class="icon-btn"
               :title="creating && creatingIn === group.id ? '创建中…' : '在此目录新建会话'"
               @click.stop="emit('create', group.id)"
             >
               <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 8.5v7M8.5 12h7" /></svg>
+            </span>
+            <span
+              v-if="group.registered"
+              class="icon-btn danger"
+              title="移除工作区（只删记录，文件与历史会话都保留）"
+              @click.stop="emit('removeWorkspace', group.id)"
+            >
+              <svg viewBox="0 0 24 24" class="i"><path d="M6 6l12 12M18 6L6 18" /></svg>
             </span>
           </span>
         </button>

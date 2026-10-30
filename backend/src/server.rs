@@ -244,9 +244,12 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         max_reject_count: state.max_reject_count,
         pm_session_id: state.pm_session_id.clone(),
         dev_session_id: state.dev_session_id.clone(),
-        workspace_id: state
+        // 归属以扫描到的目录为准（`ws.workspace_id` 由调用方按 scope 填入）；
+        // state.json 里的历史值只是兜底——工作区记录被移除后又重新打开会拿到新 ID。
+        workspace_id: ws
             .workspace_id
             .clone()
+            .or_else(|| state.workspace_id.clone())
             .unwrap_or_else(|| workspace::LEGACY_WORKSPACE_ID.to_string()),
         work_dir: ws.code_display(),
         hidden: state.hidden,
@@ -300,7 +303,7 @@ async fn health() -> Json<serde_json::Value> {
 async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto>>, ApiError> {
     let mut items = Vec::new();
     for scope in app.scopes() {
-        for ws in TaskWorkspace::list(&scope.meta).unwrap_or_default() {
+        for mut ws in TaskWorkspace::list(&scope.meta).unwrap_or_default() {
             let Ok(state) = TaskState::load(&ws.state_path()) else {
                 continue;
             };
@@ -308,6 +311,8 @@ async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto
             if state.hidden {
                 continue;
             }
+            // 会话就在这个目录下被扫出来，归属由目录决定，不认 state.json 里的旧 ID。
+            ws.workspace_id = Some(scope.workspace_id.clone());
             items.push(task_dto(&state, &ws));
         }
     }
@@ -451,7 +456,10 @@ async fn open_workspace_external(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /api/workspaces/{id}`：只移除注册表记录，会话与目录都不动。
+/// `DELETE /api/workspaces/{id}`：只移除注册表记录，会话与项目目录都不动。
+///
+/// 移除后这个目录不再被扫描，会话暂时从列表消失；下次重新打开同一目录，
+/// 会话仍按 `.ai-team/task-*` 扫描回来（归属由目录决定，见 [`list_tasks`]）。
 async fn remove_workspace(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -465,18 +473,20 @@ async fn remove_workspace(
         .map_err(|err| ApiError::internal(format!("读取工作区失败：{err:#}")))?
         .ok_or_else(|| ApiError::not_found(format!("工作区不存在：{id}")))?;
     let meta = workspace::meta_base(std::path::Path::new(&record.path));
-    let visible = TaskWorkspace::list(&meta)
+    // 执行中的会话不能随工作区一起藏起来：记录删掉后就再也定位不到它了。
+    let busy = TaskWorkspace::list(&meta)
         .unwrap_or_default()
         .into_iter()
         .filter(|ws| {
             TaskState::load(&ws.state_path())
-                .map(|state| !state.hidden)
+                .map(|state| state.status.is_busy())
                 .unwrap_or(false)
+                || app.is_executing(&ws.task_id)
         })
         .count();
-    if visible > 0 {
+    if busy > 0 {
         return Err(ApiError::conflict(format!(
-            "该工作区下还有 {visible} 个会话，先删除会话再关闭工作区"
+            "该工作区下还有 {busy} 个会话正在执行，先暂停再移除工作区"
         )));
     }
     app.store
