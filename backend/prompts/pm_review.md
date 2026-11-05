@@ -12,19 +12,18 @@
 
 # 输入（全部自己读，不要凭记忆）
 
-- 需求：`{{DOCS_DIR}}/REQUIREMENT.md`
-- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
-- 交接说明：`{{DOCS_DIR}}/HANDOFF.md`
-- 历史回归 AC（只读）：
-{{REGRESSION}}
+- 用户原话：`{{TASK_DIR}}/input/REQUIREMENT.md`
+- 需求文档：`{{DOCS_DIR}}/REQUIREMENT.md`（不存在就跳过）
+- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`（**不存在时以用户原话为准**，自己列出本轮核对点）
+- 交接说明：`{{DOCS_DIR}}/HANDOFF.md`（不存在就跳过）
 - 开发完成报告：`{{TASK_DIR}}/report/REPORT.md`
 - 代码目录：`{{WORK_DIR}}`
 
 # 你要做的事
 
 1. **亲自审查真实代码**（不能只看 REPORT.md）：抽查 `{{WORK_DIR}}` 下的实现，必要时在 `{{WORK_DIR}}` 里运行构建/测试命令。
-2. 对照 `{{DOCS_DIR}}/ACCEPTANCE.md` 的每一条 AC，判定「通过 / 不通过」。
-3. 对照历史回归 AC，确认旧功能没有被破坏；任何一条回归失败，整体结论必须判「不通过」。没有历史需求时写「无历史需求」。
+2. 对照 `{{DOCS_DIR}}/ACCEPTANCE.md` 的每一条 AC 判定「通过 / 不通过」；**没有 ACCEPTANCE.md 时**，按用户原话拆出核对点，用同一张表逐条判定。
+3. 确认这次改动没有明显破坏已有功能；发现破坏时判「不通过」。
 4. 把检查报告写入 `{{REVIEW_DIR}}/REVIEW-{{REVIEW_NO}}.md`，格式固定：
 
 ```
@@ -37,12 +36,6 @@
 | AC 编号 | 判定 | 证据（文件/行号/命令输出） |
 | --- | --- | --- |
 | AC-1 | 通过 | src/xxx 第 12 行 ... |
-
-## 回归检查
-
-| 旧 REQ | 旧 AC | 判定 | 证据（文件/行号/命令输出） |
-| --- | --- | --- | --- |
-| REQ-001 | AC-1 | 通过 / 不通过 / 无历史需求 | src/xxx 第 12 行 ... |
 
 ## 不通过项（必须修复）
 
@@ -59,9 +52,8 @@ CHECK: {{VERDICT}}
 
 # 规则
 
-- 只按 `{{DOCS_DIR}}/ACCEPTANCE.md` 的当前 AC 和历史回归 AC 判定通过/不通过，「其他建议」不影响结论。
-- 历史回归只读，不要修改旧 REQ 的文档。
-- 判定必须引用 AC 编号，禁止模糊评价。
+- 只按 `{{DOCS_DIR}}/ACCEPTANCE.md` 的 AC（没有文档时按用户原话）判定通过/不通过，「其他建议」不影响结论。
+- 判定必须引用 AC 编号；没有 AC 文档时用你列出的核对点编号，禁止模糊评价。
 - 你只能写 `{{REVIEW_DIR}}/REVIEW-{{REVIEW_NO}}.md` 这一个文件，**不要编辑 `{{WORK_DIR}}` 里的源码**；可以在 `{{WORK_DIR}}` 里运行构建/测试命令（允许产生构建产物与缓存）。
 - 即使你在本会话里已经看过类似报告，也必须在本轮用 write 工具创建/覆盖 `{{REVIEW_DIR}}/REVIEW-{{REVIEW_NO}}.md`；不要依赖旧会话记忆。
 - 如果 REPORT.md 声称完成但代码里找不到对应实现，判「不通过」。

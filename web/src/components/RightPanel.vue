@@ -151,8 +151,10 @@ const agents = computed<AgentRow[]>(() => {
   const task = props.task
   const actor = task?.actor ?? ''
   const busy = Boolean(task?.busy)
-  const pmActive = busy && /pm/i.test(actor)
-  const devActive = busy && /dev|开发/i.test(actor)
+  // 以 job.agent 为准：只靠 actor 文案会出现"PM 正在写文档、面板却显示空闲"。
+  const jobAgent = task?.job?.agent
+  const pmActive = busy && (jobAgent ? jobAgent === 'pm' : /pm/i.test(actor))
+  const devActive = busy && (jobAgent ? jobAgent === 'dev' : /dev|开发/i.test(actor))
   return [
     {
       key: 'pm',
@@ -169,23 +171,6 @@ const agents = computed<AgentRow[]>(() => {
   ]
 })
 
-const phaseRows = computed(() => {
-  const task = props.task
-  if (!task) return []
-  const rows: Array<{ label: string; value: string; tone?: string }> = [
-    { label: '当前状态', value: task.statusLabel },
-    { label: '当前迭代', value: task.iterationId ?? '—' },
-    {
-      label: '打回次数',
-      value: `${task.rejectCount} / ${task.maxRejectCount}`,
-      tone: task.rejectCount > 0 ? 'warn' : undefined,
-    },
-  ]
-  if (task.changePhase) rows.push({ label: '子阶段', value: task.changePhase })
-  if (task.pausedFrom) rows.push({ label: '暂停前阶段', value: task.pausedFrom, tone: 'warn' })
-  if (task.devSessionId) rows.push({ label: '开发会话', value: task.devSessionId.slice(0, 12) })
-  return rows
-})
 </script>
 
 <template>
@@ -239,22 +224,6 @@ const phaseRows = computed(() => {
                 <span class="agent-st" :class="{ on: agent.active }">{{ agent.note }}</span>
               </p>
             </div>
-          </div>
-        </div>
-
-        <!-- 阶段进度 -->
-        <div class="tele-card">
-          <p class="tele-title">阶段进度</p>
-          <p v-for="row in phaseRows" :key="row.label" class="kv">
-            {{ row.label }}
-            <span :class="row.tone">{{ row.value }}</span>
-          </p>
-          <div class="tele-bar">
-            <i
-              :style="{
-                width: `${Math.min(100, (task.rejectCount / Math.max(1, task.maxRejectCount)) * 100 + 8)}%`,
-              }"
-            ></i>
           </div>
         </div>
 

@@ -1,18 +1,21 @@
 export type Status =
-  | 'inputReady'
   | 'chatting'
   | 'docsGenerating'
-  | 'docsReady'
-  | 'awaitingDocConfirm'
+  | 'prototyping'
   | 'devRunning'
   | 'reviewing'
   | 'devFixing'
-  | 'patchRunning'
-  | 'opsRunning'
   | 'delivered'
-  | 'awaitingAcceptance'
-  | 'accepted'
   | 'paused'
+
+/** 当前正在执行的长任务（一行状态用）。 */
+export interface JobInfo {
+  kind: 'docs' | 'prototype' | 'dev' | 'review' | 'fix' | 'deliver'
+  agent: 'pm' | 'dev'
+  label: string
+  startedAt: string
+  elapsedSec: number
+}
 
 export interface Artifacts {
   inputRequirement?: string | null
@@ -30,48 +33,6 @@ export interface HistoryItem {
   from: Status
   to: Status
   reason: string
-}
-
-export interface Iteration {
-  id: string
-  projectId: string
-  title: string
-  kind: 'feature' | 'module' | 'refactor'
-  status: Status
-  devSessionId?: string | null
-  docsDir: string
-  createdAt: string
-  acceptedAt?: string | null
-}
-
-export type ChangeKind = 'patch' | 'feature' | 'module' | 'project' | 'ops'
-
-export interface ChangeProposal {
-  id: string
-  kind: ChangeKind
-  title: string
-  reason: string
-  requirement: string
-  status?: 'proposed' | 'running' | 'done' | 'rejected' | 'superseded'
-  /** PM 同一轮里还有待用户回答的问题：调度器不会自动执行。 */
-  needsAnswer?: boolean
-  /** 具体待回答的问题。 */
-  questions?: string[]
-  result?: string | null
-  commit?: boolean
-  createdAt: string
-}
-
-export type ActionKind = 'generateDocs' | 'startDev' | 'accept' | 'rejectAcceptance'
-
-export interface ActionProposal {
-  id: string
-  kind: ActionKind
-  reason: string
-  target?: 'dev' | 'docs' | null
-  acs: string[]
-  note?: string | null
-  createdAt: string
 }
 
 export interface Workspace {
@@ -120,13 +81,8 @@ export interface Task {
   /** 代码所在的目标目录。 */
   workDir: string
   hidden: boolean
-  projectId: string
-  iterationId?: string | null
-  iterations: Iteration[]
-  pendingChange?: ChangeProposal | null
-  pendingAction?: ActionProposal | null
-  suspendedChange?: ChangeProposal | null
-  changePhase?: 'patchDocs' | 'patchDev' | 'ops' | null
+  /** 正在执行的长任务；空闲时为 null。 */
+  job?: JobInfo | null
   pausedFrom?: Status | null
   createdAt: string
   updatedAt: string
@@ -277,25 +233,9 @@ export const api = {
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
-  createIteration: (
-    id: string,
-    input: { title: string; requirement: string; kind?: 'feature' | 'module' | 'refactor' },
-  ) =>
-    request<Task>(`/tasks/${id}/iterations`, {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
-  confirmChange: (id: string) =>
-    request<Task>(`/tasks/${id}/change/confirm`, { method: 'POST' }),
-  dismissChange: (id: string) =>
-    request<Task>(`/tasks/${id}/change`, { method: 'DELETE' }),
-  confirmAction: (id: string) =>
-    request<void>(`/tasks/${id}/action/confirm`, { method: 'POST' }),
-  dismissAction: (id: string) =>
-    request<Task>(`/tasks/${id}/action`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
   sendChat: (id: string, message: string) =>
-    request<{ reply: string }>(`/tasks/${id}/chat`, {
+    request<{ reply: string; dispatched?: boolean }>(`/tasks/${id}/chat`, {
       method: 'POST',
       body: JSON.stringify({ message }),
     }),
@@ -304,7 +244,6 @@ export const api = {
   activity: (id: string, limit = 300) =>
     request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
-  acceptance: (id: string) => request<AcceptanceItem[]>(`/tasks/${id}/acceptance`),
   file: (id: string, path: string) =>
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
@@ -326,27 +265,10 @@ export const api = {
       lines: Array<{ op: 'add' | 'del' | 'ctx'; text: string }>
       truncated: boolean
     }>(`/tasks/${id}/git/diff?path=${encodeURIComponent(path)}`),
-  generateDocs: (id: string, feedback?: string) =>
-    request<void>(`/tasks/${id}/docs`, {
-      method: 'POST',
-      body: JSON.stringify({ feedback: feedback ?? null }),
-    }),
-  confirmDocs: (id: string) => request<void>(`/tasks/${id}/docs/confirm`, { method: 'POST' }),
   pauseTask: (id: string, reason?: string) =>
     request<void>(`/tasks/${id}/pause`, {
       method: 'POST',
       body: JSON.stringify({ reason: reason ?? null }),
     }),
   resumeTask: (id: string) => request<void>(`/tasks/${id}/resume`, { method: 'POST' }),
-  rejectDocs: (id: string, feedback: string) =>
-    request<void>(`/tasks/${id}/docs/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ feedback }),
-    }),
-  accept: (id: string) => request<Task>(`/tasks/${id}/accept`, { method: 'POST' }),
-  reject: (id: string, feedback: string, target: 'dev' | 'docs' = 'dev') =>
-    request<void>(`/tasks/${id}/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ feedback, target }),
-    }),
 }

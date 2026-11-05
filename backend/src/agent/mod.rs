@@ -231,11 +231,14 @@ pub async fn run(
     let pause_changed = async {
         if let Some(cancel) = cancel.as_mut() {
             loop {
-                if cancel.changed().await.is_err() {
-                    return None;
-                }
-                if *cancel.borrow() {
-                    return Some(());
+                match cancel.changed().await {
+                    // 通道被丢弃（调度器不再监听）不等于暂停：原地挂起，别误杀进程。
+                    Err(_) => std::future::pending::<()>().await,
+                    Ok(()) => {
+                        if *cancel.borrow() {
+                            return Some(());
+                        }
+                    }
                 }
             }
         } else {

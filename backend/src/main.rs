@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use cli::{Cli, Command};
 use config::LoadedConfig;
-use state::{StageStatus, TaskState};
+use state::TaskState;
 use std::path::{Path, PathBuf};
 use workspace::TaskWorkspace;
 
@@ -47,27 +47,6 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     let legacy_root = loaded.workspace_root(cli.workspace.as_deref());
 
     match cli.command {
-        Command::Run(args) => {
-            let requirement = read_requirement(&args)?;
-            let work_dir = resolve_work_dir(args.dir.as_deref())?;
-            let record = loaded.store.upsert_workspace(
-                &workspace::display_path(&work_dir),
-                &dir_name(&work_dir),
-            )?;
-            let seq = store::workspace_seq(&record.id);
-            let ws = TaskWorkspace::create_in(&work_dir, seq, Some(&record.id), None)?;
-            let task_dir = ws.root.clone();
-            let state = orchestrator::run(
-                &loaded,
-                ws,
-                requirement,
-                args.title,
-                args.max_reject,
-                args.simulate_reject.unwrap_or(0),
-            )
-            .await?;
-            report_outcome(&state, &task_dir)
-        }
         Command::Doctor(args) => {
             let target = match args.dir {
                 Some(dir) => Some(resolve_work_dir(Some(&dir))?),
@@ -114,83 +93,6 @@ fn resolve_work_dir(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn dir_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| workspace::display_path(path))
-}
-
-fn report_outcome(state: &TaskState, task_dir: &Path) -> Result<i32> {
-    let docs_dir = if task_dir.join("docs/iterations/REQ-001").is_dir() {
-        "docs/iterations/REQ-001"
-    } else {
-        "docs"
-    };
-    let work_dir = state
-        .work_dir
-        .clone()
-        .unwrap_or_else(|| task_dir.join("code").display().to_string());
-
-    match state.status {
-        StageStatus::Delivered => {
-            println!(
-                "\n[完成] 任务 {} 已交付，请按 {docs_dir}/ACCEPTANCE.md 验收。",
-                state.task_id
-            );
-            println!("       会话数据：{}", task_dir.display());
-            println!("       代码目录：{work_dir}");
-            Ok(0)
-        }
-        StageStatus::Paused => {
-            println!(
-                "\n[已暂停] 任务 {} 停在「已暂停」，需要人工介入。",
-                state.task_id
-            );
-            if let Some(reason) = &state.last_error {
-                println!("       原因：{reason}");
-            }
-            println!("       会话数据：{}", task_dir.display());
-            println!("       代码目录：{work_dir}");
-            println!("       查看详情：ai-team show {}", state.task_id);
-            Ok(3)
-        }
-        other => {
-            bail!("任务停在未预期状态：{}", other.label());
-        }
-    }
-}
-
-fn read_requirement(args: &cli::RunArgs) -> Result<String> {
-    if let Some(text) = &args.requirement {
-        if text.trim().is_empty() {
-            bail!("--requirement 的内容为空");
-        }
-        return Ok(text.clone());
-    }
-
-    if let Some(path) = &args.requirement_file {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("读取需求文件失败：{}", path.display()))?;
-        if text.trim().is_empty() {
-            bail!("需求文件内容为空：{}", path.display());
-        }
-        return Ok(text);
-    }
-
-    eprintln!("请粘贴需求内容，结束后按 Ctrl+Z 再回车（Windows）/ Ctrl+D（Unix）：");
-    use std::io::Read;
-    let mut buffer = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buffer)
-        .context("读取标准输入失败")?;
-    if buffer.trim().is_empty() {
-        bail!(
-            "没有收到需求内容。用法：ai-team run --requirement \"...\" 或 ai-team run --requirement-file 需求.md"
-        );
-    }
-    Ok(buffer)
-}
 
 /// 所有可见会话（跨工作区），按更新时间倒序；软删除的会话不列出。
 fn collect_tasks(loaded: &LoadedConfig, legacy_root: &Path) -> Vec<(String, TaskWorkspace, TaskState)> {
@@ -214,7 +116,7 @@ fn list_tasks(loaded: &LoadedConfig, legacy_root: &Path) -> Result<()> {
     let rows = collect_tasks(loaded, legacy_root);
     if rows.is_empty() {
         println!("还没有任何会话。");
-        println!("先跑一个：ai-team run --dir D:\\你的项目 --requirement \"你的需求\"");
+        println!("先启动服务：ai-team serve，然后在浏览器里打开目录并新建会话。");
         return Ok(());
     }
 

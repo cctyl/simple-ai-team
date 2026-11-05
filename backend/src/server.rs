@@ -3,11 +3,11 @@
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::opener;
-use crate::orchestrator::{RejectTarget, Runner};
-use crate::state::{Artifacts, IterationKind, StageStatus, TaskState, Transition};
+use crate::orchestrator::Runner;
+use crate::state::{Artifacts, StageStatus, TaskState, Transition};
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
 use crate::timeline::EventBus;
-use crate::workspace::{self, AcceptanceItem, FileEntry, TaskWorkspace};
+use crate::workspace::{self, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -41,11 +41,36 @@ pub struct AppState {
     bus: Arc<EventBus>,
     locks: Locks,
     chat_locks: Locks,
-    pause_signals: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// 后台长任务的取消通道：唯一允许被暂停的对象。
+    jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// 正在回复的聊天的取消通道；不能覆盖 jobs，否则会误杀开发。
+    chats: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// PM 通过控制接口登记的意图，等聊天请求收尾后再执行。
+    intents: Mutex<HashMap<String, Intent>>,
+    /// 每个任务一把 PM 串行锁：同一个 PM 会话不允许两个进程同时跑。
+    pm_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 控制接口基地址（写进 PM 提示词）。
+    control_url: String,
     /// 建会话串行化：同一秒内的并发请求不能再挑到同一个任务目录。
     create_gate: tokio::sync::Mutex<()>,
     /// 客户端幂等键 → 已建任务 ID，短时间内重复提交直接复用。
     created: Mutex<HashMap<String, (String, std::time::Instant)>>,
+}
+
+/// PM 通过控制接口登记的意图：直接开发，或先整理文档等用户审核。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentKind {
+    Dev,
+    Plan,
+    Prototype,
+}
+
+/// PM 通过 `/control/dev`、`/control/plan` 登记的意图。
+#[derive(Debug, Clone)]
+struct Intent {
+    kind: IntentKind,
+    fresh: bool,
+    goal: String,
 }
 
 impl AppState {
@@ -78,37 +103,104 @@ impl AppState {
         *self.cfg.write().expect("配置写入锁不应中毒") = loaded;
     }
 
-    fn register_pause(&self, id: &str) -> watch::Receiver<bool> {
+    /// 注册后台长任务的取消通道。这是唯一可被 `/pause` 停掉的对象。
+    fn register_job(&self, id: &str) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
-        self.pause_signals
+        self.jobs
             .lock()
-            .expect("暂停信号锁不应中毒")
+            .expect("任务信号锁不应中毒")
             .insert(id.to_string(), tx);
         rx
     }
 
+    fn clear_job(&self, id: &str) {
+        self.jobs
+            .lock()
+            .expect("任务信号锁不应中毒")
+            .remove(id);
+    }
+
+    /// 注册聊天回复的取消通道；与 jobs 分开，互不覆盖。
+    fn register_chat(&self, id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.chats
+            .lock()
+            .expect("聊天信号锁不应中毒")
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    fn clear_chat(&self, id: &str) {
+        self.chats
+            .lock()
+            .expect("聊天信号锁不应中毒")
+            .remove(id);
+    }
+
+    /// 暂停：优先停后台长任务；没有长任务时才停正在回复的聊天。
     fn signal_pause(&self, id: &str) -> bool {
-        let tx = self
-            .pause_signals
+        if let Some(tx) = self
+            .jobs
             .lock()
-            .expect("暂停信号锁不应中毒")
-            .remove(id);
-        tx.map(|tx| tx.send(true).is_ok()).unwrap_or(false)
+            .expect("任务信号锁不应中毒")
+            .remove(id)
+        {
+            if tx.send(true).is_ok() {
+                return true;
+            }
+        }
+        if let Some(tx) = self
+            .chats
+            .lock()
+            .expect("聊天信号锁不应中毒")
+            .remove(id)
+        {
+            return tx.send(true).is_ok();
+        }
+        false
     }
 
-    fn clear_pause(&self, id: &str) {
-        self.pause_signals
-            .lock()
-            .expect("暂停信号锁不应中毒")
-            .remove(id);
-    }
-
-    /// 是否有 agent 正在为这个会话执行（注册过暂停信号）。
+    /// 是否有 agent 正在为这个会话执行。
     fn is_executing(&self, id: &str) -> bool {
-        self.pause_signals
+        let job = self
+            .jobs
             .lock()
-            .map(|signals| signals.contains_key(id))
-            .unwrap_or(false)
+            .map(|jobs| jobs.contains_key(id))
+            .unwrap_or(false);
+        let chat = self
+            .chats
+            .lock()
+            .map(|chats| chats.contains_key(id))
+            .unwrap_or(false);
+        job || chat
+    }
+
+    /// 取该任务的 PM 串行锁。
+    fn pm_gate(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.pm_gates.lock().expect("PM 锁表不应中毒");
+        gates
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// 登记 PM 的意图；重复登记以最新一次为准。
+    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str) {
+        if let Ok(mut intents) = self.intents.lock() {
+            intents.insert(
+                id.to_string(),
+                Intent {
+                    kind,
+                    fresh,
+                    goal: goal.to_string(),
+                },
+            );
+        }
+    }
+
+    /// 取出意图（取出即清空，保证只执行一次）。
+    fn take_intent(&self, id: &str) -> Option<Intent> {
+        self.intents.lock().ok()?.remove(id)
     }
 
     /// 扫描范围：已登记工作区 + 旧布局根目录。
@@ -201,13 +293,8 @@ struct TaskDto {
     work_dir: String,
     /// 软删除：文件仍在磁盘上，只是不再出现在会话列表。
     hidden: bool,
-    project_id: String,
-    iteration_id: Option<String>,
-    iterations: Vec<crate::state::Iteration>,
-    pending_change: Option<crate::state::ChangeProposal>,
-    pending_action: Option<crate::state::ActionProposal>,
-    suspended_change: Option<crate::state::ChangeProposal>,
-    change_phase: Option<String>,
+    /// 当前正在执行的长任务（一行状态文案由它和 status 派生）。
+    job: Option<JobDto>,
     paused_from: Option<String>,
     created_at: String,
     updated_at: String,
@@ -215,6 +302,33 @@ struct TaskDto {
     artifacts: Artifacts,
     history: Vec<Transition>,
     has_chat: bool,
+}
+
+/// 一行状态用的运行态信息。
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct JobDto {
+    kind: String,
+    agent: String,
+    label: String,
+    started_at: String,
+    elapsed_sec: i64,
+}
+
+fn job_dto(job: &crate::state::JobState) -> JobDto {
+    let elapsed_sec = chrono::NaiveDateTime::parse_from_str(&job.started_at, "%Y-%m-%d %H:%M:%S")
+        .map(|started| {
+            let now = chrono::Local::now().naive_local();
+            (now - started).num_seconds().max(0)
+        })
+        .unwrap_or(0);
+    JobDto {
+        kind: job.kind.clone(),
+        agent: job.agent.clone(),
+        label: job.label().to_string(),
+        started_at: job.started_at.clone(),
+        elapsed_sec,
+    }
 }
 
 fn status_key(status: StageStatus) -> String {
@@ -253,15 +367,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
             .unwrap_or_else(|| workspace::LEGACY_WORKSPACE_ID.to_string()),
         work_dir: ws.code_display(),
         hidden: state.hidden,
-        project_id: state.project.id.clone(),
-        iteration_id: state
-            .active_iteration()
-            .map(|iteration| iteration.id.clone()),
-        iterations: state.project.iterations.clone(),
-        pending_change: state.pending_change.clone(),
-        pending_action: state.pending_action.clone(),
-        suspended_change: state.suspended_change.clone(),
-        change_phase: state.change_phase.clone(),
+        job: state.job.as_ref().map(job_dto),
         paused_from: state
             .paused_from()
             .map(|status| status_key(status))
@@ -715,8 +821,15 @@ async fn create_task(
     let ws = TaskWorkspace::create_in(&work_dir, seq, Some(&record.id), Some(&title))
         .map_err(ApiError::internal)?;
     std::fs::write(ws.chat_path(), "").map_err(ApiError::internal)?;
-    let runner = Runner::start_session(&app.cfg(), ws.clone(), &title, Some(app.bus.clone()))
-        .map_err(ApiError::internal)?;
+    let mut runner = Runner::start_session(
+        &app.cfg(),
+        ws.clone(),
+        &title,
+        Some(app.bus.clone()),
+        app.control_url.clone(),
+    )
+    .map_err(ApiError::internal)?;
+    runner.set_pm_gate(app.pm_gate(&ws.task_id));
     if let Some(key) = request_id.as_deref() {
         app.remember_create(key, &ws.task_id);
     }
@@ -754,52 +867,6 @@ async fn delete_task(
     Ok(Json(task_dto(&state, &ws)))
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateIteration {
-    title: String,
-    #[serde(default)]
-    requirement: String,
-    #[serde(default)]
-    kind: Option<String>,
-}
-
-async fn create_iteration(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(req): Json<CreateIteration>,
-) -> Result<Json<TaskDto>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
-    let title = req.title.trim().to_string();
-    if title.is_empty() {
-        return Err(ApiError::bad_request("需求标题不能为空"));
-    }
-    let requirement = if req.requirement.trim().is_empty() {
-        title.clone()
-    } else {
-        req.requirement.trim().to_string()
-    };
-    let kind = match req.kind.as_deref() {
-        Some("module") => IterationKind::Module,
-        Some("refactor") => IterationKind::Refactor,
-        _ => IterationKind::Feature,
-    };
-    let _guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.set_cancel(app.register_pause(&id));
-    runner
-        .start_iteration(&title, &requirement, kind)
-        .map_err(ApiError::internal)?;
-    runner.kickoff_iteration(&requirement).await;
-    app.clear_pause(&id);
-    Ok(Json(task_dto(&runner.state, &runner.ws)))
-}
-
 async fn get_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -807,190 +874,6 @@ async fn get_task(
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
     Ok(Json(task_dto(&state, &ws)))
-}
-
-async fn dismiss_change(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskDto>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let _guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner
-        .finish_pending_change(crate::state::ChangeStatus::Rejected, "用户忽略该变更建议")
-        .map_err(ApiError::internal)?;
-    Ok(Json(task_dto(&runner.state, &runner.ws)))
-}
-
-async fn dismiss_action(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskDto>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let _guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.dismiss_action().map_err(ApiError::internal)?;
-    Ok(Json(task_dto(&runner.state, &runner.ws)))
-}
-
-async fn confirm_action(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    let action = state
-        .pending_action
-        .clone()
-        .ok_or_else(|| ApiError::bad_request("当前没有待确认的动作"))?;
-    if !action.kind.allowed_in(state.status) {
-        return Err(ApiError::bad_request(format!(
-            "当前状态不允许「{}」：{}",
-            action.kind.label(),
-            state.status.label()
-        )));
-    }
-    if action.kind == crate::state::ActionKind::StartDev {
-        let validation = ws.validate_docs();
-        if !validation.ok {
-            return Err(ApiError::bad_request(format!(
-                "文档校验未通过：{}",
-                validation.describe()
-            )));
-        }
-    }
-    if action.kind == crate::state::ActionKind::RejectAcceptance {
-        let target = action.target.as_deref().unwrap_or("dev");
-        if target != "dev" && target != "docs" {
-            return Err(ApiError::bad_request("打回对象只能是 dev 或 docs"));
-        }
-        if action.acs.is_empty()
-            && action
-                .note
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-        {
-            return Err(ApiError::bad_request("打回需要至少一个 AC 或补充说明"));
-        }
-    }
-
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-    let pause_rx = app.register_pause(&id);
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
-            if let Err(err) = runner.confirm_action(action).await {
-                eprintln!("[动作] 执行失败：{err:#}");
-            }
-        }
-        app.clear_pause(&id);
-    });
-    Ok(StatusCode::ACCEPTED)
-}
-
-async fn confirm_change(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskDto>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    if state.status == StageStatus::AwaitingAcceptance {
-        return Err(ApiError::bad_request(
-            "请先验收当前需求，验收通过后再创建 REQ",
-        ));
-    }
-    let proposal = state
-        .pending_change
-        .clone()
-        .ok_or_else(|| ApiError::bad_request("当前没有待确认的变更建议"))?;
-    if proposal.kind == crate::state::ChangeKind::Ops {
-        // 小任务是纯文档工作，新会话（还没交付过需求）里也可以直接做。
-        ensure_status(
-            &state,
-            &[
-                StageStatus::Chatting,
-                StageStatus::Accepted,
-                StageStatus::Delivered,
-            ],
-        )?;
-    } else {
-        ensure_status(&state, &[StageStatus::Accepted, StageStatus::Delivered])?;
-    }
-    let _guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.set_cancel(app.register_pause(&id));
-
-    match proposal.kind {
-        crate::state::ChangeKind::Patch => {
-            runner
-                .begin_change(StageStatus::PatchRunning, "patchDocs", "开始执行补丁")
-                .map_err(ApiError::internal)?;
-            let snapshot = task_dto(&runner.state, &runner.ws);
-            let app_bg = app.clone();
-            tokio::spawn(async move {
-                let _guard = _guard;
-                if let Err(err) = runner.run_patch(proposal).await {
-                    eprintln!("[补丁] 执行失败：{err:#}");
-                }
-                app_bg.clear_pause(&id);
-            });
-            Ok(Json(snapshot))
-        }
-        crate::state::ChangeKind::Ops => {
-            runner
-                .begin_change(StageStatus::OpsRunning, "ops", "开始处理运维任务")
-                .map_err(ApiError::internal)?;
-            let snapshot = task_dto(&runner.state, &runner.ws);
-            let app_bg = app.clone();
-            tokio::spawn(async move {
-                let _guard = _guard;
-                if let Err(err) = runner.run_ops(proposal).await {
-                    eprintln!("[运维] 执行失败：{err:#}");
-                }
-                app_bg.clear_pause(&id);
-            });
-            Ok(Json(snapshot))
-        }
-        _ => {
-            let kind = match proposal.kind {
-                crate::state::ChangeKind::Module => IterationKind::Module,
-                _ => IterationKind::Feature,
-            };
-            let next_id = runner.state.next_iteration_id();
-            runner
-                .finish_pending_change(
-                    crate::state::ChangeStatus::Done,
-                    &format!("已创建 {next_id}"),
-                )
-                .map_err(ApiError::internal)?;
-            runner
-                .start_iteration(&proposal.title, &proposal.requirement, kind)
-                .map_err(ApiError::internal)?;
-            runner.kickoff_iteration(&proposal.requirement).await;
-            app.clear_pause(&id);
-            Ok(Json(task_dto(&runner.state, &runner.ws)))
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1039,18 +922,13 @@ async fn send_chat(
     }
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    let readonly = matches!(
-        state.status,
-        StageStatus::DevRunning | StageStatus::DevFixing
-    );
-    if state.status.is_busy() && !readonly {
-        return Err(ApiError::conflict("PM 正在执行，暂不能聊天"));
-    }
+    // 任何阶段都允许发消息：执行中一律走只读聊天，由 PM 串行锁排队。
+    let readonly = state.status.is_busy();
     let _chat_guard = app
         .chat_locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
-    let _task_guard = if readonly {
+    let task_guard = if readonly {
         None
     } else {
         Some(
@@ -1060,56 +938,50 @@ async fn send_chat(
         )
     };
 
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.set_cancel(app.register_pause(&id));
-    let reply = if readonly {
-        runner
-            .chat_readonly(&req.message)
-            .await
-            .map_err(ApiError::internal)?
+    let mut runner = Runner::open(
+        &app.cfg(),
+        ws,
+        Some(app.bus.clone()),
+        app.control_url.clone(),
+    )
+    .map_err(ApiError::internal)?;
+    runner.set_pm_gate(app.pm_gate(&id));
+    runner.set_cancel(app.register_chat(&id));
+    let reply_result = if readonly {
+        runner.chat_readonly(&req.message).await
     } else {
-        runner
-            .chat(&req.message)
-            .await
-            .map_err(ApiError::internal)?
+        runner.chat(&req.message).await
     };
-    app.clear_pause(&id);
+    app.clear_chat(&id);
+    let reply = reply_result.map_err(ApiError::internal)?;
 
-    // 小任务（ops）是纯文档改动：PM 提出后直接开工，不再让用户点「交给 PM 处理」。
+    // PM 通过控制接口登记了派发意图：等它退出、聊天收尾后，再把锁交给后台任务。
     if !readonly {
-        if let Some(guard) = _task_guard {
-            let auto = runner
-                .state
-                .pending_change
-                .clone()
-                .filter(|change| change.can_auto_start())
-                .filter(|_| {
-                    matches!(
-                        runner.state.status,
-                        StageStatus::Chatting | StageStatus::Accepted | StageStatus::Delivered
-                    )
-                });
-            if let Some(change) = auto {
-                runner
-                    .begin_change(StageStatus::OpsRunning, "ops", "小任务自动开始")
-                    .map_err(ApiError::internal)?;
-                let app_bg = app.clone();
-                let pause_rx = app.register_pause(&id);
+        if let Some(intent) = app.take_intent(&id) {
+            if let Some(guard) = task_guard {
+                runner.reload().map_err(ApiError::internal)?;
+                let _ = &intent.goal;
+                let pause_rx = app.register_job(&id);
                 runner.set_cancel(pause_rx);
+                let app_bg = app.clone();
                 let task_id = id.clone();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    if let Err(err) = runner.run_ops(change).await {
-                        eprintln!("[运维] 执行失败：{err:#}");
+                    let result = match intent.kind {
+                        IntentKind::Plan => runner.run_plan(intent.fresh).await,
+                        IntentKind::Prototype => runner.run_prototype().await,
+                        IntentKind::Dev => runner.run_assigned().await,
+                    };
+                    if let Err(err) = result {
+                        eprintln!("[调度] 执行失败：{err:#}");
                     }
-                    app_bg.clear_pause(&task_id);
+                    app_bg.clear_job(&task_id);
                 });
-                return Ok(Json(json!({ "reply": reply, "autoOps": true })));
+                return Ok(Json(json!({ "reply": reply, "dispatched": true })));
             }
         }
     }
-    Ok(Json(json!({ "reply": reply, "autoOps": false })))
+    Ok(Json(json!({ "reply": reply, "dispatched": false })))
 }
 
 async fn resume_task(
@@ -1130,29 +1002,33 @@ async fn resume_task(
     let cfg = app.cfg();
     let bus = app.bus.clone();
 
-    // 聊天中的暂停继续要同步等 PM 回复，前端才能显示“PM 正在思考”并刷新结果。
-    if matches!(
-        state.paused_from(),
-        Some(StageStatus::Chatting) | Some(StageStatus::AwaitingDocConfirm)
-    ) {
-        let pause_rx = app.register_pause(&id);
-        let mut runner = Runner::open(&cfg, ws, Some(bus)).map_err(ApiError::internal)?;
-        runner.set_cancel(pause_rx);
+    // 讨论阶段的暂停继续要同步等 PM 回复，前端才能显示"PM 正在思考"并刷新结果。
+    if state.paused_from() == Some(StageStatus::Chatting) {
+        let chat_rx = app.register_chat(&id);
+        let mut runner = Runner::open(&cfg, ws, Some(bus), app.control_url.clone())
+            .map_err(ApiError::internal)?;
+        runner.set_pm_gate(app.pm_gate(&id));
+        runner.set_cancel(chat_rx);
         let result = runner.resume_paused().await;
-        app.clear_pause(&id);
+        app.clear_chat(&id);
         drop(guard);
         result.map_err(ApiError::internal)?;
         return Ok(StatusCode::OK);
     }
 
-    let pause_rx = app.register_pause(&id);
+    let job_rx = app.register_job(&id);
+    let pm_gate = app.pm_gate(&id);
+    let control_url = app.control_url.clone();
+    let app_bg = app.clone();
+    let task_id = id.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
+        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus), control_url) {
+            runner.set_pm_gate(pm_gate);
+            runner.set_cancel(job_rx);
             let _ = runner.resume_paused().await;
         }
-        app.clear_pause(&id);
+        app_bg.clear_job(&task_id);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -1171,9 +1047,9 @@ async fn pause_task(
     let ws = open_ws(&app, &id)?;
     let _state = load_state(&ws)?;
 
-    // 只允许暂停已经注册了取消信号的 agent 执行；空闲等待状态没有东西可暂停。
+    // 优先暂停后台长任务；没有长任务时才停正在回复的聊天。
     if !app.signal_pause(&id) {
-        return Err(ApiError::bad_request("当前没有正在执行的 Agent"));
+        return Err(ApiError::conflict("当前没有正在执行的任务"));
     }
     let _ = req.reason;
     Ok(StatusCode::ACCEPTED)
@@ -1197,11 +1073,17 @@ async fn retry_chat(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能重试"))?;
 
-    let mut runner =
-        Runner::open(&app.cfg(), ws, Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.set_cancel(app.register_pause(&id));
+    let mut runner = Runner::open(
+        &app.cfg(),
+        ws,
+        Some(app.bus.clone()),
+        app.control_url.clone(),
+    )
+    .map_err(ApiError::internal)?;
+    runner.set_pm_gate(app.pm_gate(&id));
+    runner.set_cancel(app.register_chat(&id));
     let reply = runner.retry_last_chat().await.map_err(ApiError::internal)?;
-    app.clear_pause(&id);
+    app.clear_chat(&id);
     Ok(Json(json!({ "reply": reply })))
 }
 
@@ -1243,15 +1125,6 @@ async fn list_files(
 ) -> Result<Json<Vec<FileEntry>>, ApiError> {
     let ws = open_ws(&app, &id)?;
     Ok(Json(ws.file_entries()))
-}
-
-/// 验收打回时展示的 AC 清单。
-async fn acceptance_items(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<AcceptanceItem>>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    Ok(Json(ws.acceptance_items()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1449,139 +1322,260 @@ async fn read_code_image(
     Ok(response)
 }
 
+// ---------- PM 控制接口（PM 用 curl 调用；一律立即返回） ----------
+
 #[derive(Debug, Deserialize)]
-struct DocsRequest {
+struct ControlDev {
     #[serde(default)]
-    feedback: Option<String>,
+    goal: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    fresh: bool,
 }
 
-async fn generate_docs(
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlStatus {
+    state: String,
+    stage: String,
+    agent: String,
+    started_at: Option<String>,
+    elapsed_sec: i64,
+    reject_count: u32,
+    last_error: Option<String>,
+}
+
+/// 读取控制令牌。请求头名不区分大小写：`X-AiTeam-Token` 规范化后是
+/// `x-aiteam-token`，同时兼容带连字符的 `x-ai-team-token`。
+fn header_token(headers: &axum::http::HeaderMap) -> &str {
+    ["x-aiteam-token", "x-ai-team-token"]
+        .iter()
+        .find_map(|name| headers.get(*name))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+fn check_control_token(ws: &TaskWorkspace, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let expected = ws.ensure_control_token().map_err(ApiError::internal)?;
+    let provided = header_token(headers);
+    if provided.trim() == expected {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "控制接口鉴权失败：缺少或错误的 X-AiTeam-Token",
+        ))
+    }
+}
+
+/// `GET /control/status`：PM 回答"进度怎么样"、判断能不能派发。
+async fn control_status(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<DocsRequest>,
-) -> Result<StatusCode, ApiError> {
+    headers: axum::http::HeaderMap,
+) -> Result<Json<ControlStatus>, ApiError> {
     let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
     let state = load_state(&ws)?;
-    ensure_status(
-        &state,
-        &[
-            StageStatus::Chatting,
-            StageStatus::AwaitingDocConfirm,
-            StageStatus::Paused,
-        ],
-    )?;
-
-    let has_input = std::fs::metadata(ws.input_path())
-        .map(|meta| meta.len() > 0)
+    let job = state.job.as_ref().map(job_dto);
+    // 刚登记意图、后台还没接手时算 queued：否则 PM 一查就看到 idle，会误报没启动。
+    let queued = app
+        .intents
+        .lock()
+        .map(|intents| intents.contains_key(&id))
         .unwrap_or(false);
-    if crate::chat::load(&ws.chat_path()).is_empty()
-        && !has_input
-        && req.feedback.as_deref().unwrap_or("").trim().is_empty()
-    {
-        return Err(ApiError::bad_request("先和 PM 聊聊需求，再生成文档"));
-    }
-    if matches!(
-        state.status,
-        StageStatus::Chatting | StageStatus::AwaitingDocConfirm
-    ) {
-        let messages = crate::chat::load(&ws.chat_path());
-        if crate::chat::last_pending_user(&messages).is_some() {
-            return Err(ApiError::conflict(
-                "PM 还在回复最后一条消息，请等回复完成后再生成文档",
-            ));
-        }
-    }
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-    let feedback = req.feedback;
-    let pause_rx = app.register_pause(&id);
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
-            let _ = runner.sync_input_from_chat();
-            let _ = runner
-                .generate_docs(feedback, StageStatus::AwaitingDocConfirm)
-                .await;
-        }
-        app.clear_pause(&id);
-    });
-    Ok(StatusCode::ACCEPTED)
+    let state_text = if state.status == StageStatus::Paused {
+        "paused"
+    } else if state.status == StageStatus::Delivered && !queued && !state.status.is_busy() {
+        "delivered"
+    } else if state.status.is_busy() {
+        "running"
+    } else if queued {
+        "queued"
+    } else {
+        "idle"
+    };
+    Ok(Json(ControlStatus {
+        state: state_text.to_string(),
+        stage: status_key(state.status),
+        // 空闲时不要报「你 + PM」这种会让人误以为有人正在跑的文案。
+        agent: job
+            .as_ref()
+            .map(|job| job.agent.clone())
+            .unwrap_or_else(|| "—".to_string()),
+        started_at: job.as_ref().map(|job| job.started_at.clone()),
+        elapsed_sec: job.as_ref().map(|job| job.elapsed_sec).unwrap_or(0),
+        reject_count: state.reject_count,
+        last_error: state.last_error.clone(),
+    }))
 }
 
-async fn confirm_docs(
+/// 校验状态并登记意图；执行留给聊天请求收尾后的后台任务。
+fn register_intent(
+    app: &Arc<AppState>,
+    id: &str,
+    headers: &axum::http::HeaderMap,
+    kind: IntentKind,
+    fresh: bool,
+    goal: &str,
+) -> Result<(), ApiError> {
+    let ws = open_ws(app, id)?;
+    check_control_token(&ws, headers)?;
+    let state = load_state(&ws)?;
+    let job_running = app
+        .jobs
+        .lock()
+        .map(|jobs| jobs.contains_key(id))
+        .unwrap_or(false);
+    if job_running || state.status.is_busy() {
+        return Err(ApiError::conflict("正在运行中，请先停止开发"));
+    }
+    if state.status == StageStatus::Paused {
+        return Err(ApiError::conflict("当前任务已暂停，请先继续或结束本轮"));
+    }
+    if !matches!(
+        state.status,
+        StageStatus::Chatting | StageStatus::Delivered
+    ) {
+        return Err(ApiError::conflict(format!(
+            "当前状态「{}」不能派发",
+            state.status.label()
+        )));
+    }
+    let goal = if goal.trim().is_empty() {
+        "按用户最新要求执行"
+    } else {
+        goal.trim()
+    };
+    app.set_intent(id, kind, fresh, goal);
+    Ok(())
+}
+
+/// `POST /control/dev`：直接开发，不写文档。
+async fn control_dev(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ControlDev>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let _ = &req.reason;
+    register_intent(&app, &id, &headers, IntentKind::Dev, req.fresh, &req.goal)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "intent": "dev" })),
+    ))
+}
+
+/// `POST /control/plan`：只整理文档，写完停下等用户审核。
+async fn control_plan(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ControlDev>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let _ = &req.reason;
+    register_intent(&app, &id, &headers, IntentKind::Plan, req.fresh, &req.goal)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "intent": "plan" })),
+    ))
+}
+
+/// `POST /control/prototype`：只画原型图，画完停下等用户审核。
+async fn control_prototype(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ControlDev>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let _ = &req.reason;
+    register_intent(&app, &id, &headers, IntentKind::Prototype, false, &req.goal)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "intent": "prototype" })),
+    ))
+}
+
+/// `POST /control/pause`：立即停掉正在跑的后台任务或聊天回复。
+async fn control_pause(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    if !app.signal_pause(&id) {
+        return Err(ApiError::conflict("当前没有正在执行的任务"));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+}
+
+/// `POST /control/resume`：从暂停处继续。
+async fn control_resume(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
     let state = load_state(&ws)?;
-    ensure_status(
-        &state,
-        &[StageStatus::AwaitingDocConfirm, StageStatus::DocsReady],
-    )?;
-    let validation = ws.validate_docs();
-    if !validation.ok {
-        return Err(ApiError::bad_request(format!(
-            "文档校验未通过：{}",
-            validation.describe()
+    if state.status != StageStatus::Paused {
+        return Err(ApiError::conflict(format!(
+            "当前不是暂停状态：{}",
+            state.status.label()
         )));
     }
     let guard = app
         .locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-
     let cfg = app.cfg();
     let bus = app.bus.clone();
-    let pause_rx = app.register_pause(&id);
+    let control_url = app.control_url.clone();
+    let job_rx = app.register_job(&id);
+    let pm_gate = app.pm_gate(&id);
+    let app_bg = app.clone();
+    let task_id = id.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
-            let _ = runner.dev_and_review(StageStatus::AwaitingAcceptance).await;
+        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus), control_url) {
+            runner.set_pm_gate(pm_gate);
+            runner.set_cancel(job_rx);
+            let _ = runner.resume_paused().await;
         }
-        app.clear_pause(&id);
+        app_bg.clear_job(&task_id);
     });
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
-async fn reject_docs(
+/// `POST /control/commit`：受控 git 提交（PM 自己不许执行 git）。
+async fn control_commit(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<DocsRequest>,
-) -> Result<StatusCode, ApiError> {
-    let feedback = req
-        .feedback
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| ApiError::bad_request("退回意见不能为空"))?;
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
     let state = load_state(&ws)?;
-    ensure_status(&state, &[StageStatus::AwaitingDocConfirm])?;
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-    let pause_rx = app.register_pause(&id);
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
-            let _ = runner
-                .generate_docs(Some(feedback), StageStatus::AwaitingDocConfirm)
-                .await;
-        }
-        app.clear_pause(&id);
-    });
-    Ok(StatusCode::ACCEPTED)
+    if state.status.is_busy() {
+        return Err(ApiError::conflict("正在运行中，请先停止开发"));
+    }
+    let mut runner = Runner::open(
+        &app.cfg(),
+        ws,
+        Some(app.bus.clone()),
+        app.control_url.clone(),
+    )
+    .map_err(ApiError::internal)?;
+    runner.set_pm_gate(app.pm_gate(&id));
+    match runner.commit() {
+        Ok(hash) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "commit": hash })),
+        )),
+        Err(err) => Err(ApiError::conflict(format!("{err:#}"))),
+    }
 }
 
 // ---------- 配置 API（设置面板） ----------
@@ -1740,68 +1734,6 @@ async fn put_config(
     Ok(Json(config_dto(&app.cfg())))
 }
 
-async fn accept_task(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskDto>, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    ensure_status(&state, &[StageStatus::AwaitingAcceptance])?;
-
-    let mut runner =
-        Runner::open(&app.cfg(), ws.clone(), Some(app.bus.clone())).map_err(ApiError::internal)?;
-    runner.accept().await.map_err(ApiError::internal)?;
-    Ok(Json(task_dto(&runner.state, &ws)))
-}
-
-#[derive(Debug, Deserialize)]
-struct RejectRequest {
-    feedback: String,
-    /// `dev`（默认）：打回开发修复；`docs`：退回 PM 调整文档。
-    #[serde(default)]
-    target: Option<String>,
-}
-
-async fn reject_task(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(req): Json<RejectRequest>,
-) -> Result<StatusCode, ApiError> {
-    let feedback = req.feedback.trim().to_string();
-    if feedback.is_empty() {
-        return Err(ApiError::bad_request("打回意见不能为空"));
-    }
-    let target = match req.target.as_deref().unwrap_or("dev") {
-        "dev" => RejectTarget::Dev,
-        "docs" => RejectTarget::Docs,
-        other => {
-            return Err(ApiError::bad_request(format!(
-                "不支持的打回对象：{other}（只能是 dev 或 docs）"
-            )));
-        }
-    };
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    ensure_status(&state, &[StageStatus::AwaitingAcceptance])?;
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-    let pause_rx = app.register_pause(&id);
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus)) {
-            runner.set_cancel(pause_rx);
-            let _ = runner.reject_acceptance(feedback, target).await;
-        }
-        app.clear_pause(&id);
-    });
-    Ok(StatusCode::ACCEPTED)
-}
-
 fn default_static_dir(cfg: &LoadedConfig) -> Option<PathBuf> {
     let candidate = normalize(cfg.base_dir.join("../web/dist"));
     candidate.is_dir().then_some(candidate)
@@ -1821,7 +1753,7 @@ fn pause_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
         if !state.status.is_busy() || state.hidden {
             continue;
         }
-        match Runner::open(cfg, ws, None) {
+        match Runner::open(cfg, ws, None, "") {
             Ok(mut runner) => {
                 if let Err(err) = runner.manual_pause("调度器重启，后台执行已中断") {
                     eprintln!(
@@ -1860,7 +1792,11 @@ pub async fn serve(
         bus: EventBus::new(),
         locks: Locks::default(),
         chat_locks: Locks::default(),
-        pause_signals: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(HashMap::new()),
+        chats: Mutex::new(HashMap::new()),
+        intents: Mutex::new(HashMap::new()),
+        pm_gates: Mutex::new(HashMap::new()),
+        control_url: format!("http://127.0.0.1:{port}"),
         create_gate: tokio::sync::Mutex::new(()),
         created: Mutex::new(HashMap::new()),
     });
@@ -1878,28 +1814,24 @@ pub async fn serve(
             "/tasks/{id}",
             get(get_task).patch(rename_task).delete(delete_task),
         )
-        .route("/tasks/{id}/iterations", post(create_iteration))
-        .route("/tasks/{id}/change", delete(dismiss_change))
-        .route("/tasks/{id}/change/confirm", post(confirm_change))
-        .route("/tasks/{id}/action", delete(dismiss_action))
-        .route("/tasks/{id}/action/confirm", post(confirm_action))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/chat/retry", post(retry_chat))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))
-        .route("/tasks/{id}/acceptance", get(acceptance_items))
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
         .route("/tasks/{id}/code", get(list_code_files))
         .route("/tasks/{id}/code/file", get(read_code_file))
         .route("/tasks/{id}/code/raw", get(read_code_image))
-        .route("/tasks/{id}/docs", post(generate_docs))
-        .route("/tasks/{id}/docs/confirm", post(confirm_docs))
-        .route("/tasks/{id}/docs/reject", post(reject_docs))
-        .route("/tasks/{id}/accept", post(accept_task))
-        .route("/tasks/{id}/reject", post(reject_task))
+        .route("/tasks/{id}/control/status", get(control_status))
+        .route("/tasks/{id}/control/dev", post(control_dev))
+        .route("/tasks/{id}/control/plan", post(control_plan))
+        .route("/tasks/{id}/control/prototype", post(control_prototype))
+        .route("/tasks/{id}/control/pause", post(control_pause))
+        .route("/tasks/{id}/control/resume", post(control_resume))
+        .route("/tasks/{id}/control/commit", post(control_commit))
         .route("/tasks/{id}/pause", post(pause_task))
         .route("/tasks/{id}/resume", post(resume_task))
         .with_state(app_state);
@@ -1956,6 +1888,20 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    /// 回归：`X-AiTeam-Token` 规范化后是 `x-aiteam-token`，别写成 `x-ai-team-token`。
+    #[test]
+    fn reads_control_token_header_in_both_spellings() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-aiteam-token", "abc123".parse().unwrap());
+        assert_eq!(header_token(&headers), "abc123");
+
+        let mut hyphenated = axum::http::HeaderMap::new();
+        hyphenated.insert("x-ai-team-token", "def456".parse().unwrap());
+        assert_eq!(header_token(&hyphenated), "def456");
+
+        assert_eq!(header_token(&axum::http::HeaderMap::new()), "");
+    }
 
     fn dto(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettingsDto {
         AgentSettingsDto {

@@ -24,9 +24,11 @@ const SNAPSHOT_SKIP: [&str; 11] = [
 ];
 
 /// 快照文件数上限；超过就不做快照，避免扫描超大仓库。
+#[allow(dead_code)]
 const SNAPSHOT_LIMIT: usize = 20_000;
 
 /// 项目目录里每个文件的大小与修改时间，用来判断一次任务到底改了哪些文件。
+#[allow(dead_code)]
 pub type TreeSnapshot = HashMap<String, (u64, u128)>;
 
 /// Windows 上 `git.exe` 是控制台程序，不设 `CREATE_NO_WINDOW` 每次调用都会闪黑窗。
@@ -43,6 +45,7 @@ fn git_command() -> Command {
 }
 
 /// 给目录拍一张快照（相对路径 → 大小 + 修改时间）。
+#[allow(dead_code)]
 pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
     let mut map: TreeSnapshot = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -86,6 +89,7 @@ pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
 }
 
 /// 对比快照，返回本次新增 / 修改 / 删除的文件（绝对路径）。
+#[allow(dead_code)]
 pub fn changed_paths(root: &Path, baseline: &TreeSnapshot) -> Result<Vec<PathBuf>> {
     let after = snapshot_tree(root)?;
     let mut changed: Vec<PathBuf> = Vec::new();
@@ -279,6 +283,18 @@ pub fn meta_base(work_dir: &Path) -> PathBuf {
     work_dir.join(META_DIR)
 }
 
+/// 旧布局里最新的迭代子目录名（按名字排序取最后一个，`REQ-010` > `REQ-002`）。
+fn latest_subdir(dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names.pop()
+}
+
 /// 在元数据根下原子占位一个会话目录；同一秒重复时追加 `-2`、`-3`。
 fn create_task_dir(base: &Path, prefix: &str) -> Result<(String, PathBuf)> {
     let mut seq = 1u32;
@@ -408,10 +424,6 @@ impl TaskWorkspace {
             std::fs::create_dir_all(root.join(dir))
                 .with_context(|| format!("创建任务子目录失败：{}", root.join(dir).display()))?;
         }
-        for relative in ["docs/iterations/REQ-001", "report/iterations/REQ-001"] {
-            std::fs::create_dir_all(root.join(relative))
-                .with_context(|| format!("创建迭代目录失败：{}", root.join(relative).display()))?;
-        }
         Ok(())
     }
 
@@ -485,50 +497,29 @@ impl TaskWorkspace {
         self.root.join("input/REQUIREMENT.md")
     }
 
-    /// 当前活动迭代 ID。旧任务没有 project 字段时回退为 REQ-001。
-    pub fn active_iteration_id(&self) -> String {
-        TaskState::load(&self.state_path())
-            .ok()
-            .and_then(|state| state.project.active_iteration_id)
-            .unwrap_or_else(|| "REQ-001".to_string())
-    }
-
-    /// 当前迭代的文档目录。新任务在 `docs/iterations/REQ-00x/`，
-    /// 旧任务没有该目录时退回 `docs/`，保证旧任务不需要搬迁。
+    /// 文档目录。新会话就是 `docs/`；旧会话如果只有
+    /// `docs/iterations/REQ-00x/`，自动读最新那个，零搬迁。
     pub fn docs_dir(&self) -> PathBuf {
         self.root.join(self.docs_relative())
     }
 
     pub fn docs_relative(&self) -> String {
-        let relative = format!("docs/iterations/{}", self.active_iteration_id());
-        if self.root.join(&relative).is_dir() {
-            relative
-        } else {
-            "docs".to_string()
+        if self.root.join("docs/REQUIREMENT.md").is_file() {
+            return "docs".to_string();
         }
+        if let Some(name) = latest_subdir(&self.root.join("docs/iterations")) {
+            return format!("docs/iterations/{name}");
+        }
+        "docs".to_string()
     }
 
-    /// 为下一轮需求创建独立文档目录，旧迭代目录不覆盖。
-    pub fn create_iteration_dir(&self, iteration_id: &str) -> Result<PathBuf> {
-        let dir = self.root.join("docs/iterations").join(iteration_id);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建迭代文档目录失败：{}", dir.display()))?;
-        let report_dir = self.root.join("report/iterations").join(iteration_id);
-        std::fs::create_dir_all(&report_dir)
-            .with_context(|| format!("创建迭代报告目录失败：{}", report_dir.display()))?;
-        Ok(dir)
-    }
-
-    /// 当前 REQ 的审查/交付报告目录。旧任务没有嵌套目录时回退到 `report/`。
+    /// 审查/交付报告目录。新会话是 `report/`；旧会话沿用最新的
+    /// `report/iterations/REQ-00x/`。
     pub fn report_relative(&self) -> String {
-        let archive = format!("report/iterations/{}", self.active_iteration_id());
-        if self.root.join(&archive).is_dir() {
-            archive
-        } else if self.active_iteration_id() == "REQ-001" {
-            "report".to_string()
-        } else {
-            archive
+        if let Some(name) = latest_subdir(&self.root.join("report/iterations")) {
+            return format!("report/iterations/{name}");
         }
+        "report".to_string()
     }
 
     pub fn report_dir(&self) -> PathBuf {
@@ -538,49 +529,69 @@ impl TaskWorkspace {
     pub fn ensure_report_dir(&self) -> Result<PathBuf> {
         let dir = self.report_dir();
         std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建迭代报告目录失败：{}", dir.display()))?;
+            .with_context(|| format!("创建报告目录失败：{}", dir.display()))?;
         Ok(dir)
     }
 
-    /// 已验收的历史需求 AC，作为当前 REQ 的回归清单。
-    /// 只列出已交付/已验收的旧迭代，不把当前需求混进去。
-    pub fn regression_context(&self) -> String {
-        let Ok(state) = TaskState::load(&self.state_path()) else {
-            return "无历史需求。".to_string();
-        };
-        let active_id = state.project.active_iteration_id.as_deref();
-        let mut lines = Vec::new();
-        for iteration in &state.project.iterations {
-            if Some(iteration.id.as_str()) == active_id {
-                continue;
-            }
-            if !matches!(
-                iteration.status,
-                crate::state::StageStatus::Accepted | crate::state::StageStatus::Delivered
-            ) {
-                continue;
-            }
-            let docs_dir = if iteration.docs_dir.is_empty() {
-                "docs".to_string()
-            } else {
-                iteration.docs_dir.clone()
-            };
-            let acceptance = self.root.join(&docs_dir).join("ACCEPTANCE.md");
-            if !acceptance.is_file() {
-                continue;
-            }
-            lines.push(format!(
-                "- {}「{}」：`{}`",
-                iteration.id,
-                iteration.title,
-                display_path(&acceptance)
-            ));
+    /// 开新一轮大任务前，把当前三份文档快照到 `docs/archive/<时间戳>/`。
+    /// 返回归档目录；没有文档时返回 None。
+    pub fn archive_docs(&self) -> Result<Option<PathBuf>> {
+        let dir = self.docs_dir();
+        if !dir.is_dir() {
+            return Ok(None);
         }
-        if lines.is_empty() {
-            "无历史需求。".to_string()
-        } else {
-            lines.join("\n")
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let target = self.root.join("docs/archive").join(stamp);
+        let mut copied = false;
+        for name in ["REQUIREMENT.md", "ACCEPTANCE.md", "HANDOFF.md"] {
+            let source = dir.join(name);
+            if !source.is_file() {
+                continue;
+            }
+            std::fs::create_dir_all(&target)
+                .with_context(|| format!("创建文档归档目录失败：{}", target.display()))?;
+            std::fs::copy(&source, target.join(name))
+                .with_context(|| format!("归档文档失败：{}", source.display()))?;
+            copied = true;
         }
+        Ok(copied.then_some(target))
+    }
+
+    /// PM 调用控制接口时携带的令牌文件。
+    pub fn control_token_path(&self) -> PathBuf {
+        self.root.join("control.token")
+    }
+
+    pub fn control_token(&self) -> String {
+        std::fs::read_to_string(self.control_token_path())
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 读取或生成会话控制令牌（每个会话一份，PM 从这里拿）。
+    pub fn ensure_control_token(&self) -> Result<String> {
+        let existing = self.control_token();
+        if existing.len() >= 16 {
+            return Ok(existing);
+        }
+        use std::hash::{Hash, Hasher};
+        let seed = format!(
+            "{}:{}:{}",
+            self.task_id,
+            std::process::id(),
+            Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        );
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut hasher);
+        let first = hasher.finish();
+        seed.chars().rev().collect::<String>().hash(&mut hasher);
+        let second = hasher.finish();
+        let token = format!("{first:016x}{second:016x}");
+        std::fs::write(self.control_token_path(), &token)
+            .with_context(|| format!("写入 {} 失败", self.control_token_path().display()))?;
+        Ok(token)
     }
 
     /// 读取最近的动作时间线，给“开发中在线问答”提供当前进度。
@@ -610,6 +621,40 @@ impl TaskWorkspace {
 
     pub fn handoff_doc(&self) -> PathBuf {
         self.docs_dir().join("HANDOFF.md")
+    }
+
+    /// 原型图目录：`{{TASK_DIR}}/prototype/`，存 PM 产出的静态 HTML。
+    pub fn prototype_dir(&self) -> PathBuf {
+        self.root.join("prototype")
+    }
+
+    pub fn prototype_display(&self) -> String {
+        display_path(&self.prototype_dir())
+    }
+
+    /// 校验原型是否产出：至少有一个非空的 `.html` 文件。
+    pub fn validate_prototype(&self) -> bool {
+        let dir = self.prototype_dir();
+        if !dir.is_dir() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_html = path
+                .extension()
+                .map(|ext| ext.to_ascii_lowercase() == "html" || ext.to_ascii_lowercase() == "htm")
+                .unwrap_or(false);
+            if is_html && file_is_non_empty(&path, 50) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 代码目录：新布局就是用户打开的项目目录，旧布局是 `root/code`。
@@ -653,16 +698,19 @@ impl TaskWorkspace {
         self.root.join("docs/CHANGELOG.md")
     }
 
-    /// 变更单目录：每次 Patch/Ops 都留一份可追溯记录。
+    /// 变更单目录：每次派发都留一份可追溯记录。
+    #[allow(dead_code)]
     pub fn changes_dir(&self) -> PathBuf {
         self.root.join("changes")
     }
 
+    #[allow(dead_code)]
     pub fn change_path(&self, id: &str) -> PathBuf {
         self.changes_dir().join(format!("{id}.md"))
     }
 
-    /// 补丁开发报告单独归档，不覆盖原 REQ 的 REPORT.md。
+    /// 补丁开发报告单独归档，不覆盖原来的 REPORT.md。
+    #[allow(dead_code)]
     pub fn change_report_path(&self, id: &str) -> PathBuf {
         self.root.join("report/changes").join(format!("{id}.md"))
     }
@@ -823,7 +871,8 @@ impl TaskWorkspace {
         self.root.join("chat.jsonl")
     }
 
-    /// 从 `docs/ACCEPTANCE.md` 解析 AC 清单，供验收打回时勾选具体项。
+    /// 从 `docs/ACCEPTANCE.md` 解析 AC 清单，供调试或后续界面使用。
+    #[allow(dead_code)]
     pub fn acceptance_items(&self) -> Vec<AcceptanceItem> {
         parse_acceptance_items(&self.acceptance_doc())
     }
@@ -854,7 +903,7 @@ impl TaskWorkspace {
     /// 项目源码不在元数据目录里，文件面板不展示大仓库内容。
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
-        for sub in ["input", "docs", "report", "code", "changes", "logs"] {
+        for sub in ["input", "docs", "prototype", "report", "code", "changes", "logs"] {
             collect_entries(&self.root.join(sub), &self.root, 0, &mut entries);
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1136,6 +1185,7 @@ pub struct FileEntry {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct AcceptanceItem {
     pub id: String,
     pub text: String,
@@ -1286,6 +1336,7 @@ pub fn file_is_non_empty(path: &Path, min_bytes: u64) -> bool {
 }
 
 /// 从验收标准里提取 `AC-<数字>` 条目，支持列表和表格两种写法。
+#[allow(dead_code)]
 fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -1361,41 +1412,54 @@ mod tests {
             "并发创建出现了重复任务 ID：{ids:?}"
         );
         for id in &ids {
-            assert!(base.join(id).join("docs/iterations/REQ-001").is_dir());
+            assert!(base.join(id).join("docs").is_dir());
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn new_task_uses_iteration_docs_dir() {
+    fn new_task_uses_flat_docs_dir() {
         let base = std::env::temp_dir().join(format!("ai-team-create-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        assert_eq!(ws.docs_relative(), "docs/iterations/REQ-001");
+        assert_eq!(ws.docs_relative(), "docs");
         assert!(ws.docs_dir().is_dir());
-        assert_eq!(ws.report_relative(), "report/iterations/REQ-001");
+        assert_eq!(ws.report_relative(), "report");
         assert!(ws.report_dir().is_dir());
-        assert!(
-            ws.review_path(1)
-                .ends_with("report/iterations/REQ-001/REVIEW-1.md")
-        );
+        assert!(ws.review_path(1).ends_with("report/REVIEW-1.md"));
         let mixed = format!(
-            "{}/report/iterations/REQ-001/REVIEW-1.md",
+            "{}/report/REVIEW-1.md",
             ws.root.display().to_string().replace('\\', "/")
         );
-        assert_eq!(
-            ws.relative_display(&mixed),
-            "report/iterations/REQ-001/REVIEW-1.md"
-        );
+        assert_eq!(ws.relative_display(&mixed), "report/REVIEW-1.md");
         let lower_drive = format!("{}{}", &mixed[..1].to_lowercase(), &mixed[1..]);
+        assert_eq!(ws.relative_display(&lower_drive), "report/REVIEW-1.md");
         assert_eq!(
-            ws.relative_display(&lower_drive),
-            "report/iterations/REQ-001/REVIEW-1.md"
+            ws.relative_display("C:/other/report/REVIEW-1.md"),
+            "report/REVIEW-1.md"
         );
-        assert_eq!(
-            ws.relative_display("C:/other/report/iterations/REQ-001/REVIEW-1.md"),
-            "report/iterations/REQ-001/REVIEW-1.md"
-        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prototype_validation_requires_non_empty_html() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        // 没有原型目录时不通过。
+        assert!(!ws.validate_prototype());
+        // 只有空 html 时不通过。
+        std::fs::create_dir_all(ws.prototype_dir()).unwrap();
+        std::fs::write(ws.prototype_dir().join("index.html"), "<p></p>").unwrap();
+        assert!(!ws.validate_prototype(), "内容过短的 html 不应算数");
+        // 有实质内容时通过。
+        std::fs::write(
+            ws.prototype_dir().join("index.html"),
+            "<!DOCTYPE html><html><body><h1>主页</h1></body></html>",
+        )
+        .unwrap();
+        assert!(ws.validate_prototype());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1549,17 +1613,14 @@ mod tests {
     }
 
     #[test]
-    fn development_report_is_archived_per_iteration() {
+    fn development_report_is_archived_flat() {
         let base = std::env::temp_dir().join(format!("ai-team-dev-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        assert!(
-            ws.dev_report_archive_path()
-                .ends_with("report/iterations/REQ-001/REPORT.md")
-        );
+        assert!(ws.dev_report_archive_path().ends_with("report/REPORT.md"));
         assert_eq!(
             ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
-            "report/iterations/REQ-001/REPORT.md"
+            "report/REPORT.md"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1596,67 +1657,43 @@ mod tests {
     }
 
     #[test]
-    fn iteration_reports_and_delivery_are_isolated() {
+    fn legacy_iteration_layout_is_read_without_migration() {
         let base = std::env::temp_dir().join(format!("ai-team-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        std::fs::write(ws.review_path(1), "req-001 review").unwrap();
-        assert_eq!(ws.next_review_round(), 2);
-        assert!(ws.delivery_path().ends_with("REQ-001/DELIVERY.md"));
+        // 模拟旧会话：只有 iterations/REQ-001 与 REQ-002，没有扁平 docs 三件套。
+        std::fs::create_dir_all(ws.root.join("docs/iterations/REQ-001")).unwrap();
+        std::fs::create_dir_all(ws.root.join("docs/iterations/REQ-002")).unwrap();
+        std::fs::create_dir_all(ws.root.join("report/iterations/REQ-002")).unwrap();
+        std::fs::write(
+            ws.root.join("docs/iterations/REQ-002/REQUIREMENT.md"),
+            "# 旧需求",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.root.join("report/iterations/REQ-002/REVIEW-1.md"),
+            "CHECK: PASS",
+        )
+        .unwrap();
 
-        let mut state = TaskState::new(&ws.task_id, "第一需求", 5);
-        state.transition(crate::state::StageStatus::Accepted, "验收通过");
-        state.save(&ws.state_path()).unwrap();
-        ws.create_iteration_dir("REQ-002").unwrap();
-        state.begin_iteration(
-            "第二需求",
-            crate::state::IterationKind::Feature,
-            "docs/iterations/REQ-002",
-        );
-        state.save(&ws.state_path()).unwrap();
-
+        assert_eq!(ws.docs_relative(), "docs/iterations/REQ-002");
         assert_eq!(ws.report_relative(), "report/iterations/REQ-002");
-        assert_eq!(ws.next_review_round(), 1);
-        assert!(
-            ws.delivery_path()
-                .ends_with("report/iterations/REQ-002/DELIVERY.md")
-        );
-        assert!(
-            ws.review_path(1)
-                .ends_with("report/iterations/REQ-002/REVIEW-1.md")
-        );
+        assert_eq!(ws.next_review_round(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn regression_context_lists_only_previous_accepted_iterations() {
-        let base = std::env::temp_dir().join(format!("ai-team-regression-{}", std::process::id()));
+    fn archives_previous_docs_before_new_task() {
+        let base = std::env::temp_dir().join(format!("ai-team-archive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(ws.requirement_doc(), "# 第一轮需求").unwrap();
         std::fs::write(ws.acceptance_doc(), "- AC-1：旧功能").unwrap();
 
-        let mut state = TaskState::new(&ws.task_id, "第一需求", 5);
-        state.set_docs_dir(ws.docs_relative());
-        state.transition(crate::state::StageStatus::Accepted, "验收通过");
-        state.save(&ws.state_path()).unwrap();
-
-        ws.create_iteration_dir("REQ-002").unwrap();
-        state.begin_iteration(
-            "第二需求",
-            crate::state::IterationKind::Feature,
-            "docs/iterations/REQ-002",
-        );
-        state.save(&ws.state_path()).unwrap();
-        std::fs::write(
-            ws.root.join("docs/iterations/REQ-002/ACCEPTANCE.md"),
-            "- AC-1：新功能",
-        )
-        .unwrap();
-
-        let context = ws.regression_context();
-        assert!(context.contains("REQ-001"));
-        assert!(context.contains("REQ-001/ACCEPTANCE.md") || context.contains("REQ-001/"));
-        assert!(!context.contains("REQ-002"));
+        let archived = ws.archive_docs().unwrap().expect("应该产生归档目录");
+        assert!(archived.join("REQUIREMENT.md").is_file());
+        assert!(archived.join("ACCEPTANCE.md").is_file());
+        assert!(ws.archive_docs().is_ok(), "重复归档不应报错");
         let _ = std::fs::remove_dir_all(&base);
     }
 

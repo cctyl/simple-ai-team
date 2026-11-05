@@ -29,6 +29,7 @@ impl ChatMessage {
     }
 
     /// 带附件的消息：files 用相对会话目录的路径，前端点了直接走文件预览。
+    #[allow(dead_code)]
     pub fn with_files(role: &str, text: &str, files: Vec<String>) -> Self {
         Self {
             files,

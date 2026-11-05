@@ -66,6 +66,7 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// 取第一行非空内容并截断，用于任务标题。
+#[allow(dead_code)]
 pub fn first_meaningful_line(text: &str, max_chars: usize) -> String {
     for line in text.lines() {
         let trimmed = line
