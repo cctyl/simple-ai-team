@@ -56,6 +56,8 @@ Chatting → DocsGenerating → DevRunning → Reviewing → Delivered
                                   ↑           │
                                   └── DevFixing
 （异常 → Paused）
+
+旁路：Chatting/Delivered ──按钮「项目说明书」──> ContextGenerating ──> 回到原状态
 ```
 
 没有文档确认、没有验收确认、没有 REQ/Patch/Ops 三种模式。
@@ -83,6 +85,7 @@ Body:   {"goal":"...","reason":"...","fresh":true|false}
 - `state.rs`：`StageStatus`（7 个状态）+ `TaskState`（含 `job` 运行态、`control_token`）；
   旧状态值在反序列化时归一化。
 - `server.rs`：REST + SSE；`/control/*` 控制接口；`jobs`/`chats` 两套暂停通道；
+  `POST /tasks/{id}/context` 是用户按钮入口（生成 `AGENTS.md`，不经 PM 聊天）；
   `intents` 意图表；每任务一把 `pm_gates` 串行锁，避免只读聊天和后台复审同时调用 PM。
 - `agent/mod.rs`：启动子进程、stdin 喂提示词、事件流解析、超时杀进程树；
   暂停只认 `true`，通道关闭不再当成取消。

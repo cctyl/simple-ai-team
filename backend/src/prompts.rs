@@ -3,6 +3,8 @@
 pub const PM_CHAT: &str = include_str!("../prompts/pm_chat.md");
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_PROTOTYPE: &str = include_str!("../prompts/pm_prototype.md");
+/// 项目说明书（`AGENTS.md`）：PM 通读项目后产出给 AI 的上下文文件。
+pub const PM_CONTEXT: &str = include_str!("../prompts/pm_context.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
@@ -88,11 +90,15 @@ mod tests {
             ("VERDICT", "PASS"),
             ("PROTOTYPE_DIR", "P"),
             ("REVIEW_LIST", "RL"),
+            ("AGENTS_FILE", "A"),
+            ("TODAY", "2026-01-01"),
+            ("EXISTING_RULE", "X"),
         ];
         for template in [
             PM_CHAT,
             PM_DOCS,
             PM_PROTOTYPE,
+            PM_CONTEXT,
             PM_REVIEW,
             PM_RECHECK,
             PM_REVIEW_REMIND,

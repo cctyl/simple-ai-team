@@ -573,6 +573,116 @@ impl Runner {
         Ok(())
     }
 
+    /// 生成项目说明书：PM 通读项目目录，在项目根写出 `AGENTS.md`。
+    ///
+    /// 这是旁路动作：完成后回到进入前的阶段，既不推进也不打断主流程。
+    pub async fn run_context(&mut self) -> Result<()> {
+        let resuming = self.state.status == StageStatus::Paused;
+        // 说明书是旁路动作，记住进入前的阶段，写完好原路返回。
+        let before = if self.state.status == StageStatus::ContextGenerating
+            || (resuming && self.state.paused_from() == Some(StageStatus::ContextGenerating))
+        {
+            self.state.context_prev.unwrap_or(StageStatus::Chatting)
+        } else if self.state.status.is_busy() || self.state.status == StageStatus::Paused {
+            StageStatus::Chatting
+        } else {
+            self.state.status
+        };
+        self.state.context_prev = Some(before);
+
+        self.set_status(StageStatus::ContextGenerating, "开始生成项目说明书")?;
+        self.state.begin_job("context", "pm");
+        self.save()?;
+        self.reporter.stage("项目说明书：PM 通读项目");
+
+        let code_dir = self.ws.code_dir();
+        if !code_dir.is_dir() {
+            self.state.end_job();
+            self.pause(format!("项目目录不存在：{}", self.ws.code_display()))?;
+            return Ok(());
+        }
+
+        // 已有说明书时要求增量合并，避免把人工写的结论冲掉。
+        let target = self.ws.agents_md_path();
+        let existing_rule = if crate::workspace::file_is_non_empty(&target, 1) {
+            let bytes = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+            format!(
+                "# 已有文件\n\n`AGENTS.md` 已存在（{bytes} 字节）。**先完整读一遍**，保留里面人工撰写的内容和仍然正确的结论，只更新过期、缺失的部分；不要推倒重写，不确定的段落原样保留。\n"
+            )
+        } else {
+            "# 已有文件\n\n`AGENTS.md` 目前不存在，直接创建。\n".to_string()
+        };
+
+        let retries = self.cfg.config.artifact_retry;
+        let mut last_reason = String::new();
+        for attempt in 0..=retries {
+            let mut prompt = prompts::render(
+                prompts::PM_CONTEXT,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("AGENTS_FILE", &self.ws.agents_md_display()),
+                    ("TODAY", &timestamp()),
+                    ("EXISTING_RULE", &existing_rule),
+                ],
+            );
+            if attempt > 0 {
+                prompt.push_str(&format!(
+                    "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请补全后重写。\n"
+                ));
+            }
+            if resuming {
+                prompt.push_str(RESUME_NOTE);
+            }
+
+            let result = match self.run_pm(&format!("context-{}", attempt + 1), prompt).await {
+                Ok(result) => result,
+                Err(err) => {
+                    self.state.end_job();
+                    self.pause(format!("调用 PM 失败：{err:#}"))?;
+                    return Ok(());
+                }
+            };
+            if result.cancelled {
+                self.manual_pause("")?;
+                return Ok(());
+            }
+            if let Some(err) = &result.error {
+                self.reporter.warn(err);
+            }
+            if !protocol::has_marker(&result.final_text, "AGENTS: DONE") {
+                self.reporter
+                    .warn("PM 未输出 `AGENTS: DONE` 标记（不阻断，以文件为准）");
+            }
+
+            let validation = self.ws.validate_agents_md();
+            if validation.ok {
+                let back = self.state.context_prev.take().unwrap_or(before);
+                self.state.end_job();
+                self.set_status(back, "项目说明书已生成")?;
+                self.append_event(&format!(
+                    "项目说明书已生成：`{}`（{} 字节，{} 个章节）。",
+                    validation.path, validation.bytes, validation.sections
+                ));
+                self.reporter.info(&validation.describe());
+                return Ok(());
+            }
+
+            last_reason = validation.describe();
+            self.reporter
+                .warn(&format!("说明书校验未通过：{last_reason}"));
+            if attempt < retries {
+                self.reporter.info("向 PM 补发一次更明确的指令");
+            }
+        }
+
+        self.state.end_job();
+        self.pause(format!(
+            "项目说明书生成失败（已重试 {retries} 次）：{last_reason}"
+        ))?;
+        Ok(())
+    }
+
     /// 阶段二：开发首次实现。返回 false 表示已暂停。
     async fn dev_phase(&mut self) -> Result<bool> {
         self.set_status(StageStatus::DevRunning, "开发开始实现")?;
@@ -1025,6 +1135,7 @@ impl Runner {
                 }
                 Ok(())
             }
+            StageStatus::ContextGenerating => self.run_context().await,
             StageStatus::DevRunning | StageStatus::Paused => self.dev_and_review().await,
             StageStatus::Reviewing => self.review_loop().await,
             StageStatus::DevFixing => {
@@ -1263,6 +1374,7 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
     match to {
         StageStatus::DocsGenerating => Some("PM 开始整理需求文档。".to_string()),
         StageStatus::Prototyping => Some("PM 开始画原型图。".to_string()),
+        StageStatus::ContextGenerating => Some("PM 开始通读项目，生成项目说明书。".to_string()),
         StageStatus::DevRunning => Some("开发开始实现。".to_string()),
         StageStatus::Reviewing => {
             if from == StageStatus::DevFixing {

@@ -119,6 +119,21 @@ pub const LEGACY_DIRS: [&str; 5] = ["input", "docs", "code", "report", "logs"];
 /// 旧布局（会话和代码都在 `workspaceRoot/task-*` 下）在列表里的虚拟工作区 ID。
 pub const LEGACY_WORKSPACE_ID: &str = "legacy";
 
+/// 项目说明书文件名：放在项目根目录，供后续 AI 会话直接读取。
+pub const AGENTS_FILE_NAME: &str = "AGENTS.md";
+
+/// 说明书最小体量：低于这个字节数基本只剩标题。
+const MIN_AGENTS_BYTES: u64 = 400;
+
+/// 说明书必须覆盖的章节（标题里包含关键字即算命中）。
+const REQUIRED_AGENTS_SECTIONS: [(&str, &str); 5] = [
+    ("概览", "概览"),
+    ("命令", "命令"),
+    ("入口", "入口"),
+    ("主要流程", "主要流程"),
+    ("改代码注意", "改代码注意"),
+];
+
 /// 一个可供扫描的工作区：注册表里的真实项目目录，或旧布局根目录。
 #[derive(Debug, Clone)]
 pub struct WorkspaceScope {
@@ -356,6 +371,47 @@ impl DocsValidation {
             format!("三份文档齐备，AC 共 {} 条", self.ac_count)
         } else {
             parts.join("；")
+        }
+    }
+}
+
+/// 项目说明书的校验结果：文件存在、体量达标、必需章节齐全。
+#[derive(Debug, Clone, Default)]
+pub struct AgentsValidation {
+    pub path: String,
+    pub exists: bool,
+    pub bytes: u64,
+    pub sections: usize,
+    pub missing_sections: Vec<String>,
+    pub ok: bool,
+}
+
+impl AgentsValidation {
+    /// 给 PM 重试时的具体原因，避免它只看到「不合格」。
+    pub fn describe(&self) -> String {
+        if self.ok {
+            return format!(
+                "项目说明书已就绪：{}（{} 字节，{} 个章节）",
+                self.path, self.bytes, self.sections
+            );
+        }
+        if !self.exists {
+            return format!("文件不存在：{}", self.path);
+        }
+        let mut parts = Vec::new();
+        if self.bytes < MIN_AGENTS_BYTES {
+            parts.push(format!(
+                "内容过短（{} 字节，至少 {} 字节）",
+                self.bytes, MIN_AGENTS_BYTES
+            ));
+        }
+        if !self.missing_sections.is_empty() {
+            parts.push(format!("缺少章节：{}", self.missing_sections.join("、")));
+        }
+        if parts.is_empty() {
+            format!("{} 未通过校验", self.path)
+        } else {
+            format!("{}：{}", self.path, parts.join("；"))
         }
     }
 }
@@ -668,6 +724,46 @@ impl TaskWorkspace {
     /// 代码目录的展示路径（去掉 Windows 的 `\\?\` 前缀）。
     pub fn code_display(&self) -> String {
         display_path(&self.code_dir())
+    }
+
+    /// 项目说明书：项目根目录下的 `AGENTS.md`（给 AI 的上下文文件）。
+    pub fn agents_md_path(&self) -> PathBuf {
+        self.code_dir().join(AGENTS_FILE_NAME)
+    }
+
+    pub fn agents_md_display(&self) -> String {
+        display_path(&self.agents_md_path())
+    }
+
+    /// 校验项目说明书：只看文件证据，不看 PM 自述。
+    pub fn validate_agents_md(&self) -> AgentsValidation {
+        let path = self.agents_md_path();
+        let mut report = AgentsValidation {
+            path: display_path(&path),
+            ..AgentsValidation::default()
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return report;
+        };
+        report.exists = meta.is_file();
+        report.bytes = meta.len();
+        if !report.exists {
+            return report;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let headings: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("## "))
+            .map(|line| line.trim().to_string())
+            .collect();
+        report.sections = headings.len();
+        for (key, hint) in REQUIRED_AGENTS_SECTIONS {
+            if !headings.iter().any(|heading| heading.contains(key)) {
+                report.missing_sections.push((*hint).to_string());
+            }
+        }
+        report.ok = report.bytes >= MIN_AGENTS_BYTES && report.missing_sections.is_empty();
+        report
     }
 
     /// 当前 REQ 文档目录的绝对路径，供提示词使用。
@@ -1460,6 +1556,44 @@ mod tests {
         )
         .unwrap();
         assert!(ws.validate_prototype());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agents_validation_requires_entries_and_flow_sections() {
+        let base = std::env::temp_dir().join(format!("ai-team-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::create_dir_all(ws.code_dir()).unwrap();
+
+        // 没有文件：不通过，且原因指向缺失路径。
+        let report = ws.validate_agents_md();
+        assert!(!report.ok);
+        assert!(report.describe().contains("文件不存在"));
+
+        // 只有标题、缺「入口」和「主要流程」：不通过。
+        std::fs::write(
+            ws.agents_md_path(),
+            "# AGENTS.md\n\n## 1. 概览\n\n一个用来验证校验规则的项目。\n\n## 2. 命令\n\n无。\n",
+        )
+        .unwrap();
+        let report = ws.validate_agents_md();
+        assert!(!report.ok);
+        assert!(report.missing_sections.iter().any(|item| item == "入口"));
+        assert!(report.missing_sections.iter().any(|item| item == "主要流程"));
+
+        // 章节齐全且体量达标：通过。
+        let body = "# AGENTS.md\n\n## 1. 概览\n\n一个给测试用的项目，用来验证说明书的校验规则。\n\n\
+                    ## 2. 命令\n\n| 用途 | 命令 |\n| --- | --- |\n| 测试 | `cargo test` |\n\n\
+                    ## 3. 目录结构\n\n`src/` 放源码。\n\n\
+                    ## 4. 入口\n\n| 类型 | 位置 |\n| --- | --- |\n| 进程入口 | `src/main.rs:1` |\n\n\
+                    ## 5. 主要流程\n\n1. `src/main.rs:1` `main` 启动服务。\n\n\
+                    ## 6. 数据与状态\n\n无。\n\n## 7. 编码约定\n\n无。\n\n\
+                    ## 8. 改代码注意\n\n无。\n\n## 9. 其他上下文文件\n\n无。\n";
+        std::fs::write(ws.agents_md_path(), body).unwrap();
+        let report = ws.validate_agents_md();
+        assert!(report.ok, "{}", report.describe());
+        assert!(ws.agents_md_path().ends_with(AGENTS_FILE_NAME));
         let _ = std::fs::remove_dir_all(&base);
     }
 

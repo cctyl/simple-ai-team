@@ -2,6 +2,7 @@ export type Status =
   | 'chatting'
   | 'docsGenerating'
   | 'prototyping'
+  | 'contextGenerating'
   | 'devRunning'
   | 'reviewing'
   | 'devFixing'
@@ -10,7 +11,7 @@ export type Status =
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
-  kind: 'docs' | 'prototype' | 'dev' | 'review' | 'fix' | 'deliver'
+  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'fix' | 'deliver'
   agent: 'pm' | 'dev'
   label: string
   startedAt: string
@@ -248,6 +249,9 @@ export const api = {
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
     ),
+  /** 让 PM 通读项目目录，在项目根生成 AGENTS.md（项目说明书）。 */
+  generateContext: (id: string) =>
+    request<void>(`/tasks/${id}/context`, { method: 'POST' }),
   /** 项目目录里的文件列表；binary 为真时不给预览。 */
   codeFiles: (id: string) => request<CodeFiles>(`/tasks/${id}/code`),
   codeFile: (id: string, path: string) =>

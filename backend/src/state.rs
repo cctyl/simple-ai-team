@@ -18,6 +18,8 @@ pub enum StageStatus {
     DocsGenerating,
     /// PM 正在产出原型图
     Prototyping,
+    /// PM 正在通读项目、产出 `AGENTS.md`（项目说明书）
+    ContextGenerating,
     /// 开发正在实现
     DevRunning,
     /// PM 正在检查
@@ -36,6 +38,7 @@ impl StageStatus {
             StageStatus::Chatting => "需求讨论中",
             StageStatus::DocsGenerating => "文档产出中",
             StageStatus::Prototyping => "原型产出中",
+            StageStatus::ContextGenerating => "说明书生成中",
             StageStatus::DevRunning => "开发中",
             StageStatus::Reviewing => "检查中",
             StageStatus::DevFixing => "打回修复中",
@@ -50,6 +53,7 @@ impl StageStatus {
             self,
             StageStatus::DocsGenerating
                 | StageStatus::Prototyping
+                | StageStatus::ContextGenerating
                 | StageStatus::DevRunning
                 | StageStatus::Reviewing
                 | StageStatus::DevFixing
@@ -60,7 +64,10 @@ impl StageStatus {
     pub fn actor(self) -> &'static str {
         match self {
             StageStatus::Chatting => "你 + PM",
-            StageStatus::DocsGenerating | StageStatus::Prototyping | StageStatus::Reviewing => "PM",
+            StageStatus::DocsGenerating
+            | StageStatus::Prototyping
+            | StageStatus::ContextGenerating
+            | StageStatus::Reviewing => "PM",
             StageStatus::DevRunning | StageStatus::DevFixing => "开发",
             StageStatus::Delivered => "无",
             StageStatus::Paused => "你",
@@ -81,6 +88,7 @@ impl<'de> Deserialize<'de> for StageStatus {
         Ok(match raw.trim() {
             "docsGenerating" => StageStatus::DocsGenerating,
             "prototyping" => StageStatus::Prototyping,
+            "contextGenerating" => StageStatus::ContextGenerating,
             "devRunning" => StageStatus::DevRunning,
             "reviewing" => StageStatus::Reviewing,
             "devFixing" => StageStatus::DevFixing,
@@ -115,6 +123,7 @@ impl JobState {
         match self.kind.as_str() {
             "docs" => "PM 正在写文档",
             "prototype" => "PM 正在画原型",
+            "context" => "PM 正在生成项目说明书",
             "dev" => "开发正在实现",
             "review" => "PM 正在检查",
             "fix" => "开发正在修复",
@@ -191,6 +200,9 @@ pub struct TaskState {
     /// 当前正在跑的长任务；空闲时为 None。开发运行中派发靠它拦截。
     #[serde(default)]
     pub job: Option<JobState>,
+    /// 生成项目说明书之前所处的阶段：说明书是旁路动作，完成后要回到原状态。
+    #[serde(default)]
+    pub context_prev: Option<StageStatus>,
     /// PM 调用控制接口时携带的令牌（每个会话一份）。
     #[serde(default)]
     pub control_token: String,
@@ -225,6 +237,7 @@ impl TaskState {
             history: Vec::new(),
             last_error: None,
             job: None,
+            context_prev: None,
             control_token: String::new(),
             workspace_id: None,
             work_dir: None,

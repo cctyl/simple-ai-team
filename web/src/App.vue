@@ -518,6 +518,26 @@ async function retryLastChat() {
   }
 }
 
+/** 项目说明书：让 PM 通读项目目录并在项目根写 AGENTS.md。 */
+const generatingContext = ref(false)
+const contextDisabled = computed(
+  () => Boolean(current.value?.busy) || current.value?.status === 'paused',
+)
+
+async function generateContext() {
+  if (!currentId.value || generatingContext.value) return
+  generatingContext.value = true
+  try {
+    await api.generateContext(currentId.value)
+    notify('PM 已开始通读项目，完成后在「项目」页签查看 AGENTS.md')
+    await loadTask(currentId.value)
+  } catch (error) {
+    notify((error as Error).message)
+  } finally {
+    generatingContext.value = false
+  }
+}
+
 async function pauseTask() {
   if (!currentId.value) return
   try {
@@ -614,6 +634,16 @@ onUnmounted(() => {
         <div class="top-actions">
           <span v-if="current?.busy" class="live-chip"><i></i>执行中</span>
           <span v-if="toast" class="toast">{{ toast }}</span>
+          <button
+            v-if="current"
+            type="button"
+            class="btn ghost small"
+            :disabled="contextDisabled || generatingContext"
+            :title="`让 PM 通读项目目录，在项目根生成 AGENTS.md（给 AI 的项目说明书）：${currentWorkspacePath}`"
+            @click="generateContext"
+          >
+            {{ generatingContext ? '提交中…' : '项目说明书' }}
+          </button>
           <div v-if="current && currentWorkspace" class="open-wrap">
             <button
               type="button"

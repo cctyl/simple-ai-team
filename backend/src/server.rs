@@ -1578,6 +1578,52 @@ async fn control_commit(
     }
 }
 
+/// `POST /api/tasks/{id}/context`：让 PM 通读项目目录，在项目根生成 `AGENTS.md`。
+///
+/// 与 `/control/*` 不同：这是用户点按钮发起的一次性动作，不经过 PM 聊天，
+/// 也不改流程状态，写完自动回到进入前的阶段。
+async fn generate_context(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    if state.status == StageStatus::Paused {
+        return Err(ApiError::conflict("当前任务已暂停，请先继续或结束本轮"));
+    }
+    if state.status.is_busy() || app.is_executing(&id) {
+        return Err(ApiError::conflict("正在运行中，请先暂停再生成说明书"));
+    }
+    let guard = app
+        .locks
+        .try_acquire(&id)
+        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
+
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let job_rx = app.register_job(&id);
+    let pm_gate = app.pm_gate(&id);
+    let control_url = app.control_url.clone();
+    let app_bg = app.clone();
+    let task_id = id.clone();
+    tokio::spawn(async move {
+        // 锁句柄在这里移交：整个 PM 进程期间别的接口都不该并发进来。
+        let _guard = guard;
+        match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_pm_gate(pm_gate);
+                runner.set_cancel(job_rx);
+                if let Err(err) = runner.run_context().await {
+                    eprintln!("[说明书] 生成失败：{err:#}");
+                }
+            }
+            Err(err) => eprintln!("[说明书] 打开会话失败：{err:#}"),
+        }
+        app_bg.clear_job(&task_id);
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
 // ---------- 配置 API（设置面板） ----------
 
 /// 单个角色的可编辑设置（设置面板提交的形状）。
@@ -1825,6 +1871,7 @@ pub async fn serve(
         .route("/tasks/{id}/code", get(list_code_files))
         .route("/tasks/{id}/code/file", get(read_code_file))
         .route("/tasks/{id}/code/raw", get(read_code_image))
+        .route("/tasks/{id}/context", post(generate_context))
         .route("/tasks/{id}/control/status", get(control_status))
         .route("/tasks/{id}/control/dev", post(control_dev))
         .route("/tasks/{id}/control/plan", post(control_plan))
