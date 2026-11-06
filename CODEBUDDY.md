@@ -33,6 +33,9 @@ npm run build          # vue-tsc -b + vite build
 
 `restart-backend.bat`（8787）、`restart-frontend.bat`（8788），日志在 `logs/`。
 
+## 测试
+在当前目录下的 workspace 目录下，创建测试项目，或选择之前的项目来进行测试。
+
 ## 架构
 
 权威流程文档：`docs/初步流程.md`。改动流程/状态/产物前先读它。
@@ -69,12 +72,14 @@ Chatting → DocsGenerating → DevRunning → Reviewing → Delivered
 ```
 POST {CONTROL_URL}/api/tasks/{TASK_ID}/control/dev
 Header: X-AiTeam-Token: {CONTROL_TOKEN}
-Body:   {"goal":"...","reason":"...","fresh":true|false}
+Body:   {"goal":"<任务书：目标/范围/不做/验收>","reason":"...","fresh":true|false}
 ```
 
-- 接口**只登记意图并立即返回**（202 / 409 / 401），不抢任务锁、不跑长任务。
+- `goal` 是 PM 写好的**任务书**，不是用户原话；少于 20 字直接 400。
+- 接口**只登记意图并立即返回**（202 / 400 / 409 / 401），不抢任务锁、不跑长任务。
 - 等 PM 进程退出、聊天请求收尾后，`server.rs::send_chat` 重新读 `state.json`，
-  把锁句柄移交给 `tokio::spawn`，依次执行「文档（缺失时）→ 开发 → 检查」。
+  把锁句柄移交给 `tokio::spawn`：先把任务书写进 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），再「开发 → 检查」。
+- 用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不转给开发。
 - 开发运行中再次派发 → **409「正在运行中，请先停止开发」**。
 - 没有调用接口 = PM 自己处理完了，框架不调度。
 
