@@ -613,6 +613,87 @@ impl TaskWorkspace {
         Ok(copied.then_some(target))
     }
 
+    /// 派工单目录：PM 每次派活都写一份任务书，开发只认它。
+    pub fn assign_dir(&self) -> PathBuf {
+        self.root.join("assign")
+    }
+
+    /// 本次派工单的固定入口。开发提示词里只写这一个路径，
+    /// 内容每次由 PM 重写；旧的一份在写入前归档。
+    pub fn assign_path(&self) -> PathBuf {
+        self.assign_dir().join("ASSIGN.md")
+    }
+
+    pub fn assign_display(&self) -> String {
+        display_path(&self.assign_path())
+    }
+
+    /// 这个会话已经派过几次活（`assign/` 下 ASSIGN*.md 的份数）。
+    /// 用于给每次开发的日志文件编号，避免第二轮把第一轮的提示词/事件流覆盖掉。
+    pub fn assign_round(&self) -> u32 {
+        let Ok(entries) = std::fs::read_dir(self.assign_dir()) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                name.starts_with("ASSIGN") && name.ends_with(".md")
+            })
+            .count() as u32
+    }
+
+    /// 把上一份派工单改名成 `assign/ASSIGN-001.md`（序号递增）。
+    /// 返回归档后的路径；没有旧派工单时返回 None。
+    pub fn archive_assign(&self) -> Result<Option<PathBuf>> {
+        let current = self.assign_path();
+        if !current.is_file() {
+            return Ok(None);
+        }
+        let dir = self.assign_dir();
+        let mut seq = 1u32;
+        let target = loop {
+            let candidate = dir.join(format!("ASSIGN-{seq:03}.md"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            if seq >= 999 {
+                bail!("派工单归档数量已达上限（999 份）");
+            }
+            seq += 1;
+        };
+        std::fs::rename(&current, &target)
+            .with_context(|| format!("归档派工单失败：{}", current.display()))?;
+        Ok(Some(target))
+    }
+
+    /// 写入本次派工单：机器头 + PM 的任务书正文（可选派发理由）。
+    /// 调用方负责先调 `archive_assign` 归档上一份。
+    pub fn write_assign(
+        &self,
+        task_id: &str,
+        title: &str,
+        brief: &str,
+        reason: &str,
+    ) -> Result<PathBuf> {
+        let dir = self.assign_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建派工单目录失败：{}", dir.display()))?;
+        let path = self.assign_path();
+        let mut content = format!(
+            "# 本次任务书\n\n- 会话：{task_id} · {title}\n- 派发人：PM\n- 派发时间：{}\n\n---\n\n{}\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            brief.trim()
+        );
+        let reason = reason.trim();
+        if !reason.is_empty() {
+            content.push_str(&format!("\n---\n\n## 派发理由（PM 自述）\n\n{reason}\n"));
+        }
+        std::fs::write(&path, content)
+            .with_context(|| format!("写入派工单失败：{}", path.display()))?;
+        Ok(path)
+    }
+
     /// PM 调用控制接口时携带的令牌文件。
     pub fn control_token_path(&self) -> PathBuf {
         self.root.join("control.token")
@@ -679,38 +760,96 @@ impl TaskWorkspace {
         self.docs_dir().join("HANDOFF.md")
     }
 
-    /// 原型图目录：`{{TASK_DIR}}/prototype/`，存 PM 产出的静态 HTML。
+    /// 原型图目录：新布局直接写在用户项目里 `docs/prototype/`，浏览器能直接打开、
+    /// 资源管理器里也找得到；旧布局（代码在会话目录）仍放 `{{TASK_DIR}}/prototype/`。
     pub fn prototype_dir(&self) -> PathBuf {
+        match &self.work_dir {
+            Some(dir) => dir.join("docs").join("prototype"),
+            None => self.root.join("prototype"),
+        }
+    }
+
+    /// 旧版原型目录：新布局上线前的会话产物在 `.ai-team/task-*/prototype/`，只读兼容。
+    pub fn legacy_prototype_dir(&self) -> PathBuf {
         self.root.join("prototype")
+    }
+
+    /// 实际生效的原型目录：新位置优先，没有产物时回退旧位置。
+    pub fn prototype_root(&self) -> PathBuf {
+        if dir_has_html(&self.prototype_dir()) {
+            self.prototype_dir()
+        } else if dir_has_html(&self.legacy_prototype_dir()) {
+            self.legacy_prototype_dir()
+        } else {
+            self.prototype_dir()
+        }
     }
 
     pub fn prototype_display(&self) -> String {
         display_path(&self.prototype_dir())
     }
 
-    /// 校验原型是否产出：至少有一个非空的 `.html` 文件。
-    pub fn validate_prototype(&self) -> bool {
-        let dir = self.prototype_dir();
-        if !dir.is_dir() {
-            return false;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return false;
-        };
+    /// 原型入口文件（相对原型目录），优先 `index.html`，否则取第一个 HTML。
+    pub fn prototype_entry(&self) -> Option<String> {
+        let dir = self.prototype_root();
+        let entries = std::fs::read_dir(&dir).ok()?;
+        let mut first: Option<String> = None;
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            let is_html = is_html_file(&path);
+            if !is_html || !file_is_non_empty(&path, 50) {
                 continue;
             }
-            let is_html = path
-                .extension()
-                .map(|ext| ext.to_ascii_lowercase() == "html" || ext.to_ascii_lowercase() == "htm")
-                .unwrap_or(false);
-            if is_html && file_is_non_empty(&path, 50) {
-                return true;
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("index.html") {
+                return Some(name);
             }
+            first.get_or_insert(name);
         }
-        false
+        first
+    }
+
+    /// 校验原型是否产出：新目录或旧目录里至少有一个非空 `.html` 文件。
+    pub fn validate_prototype(&self) -> bool {
+        dir_has_html(&self.prototype_dir()) || dir_has_html(&self.legacy_prototype_dir())
+    }
+
+    /// 原型页面列表，供聊天里的「文件名按钮」使用：
+    /// 新布局返回项目内的**绝对路径**（`code:` 前缀），地址里因此带完整项目路径；
+    /// 旧布局返回相对会话目录的路径。
+    pub fn prototype_files(&self) -> Vec<String> {
+        let dir = self.prototype_root();
+        let new_layout = self.work_dir.is_some() && dir == self.prototype_dir();
+        let base = if new_layout {
+            self.code_dir()
+        } else {
+            self.root.clone()
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<String> = entries
+            .flatten()
+            .filter(|entry| {
+                let path = entry.path();
+                path.is_file() && is_html_file(&path) && file_is_non_empty(&path, 50)
+            })
+            .filter_map(|entry| {
+                let path = entry.path();
+                if new_layout {
+                    return Some(format!("code:{}", display_path(&path)));
+                }
+                path.strip_prefix(&base).ok().map(|rel| {
+                    rel.to_string_lossy().replace('\\', "/")
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            let a_index = a.ends_with("index.html");
+            let b_index = b.ends_with("index.html");
+            b_index.cmp(&a_index).then(a.cmp(b))
+        });
+        files
     }
 
     /// 代码目录：新布局就是用户打开的项目目录，旧布局是 `root/code`。
@@ -1114,43 +1253,14 @@ impl TaskWorkspace {
         Ok((String::from_utf8_lossy(slice).to_string(), truncated))
     }
 
-    /// 读取项目目录里的图片字节，返回（内容, MIME）。只认图片扩展名。
-    pub fn read_code_image(&self, relative: &str, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
-        let path = self.resolve_in_code(relative)?;
-        let mime = image_mime(&path).with_context(|| format!("不是图片文件：{relative}"))?;
-        let meta = std::fs::metadata(&path)
-            .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
-        if meta.len() > max_bytes {
-            bail!(
-                "图片过大：{} 字节，超过 {} 字节上限",
-                meta.len(),
-                max_bytes
-            );
-        }
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("读取文件失败：{}", path.display()))?;
-        Ok((bytes, mime))
+    /// 读取项目目录里的可预览资源（图片 / HTML / CSS / JS），返回（内容, MIME）。
+    pub fn read_code_asset(&self, relative: &str, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
+        read_asset_at(&self.resolve_in_code(relative)?, max_bytes)
     }
 
     /// 把项目目录内的相对路径解析成绝对路径，并确保没有跳出项目目录。
     pub fn resolve_in_code(&self, relative: &str) -> Result<PathBuf> {
-        let rel = Path::new(relative);
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            bail!("非法的文件路径：{relative}");
-        }
-        let root = self.code_dir();
-        let root = std::fs::canonicalize(&root)
-            .with_context(|| format!("项目目录不存在：{}", root.display()))?;
-        let target = std::fs::canonicalize(self.code_dir().join(rel))
-            .with_context(|| format!("文件不存在：{relative}"))?;
-        if !target.starts_with(&root) {
-            bail!("非法的文件路径：{relative}");
-        }
-        Ok(target)
+        resolve_under(&self.code_dir(), relative)
     }
 
     /// 写入用户原始需求。
@@ -1238,6 +1348,121 @@ pub struct CodeFile {
     pub size: u64,
     pub binary: bool,
     pub image: bool,
+}
+
+/// 按项目根目录的相对路径读取文件（用于 `/api/file/{path}` 这类不带会话 ID 的地址）。
+///
+/// 在已登记的项目里找第一个存在该文件的项目：`scopes` 由调用方按最近打开排序，
+/// 所以同名文件冲突时命中的是最近使用的项目。
+pub fn read_asset_in_scopes(
+    scopes: &[WorkspaceScope],
+    relative: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, &'static str)> {
+    let candidate = Path::new(relative);
+
+    // 绝对路径：必须落在某个已登记项目内，避免变成"读任意文件"的接口。
+    if candidate.is_absolute() {
+        let target = std::fs::canonicalize(candidate)
+            .with_context(|| format!("文件不存在：{relative}"))?;
+        for scope in scopes.iter().filter(|scope| !scope.legacy) {
+            let Ok(root) = std::fs::canonicalize(&scope.path) else {
+                continue;
+            };
+            if target.starts_with(&root) && target.is_file() {
+                return read_asset_at(&target, max_bytes);
+            }
+        }
+        bail!("文件不在任何已登记项目内：{relative}");
+    }
+
+    // 相对路径：兼容旧事件，按最近打开的项目优先查找。
+    if candidate
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        bail!("非法的文件路径：{relative}");
+    }
+    for scope in scopes.iter().filter(|scope| !scope.legacy) {
+        if let Ok(path) = resolve_under(&scope.path, relative) {
+            if path.is_file() {
+                return read_asset_at(&path, max_bytes);
+            }
+        }
+    }
+    bail!("文件不存在：{relative}");
+}
+
+/// 读取单个资源文件：只允许浏览器能直接打开的类型，限制大小。
+fn read_asset_at(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
+    let mime = asset_mime(path)
+        .with_context(|| format!("不支持直接打开的文件类型：{}", path.display()))?;
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+    if meta.len() > max_bytes {
+        bail!(
+            "文件过大：{} 字节，超过 {} 字节上限",
+            meta.len(),
+            max_bytes
+        );
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("读取文件失败：{}", path.display()))?;
+    Ok((bytes, mime))
+}
+
+/// 在指定根目录下解析相对路径，拒绝绝对路径与 `..` 越界。
+fn resolve_under(root: &Path, relative: &str) -> Result<PathBuf> {
+    let rel = Path::new(relative);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        bail!("非法的文件路径：{relative}");
+    }
+    let base = std::fs::canonicalize(root)
+        .with_context(|| format!("目录不存在：{}", root.display()))?;
+    let target = std::fs::canonicalize(base.join(rel))
+        .with_context(|| format!("文件不存在：{relative}"))?;
+    if !target.starts_with(&base) {
+        bail!("非法的文件路径：{relative}");
+    }
+    Ok(target)
+}
+
+fn is_html_file(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            ext == "html" || ext == "htm"
+        })
+        .unwrap_or(false)
+}
+
+/// 目录里是否至少有一个非空 HTML 文件。
+fn dir_has_html(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| is_html_file(&entry.path()) && file_is_non_empty(&entry.path(), 50))
+}
+
+/// 浏览器可直接打开的资源：图片 + HTML/CSS/JS/JSON/文本。
+fn asset_mime(path: &Path) -> Option<&'static str> {
+    if let Some(mime) = image_mime(path) {
+        return Some(mime);
+    }
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
 }
 
 /// 按扩展名判断图片并给出 MIME 类型。
@@ -1537,6 +1762,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 派工单固定写在 `assign/ASSIGN.md`，写新的之前把旧的归档成 `ASSIGN-001.md`。
+    #[test]
+    fn assignment_is_rewritten_and_previous_one_archived() {
+        let base = std::env::temp_dir().join(format!("ai-team-assign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+
+        assert!(ws.archive_assign().unwrap().is_none(), "没有旧派工单时不应归档");
+        ws.write_assign("task-1", "标题", "目标：改按钮", "小改动")
+            .unwrap();
+        assert!(ws.assign_path().is_file());
+        assert!(ws.assign_display().ends_with("ASSIGN.md"));
+
+        let archived = ws.archive_assign().unwrap().expect("旧派工单应被归档");
+        assert!(archived.ends_with("assign/ASSIGN-001.md"));
+        assert!(!ws.assign_path().is_file());
+
+        ws.write_assign("task-1", "标题", "目标：再改一次", "")
+            .unwrap();
+        let text = std::fs::read_to_string(ws.assign_path()).unwrap();
+        assert!(text.contains("再改一次"));
+        assert!(!text.contains("派发理由"), "没有理由时不该写空的理由段");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn prototype_validation_requires_non_empty_html() {
         let base =
@@ -1556,6 +1807,93 @@ mod tests {
         )
         .unwrap();
         assert!(ws.validate_prototype());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 新布局：原型直接写在项目 `docs/prototype/`，用户能在项目里找到。
+    #[test]
+    fn prototype_lives_in_project_docs_for_new_layout() {
+        let base = std::env::temp_dir().join(format!("ai-team-proto-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, Some("t")).unwrap();
+        assert_eq!(ws.prototype_dir(), base.join("docs").join("prototype"));
+
+        std::fs::create_dir_all(ws.prototype_dir()).unwrap();
+        std::fs::write(
+            ws.prototype_dir().join("index.html"),
+            "<!DOCTYPE html><html><body><h1>原型首页</h1><p>用于校验的示例内容</p></body></html>",
+        )
+        .unwrap();
+        std::fs::write(ws.prototype_dir().join("common.css"), "body{margin:0}").unwrap();
+
+        assert!(ws.validate_prototype());
+        assert_eq!(ws.prototype_entry().as_deref(), Some("index.html"));
+        let files = ws.prototype_files();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].starts_with("code:"), "项目内文件带 code: 前缀");
+        assert!(
+            files[0].ends_with("/docs/prototype/index.html"),
+            "绝对路径以项目内的 docs/prototype 结尾：{}",
+            files[0]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `/api/file/{path}` 按相对项目根的路径找文件；同名时最近打开的项目优先。
+    #[test]
+    fn project_file_lookup_uses_relative_path_and_recent_scope_first() {
+        let base = std::env::temp_dir().join(format!("ai-team-file-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let older = base.join("older");
+        let newer = base.join("newer");
+        std::fs::create_dir_all(older.join("docs/prototype")).unwrap();
+        std::fs::create_dir_all(newer.join("docs/prototype")).unwrap();
+        std::fs::write(older.join("docs/prototype/index.html"), "<h1>older</h1>").unwrap();
+        std::fs::write(newer.join("docs/prototype/index.html"), "<h1>newer</h1>").unwrap();
+
+        let scopes = vec![
+            WorkspaceScope {
+                workspace_id: "ws-2".to_string(),
+                name: "newer".to_string(),
+                meta: newer.join(".ai-team"),
+                path: newer.clone(),
+                legacy: false,
+            },
+            WorkspaceScope {
+                workspace_id: "ws-1".to_string(),
+                name: "older".to_string(),
+                meta: older.join(".ai-team"),
+                path: older.clone(),
+                legacy: false,
+            },
+        ];
+
+        let (bytes, mime) =
+            read_asset_in_scopes(&scopes, "docs/prototype/index.html", 4096).unwrap();
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("newer"),
+            "最近打开的项目应优先命中"
+        );
+        assert!(read_asset_in_scopes(&scopes, "../secret.txt", 4096).is_err());
+        assert!(read_asset_in_scopes(&scopes, "docs/prototype/missing.html", 4096).is_err());
+
+        // 带项目绝对路径的地址：直接命中对应项目，不再依赖“最近打开”。
+        let abs = newer.join("docs/prototype/index.html");
+        let abs_text = abs.to_string_lossy().replace('\\', "/");
+        let (bytes, _) = read_asset_in_scopes(&scopes, &abs_text, 4096).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("newer"));
+
+        // 项目外的绝对路径必须拒绝，避免变成任意文件读取。
+        let outside = base.join("outside.html");
+        std::fs::write(&outside, "<h1>outside</h1>").unwrap();
+        let outside_text = outside.to_string_lossy().replace('\\', "/");
+        assert!(
+            read_asset_in_scopes(&scopes, &outside_text, 4096).is_err(),
+            "项目外的绝对路径必须拒绝"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1739,10 +2077,12 @@ mod tests {
             .expect("图片应出现在列表里");
         assert!(icon.image);
         assert!(!icon.binary, "图片不算不可预览的二进制");
-        let (bytes, mime) = ws.read_code_image("logo.png", 1024).unwrap();
+        let (bytes, mime) = ws.read_code_asset("logo.png", 1024).unwrap();
         assert_eq!(mime, "image/png");
         assert_eq!(bytes.len(), 4);
-        assert!(ws.read_code_image("a.txt", 1024).is_err(), "非图片拒绝");
+        let (_, text_mime) = ws.read_code_asset("a.txt", 1024).unwrap();
+        assert_eq!(text_mime, "text/plain; charset=utf-8");
+        assert!(ws.read_code_asset("bin.dat", 1024).is_err(), "二进制拒绝");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -13,6 +13,8 @@ const props = defineProps<{
   sending: boolean
   /** 排队等待发送的消息条数（执行中发消息不再被拦，直接排队）。 */
   queued?: number
+  /** 当前项目目录；相对路径的附件用它拼成带项目路径的地址。 */
+  projectRoot?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -79,9 +81,35 @@ const chatRows = computed<ChatRow[]>(() =>
     })),
 )
 
+/** 附件路径：`code:` 前缀表示相对项目目录，其余相对会话目录。 */
+function attachmentPath(file: string): string {
+  return file.startsWith('code:') ? file.slice(5) : file
+}
+
 /** 附件按钮只显示文件名，完整路径放在 title 里。 */
 function baseName(path: string): string {
-  return path.split('/').pop() ?? path
+  const clean = attachmentPath(path)
+  return clean.split('/').pop() ?? clean
+}
+
+/** 项目内文件走 `/api/file/<项目绝对路径>`，不带会话 ID。 */
+function isProjectFile(file: string): boolean {
+  return file.startsWith('code:')
+}
+
+function encodeSegment(segment: string): string {
+  // 保留 Windows 盘符里的冒号，地址看起来就是 F:/Project/...
+  return encodeURIComponent(segment).replace(/%3A/gi, ':')
+}
+
+function projectFileUrl(file: string): string {
+  const path = attachmentPath(file).replace(/\\/g, '/')
+  const absolute = path.startsWith('/') || /^[A-Za-z]:\//.test(path)
+  const full = absolute
+    ? path
+    : `${(props.projectRoot ?? '').replace(/\\/g, '/').replace(/\/+$/, '')}/${path}`
+  const segments = full.split('/').filter(Boolean).map(encodeSegment)
+  return `/api/file/${segments.join('/')}`
 }
 
 /** 轨迹：agent 的动作流水，按事件流到达顺序展示。 */
@@ -276,19 +304,31 @@ function onKeydown(event: KeyboardEvent) {
               <div class="bubble" :class="row.role">
                 <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
               </div>
-              <!-- 消息附件：文档生成后列出三份文档，点开就是预览弹窗 -->
+              <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
               <div v-if="row.files.length" class="msg-files">
-                <button
-                  v-for="file in row.files"
-                  :key="file"
-                  type="button"
-                  class="msg-file"
-                  :title="`预览 ${file}`"
-                  @click="emit('openFile', file)"
-                >
-                  <FileIcon :path="file" />
-                  <span>{{ baseName(file) }}</span>
-                </button>
+                <template v-for="file in row.files" :key="file">
+                  <a
+                    v-if="isProjectFile(file)"
+                    class="msg-file"
+                    :href="projectFileUrl(file)"
+                    target="_blank"
+                    rel="noreferrer"
+                    :title="projectFileUrl(file)"
+                  >
+                    <FileIcon :path="attachmentPath(file)" />
+                    <span>{{ baseName(file) }}</span>
+                  </a>
+                  <button
+                    v-else
+                    type="button"
+                    class="msg-file"
+                    :title="`预览 ${file}`"
+                    @click="emit('openFile', file)"
+                  >
+                    <FileIcon :path="file" />
+                    <span>{{ baseName(file) }}</span>
+                  </button>
+                </template>
               </div>
             </div>
           </div>
@@ -320,6 +360,32 @@ function onKeydown(event: KeyboardEvent) {
                 <span class="evt-kind">事件</span>
                 <span class="evt-text">{{ row.text }}</span>
                 <time>{{ row.time }}</time>
+              </div>
+              <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
+              <div v-if="row.files.length" class="msg-files">
+                <template v-for="file in row.files" :key="file">
+                  <a
+                    v-if="isProjectFile(file)"
+                    class="msg-file"
+                    :href="projectFileUrl(file)"
+                    target="_blank"
+                    rel="noreferrer"
+                    :title="projectFileUrl(file)"
+                  >
+                    <FileIcon :path="attachmentPath(file)" />
+                    <span>{{ baseName(file) }}</span>
+                  </a>
+                  <button
+                    v-else
+                    type="button"
+                    class="msg-file"
+                    :title="`预览 ${file}`"
+                    @click="emit('openFile', file)"
+                  >
+                    <FileIcon :path="file" />
+                    <span>{{ baseName(file) }}</span>
+                  </button>
+                </template>
               </div>
             </div>
           </div>

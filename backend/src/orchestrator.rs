@@ -148,6 +148,15 @@ impl Runner {
         }
     }
 
+    /// 带可点击文件的事件：前端把 `files` 渲染成文件名按钮。
+    fn append_event_with_files(&mut self, text: &str, files: Vec<String>) {
+        let message = ChatMessage::with_files("event", text, files);
+        if let Err(err) = chat::append(&self.ws.chat_path(), &message) {
+            self.reporter
+                .warn(&format!("写入系统事件到聊天记录失败：{err}"));
+        }
+    }
+
     fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
         self.reporter.error(&reason);
@@ -363,12 +372,14 @@ impl Runner {
         };
 
         let recent = self.ws.recent_timeline(12);
+        let prototype_dir = self.ws.prototype_display();
         let mut prompt = prompts::render(
             prompts::PM_CHAT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &docs_dir),
+                ("PROTOTYPE_DIR", &prototype_dir),
                 ("STATUS", self.state.status.label()),
                 ("TASK_ID", &self.state.task_id),
                 ("CONTROL_URL", &self.control_url),
@@ -420,14 +431,20 @@ impl Runner {
 
     // ---------------- 阶段 ----------------
 
-    /// 阶段一：PM 产出三份文档。
-    pub async fn generate_docs(&mut self) -> Result<()> {
+    /// 阶段一：PM 产出三份文档。`goal` 是 PM 派发时写下的范围，空则按用户最新要求。
+    pub async fn generate_docs(&mut self, goal: &str) -> Result<()> {
         let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::DocsGenerating, "开始产出需求文档")?;
         self.state.begin_job("docs", "pm");
         self.save()?;
         self.reporter.stage("阶段 1/3：PM 产出文档");
 
+        let goal = goal.trim();
+        let goal_block = if goal.is_empty() {
+            "（本次未单独指定范围：按 `input/REQUIREMENT.md` 与用户最新要求判断）"
+        } else {
+            goal
+        };
         let retries = self.cfg.config.artifact_retry;
         let mut last_reason = String::new();
         for attempt in 0..=retries {
@@ -437,6 +454,7 @@ impl Runner {
                     ("TASK_DIR", &self.ws.display_root()),
                     ("WORK_DIR", &self.ws.code_display()),
                     ("DOCS_DIR", &self.ws.docs_display()),
+                    ("GOAL", goal_block),
                 ],
             );
             if attempt > 0 {
@@ -495,7 +513,8 @@ impl Runner {
     }
 
     /// 阶段一·五：PM 产出原型图，供用户审核。返回 false 表示已暂停。
-    async fn generate_prototype(&mut self) -> Result<bool> {
+    /// `goal` 是 PM 派发时写下的页面范围，空则按需求文档与用户最新要求。
+    async fn generate_prototype(&mut self, goal: &str) -> Result<bool> {
         let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::Prototyping, "开始产出原型图")?;
         self.state.begin_job("prototype", "pm");
@@ -504,6 +523,12 @@ impl Runner {
 
         std::fs::create_dir_all(self.ws.prototype_dir()).ok();
 
+        let goal = goal.trim();
+        let goal_block = if goal.is_empty() {
+            "（本次未单独指定范围：按需求文档与用户最新要求自行拆分页面）"
+        } else {
+            goal
+        };
         let prompt = prompts::render(
             prompts::PM_PROTOTYPE,
             &[
@@ -511,6 +536,7 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("PROTOTYPE_DIR", &self.ws.prototype_display()),
+                ("GOAL", goal_block),
             ],
         );
         let mut full_prompt = prompt;
@@ -554,9 +580,9 @@ impl Runner {
     }
 
     /// 只画原型（`/control/prototype`）：画完就停，交用户审核，不进入开发。
-    pub async fn run_prototype(&mut self) -> Result<()> {
+    pub async fn run_prototype(&mut self, goal: &str) -> Result<()> {
         self.sync_requirement_from_chat()?;
-        if !self.generate_prototype().await? {
+        if !self.generate_prototype(goal).await? {
             return Ok(());
         }
         self.finish_prototype()
@@ -565,9 +591,14 @@ impl Runner {
     /// 原型画完后的收尾：回到讨论态，等人审核，**不自动进开发**。
     fn finish_prototype(&mut self) -> Result<()> {
         self.set_status(StageStatus::Chatting, "原型已就绪，等待用户审核")?;
-        self.append_event(
-            "原型已生成，请打开 `prototype/index.html` 审核；确认后告诉 PM「可以开发了」。",
-        );
+        let dir = self.ws.prototype_display();
+        let files = self.ws.prototype_files();
+        let text = if files.is_empty() {
+            format!("原型已生成，但没找到可预览的 HTML：`{dir}`。")
+        } else {
+            "原型已生成。点下面的文件名直接用浏览器打开（地址是 `/api/file/<项目绝对路径>`，不含会话 ID）；确认后告诉 PM「可以开发了」；要改就直接说哪里不对。".to_string()
+        };
+        self.append_event_with_files(&text, files);
         self.reporter
             .info("原型已就绪，等待用户审核（未启动开发）。");
         Ok(())
@@ -696,6 +727,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
+                ("ASSIGN_FILE", &self.ws.assign_display()),
             ],
         );
         prompt.push_str(&format!(
@@ -710,7 +742,12 @@ impl Runner {
             Some(id) if !id.trim().is_empty() => Session::Resume(id),
             _ => Session::New,
         };
-        let result = match self.run_dev("dev-1", prompt, session).await {
+        // 派过几次活就用第几份日志，别让第二轮的提示词覆盖第一轮。
+        let round = self.ws.assign_round().max(1);
+        let result = match self
+            .run_dev(&format!("dev-{round}"), prompt, session)
+            .await
+        {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -781,18 +818,39 @@ impl Runner {
     ///
     /// 文档只由 PM 显式通过 `/control/plan` 生成、交用户审核；这里再自动写文档
     /// 会出现"PM 说已交给开发，实际在写文档"的自相矛盾。
-    pub async fn run_assigned(&mut self) -> Result<()> {
-        // 直接把用户原话落盘，开发即使没有文档也有依据。
+    ///
+    /// 用户原话只作背景留档，开发实际执行的是 PM 写的派工单 `assign/ASSIGN.md`。
+    pub async fn run_assigned(&mut self, brief: &str, reason: &str) -> Result<()> {
+        let brief = brief.trim();
+        if brief.is_empty() {
+            bail!("派工单为空，无法派发开发");
+        }
+        // 用户原话只作追溯，不作为开发指令。
         self.sync_requirement_from_chat()?;
+        if let Ok(Some(archived)) = self.ws.archive_assign() {
+            self.reporter.info(&format!(
+                "上一份派工单已归档：{}",
+                self.ws.relative_display(&archived.display().to_string())
+            ));
+        }
+        let path = self
+            .ws
+            .write_assign(&self.state.task_id, &self.state.title, brief, reason)?;
+        self.state.artifacts.assignment = Some(path.display().to_string());
+        self.save()?;
+        self.reporter.info(&format!(
+            "派工单已写入：{}",
+            self.ws.relative_display(&path.display().to_string())
+        ));
         if !self.ws.validate_docs().ok {
             self.reporter
-                .info("本次没有可用的需求文档，开发按用户原话与聊天记录实现。");
+                .info("本次没有可用的需求文档，开发按派工单实现。");
         }
         self.dev_and_review().await
     }
 
     /// 只整理文档（`/control/plan`）：写完就停，交用户审核，不进入开发。
-    pub async fn run_plan(&mut self, fresh: bool) -> Result<()> {
+    pub async fn run_plan(&mut self, fresh: bool, goal: &str) -> Result<()> {
         self.sync_requirement_from_chat()?;
         if fresh {
             if let Ok(Some(archived)) = self.ws.archive_docs() {
@@ -802,7 +860,7 @@ impl Runner {
                 ));
             }
         }
-        self.generate_docs().await?;
+        self.generate_docs(goal).await?;
         if self.state.status == StageStatus::Paused {
             return Ok(());
         }
@@ -881,6 +939,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
+                ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REVIEW_DIR", &self.ws.report_display()),
                 ("REVIEW_NO", &round.to_string()),
             ],
@@ -1055,6 +1114,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
+                ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
             ],
@@ -1119,7 +1179,7 @@ impl Runner {
         };
         match from {
             StageStatus::DocsGenerating => {
-                self.generate_docs().await?;
+                self.generate_docs("").await?;
                 // 继续只把文档写完，仍然要等用户审核，不能顺着旧逻辑直接开发。
                 if self.state.status != StageStatus::Paused {
                     self.finish_plan()?;
@@ -1127,7 +1187,7 @@ impl Runner {
                 Ok(())
             }
             StageStatus::Prototyping => {
-                if !self.generate_prototype().await? {
+                if !self.generate_prototype("").await? {
                     return Ok(());
                 }
                 if self.state.status != StageStatus::Paused {
@@ -1396,16 +1456,19 @@ const CONTROL_RULE: &str = r#"# 控制接口（你唯一的执行方式）
 
 - **小改动**（文案、标题、配置，或 1~2 个文件、20 行以内）：直接调「开发」接口，**不要写文档**；
 - **大任务**（新功能、跨文件、需求还不清楚）：**先问用户「要不要我先整理需求文档给你审」**，用户同意后才调「整理文档」接口；文档写完会停下来等审核；
-- **大任务且涉及界面**：文档审核通过后，可以再问用户「要不要我先画原型图给你看」，用户同意后才调「画原型」接口；原型画完也会停下来等审核，用户说「可以开发」再调「开发」；
+- **大任务且涉及界面**：文档审核通过后，可以再问用户「要不要我先画原型图给你看」，用户同意后才调「画原型」接口；原型画完也会停下来等审核，用户说「可以开发」再调「开发」；**用户明确指定顺序时（例如「先出原型图给我审，别写文档」）按用户说的做**，不要拿文档流程挡回去；
 - **用户没同意写文档，就不要调 `/plan`**；用户没同意画原型，就不要调 `/prototype`；
 - **只改文档**（`{{DOCS_DIR}}/`、README.md、CHANGELOG.md、会话说明）：自己改，不调接口。
 
 ## 2. 派发开发（不写文档）
 
+`goal` 是**你写给开发的任务书**，会原样落成 `assign/ASSIGN.md`，开发只按它干活。
+用户原话**不会**转给开发，所以必须由你整理成「目标 / 范围 / 不做 / 验收」四段，少写会被 400 拒掉。
+
 ```bash
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
   -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"goal":"一句话目标","reason":"为什么交给开发"}'
+  -d '{"goal":"目标：把首页提交按钮改成红色。\n范围：只改 index.html 里 .btn-submit 的颜色，桌面端与手机端都要生效。\n不做：不动按钮尺寸、位置和文案。\n验收：首页按钮显示为红色，宽高与改动前一致。","reason":"用户要求改按钮颜色，属小改动，不需要文档"}'
 ```
 
 ## 3. 整理文档（写完就停，不自动开发）
@@ -1438,10 +1501,12 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{T
 
 # 返回值语义（必须遵守）
 
-- **202**：已排队，**本轮回复结束后才会真正启动**，不要立刻查状态说"没启动"；
-- **202 `/dev`**：可以说「已交给开发」；
-- **202 `/plan`**：只能说「文档已生成，请审核」，**绝不能说已交给开发**；
-- **202 `/prototype`**：只能说「原型已生成，请审核」，**绝不能说已交给开发**；
+- **202 只代表「已受理、已排队」，不代表已经做完**：真正的执行发生在**本轮回复结束、你退出之后**，此刻目录里还没有任何产物；不要立刻查状态说"没启动"；
+- **202 `/dev`**：只能说「已排入开发队列，马上开始」，不能说「已完成」；
+- **202 `/plan`**：只能说「已开始整理需求文档，写完会自动通知你」；只有框架事件「三份文档已生成」出现后，才能说文档已生成；
+- **202 `/prototype`**：只能说「已开始画原型图，画完会自动通知你」；只有框架事件「原型已生成」出现后，才能说原型已生成；
+- **任何「已生成 / 已完成 / 已交付」都必须有证据**：要么是磁盘上真实存在的文件，要么是框架写入的事件；202 不是证据，你的推测更不是；
+- **400**：派工单太短或不合格，按 `error` 提示把「目标 / 范围 / 不做 / 验收」写全后重发，不要照抄用户原话；
 - **409**：把 `error` 里的中文原因原样转述（例如「正在运行中，请先停止开发」），不得声称已派发；
 - **401**：令牌不对，告诉用户鉴权失败，不要反复重试。
 "#;
@@ -1479,5 +1544,15 @@ mod tests {
         )
         .is_some());
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
+    }
+
+    /// 202 只是受理：控制接口说明里不许出现“已生成/已完成”这种越权结论。
+    #[test]
+    fn control_rule_never_claims_completion_on_202() {
+        let rule = control_rule("http://127.0.0.1:8787", "t", "D", "T");
+        assert!(rule.contains("已受理"));
+        assert!(!rule.contains("原型已生成，请审核"));
+        assert!(!rule.contains("文档已生成，请审核"));
+        assert!(!rule.contains("可以说「已交给开发」"));
     }
 }

@@ -33,6 +33,7 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("PROTOTYPE_DIR", "D:/proj/docs/prototype"),
                 ("STATUS", "需求讨论中"),
                 ("TASK_ID", "task-1"),
                 ("CONTROL_URL", "http://127.0.0.1:8787"),
@@ -59,6 +60,7 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("GOAL", "G"),
             ],
         );
         assert!(rendered.contains("D:/proj/.ai-team/task-1/docs/ACCEPTANCE.md"));
@@ -74,6 +76,7 @@ mod tests {
             ("DOCS_DIR", "D"),
             ("REVIEW_DIR", "R"),
             ("REVIEW_FILE", "F"),
+            ("ASSIGN_FILE", "AF"),
             ("TITLE", "I"),
             ("REASON", "N"),
             ("HISTORY", "H"),
@@ -89,6 +92,7 @@ mod tests {
             ("REVIEW_NO", "5"),
             ("VERDICT", "PASS"),
             ("PROTOTYPE_DIR", "P"),
+            ("GOAL", "G"),
             ("REVIEW_LIST", "RL"),
             ("AGENTS_FILE", "A"),
             ("TODAY", "2026-01-01"),

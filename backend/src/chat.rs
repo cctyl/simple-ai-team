@@ -28,8 +28,8 @@ impl ChatMessage {
         }
     }
 
-    /// 带附件的消息：files 用相对会话目录的路径，前端点了直接走文件预览。
-    #[allow(dead_code)]
+    /// 带附件的消息：`code:` 前缀表示相对项目目录，其余相对会话目录；
+    /// 前端把 `.html` 交给系统默认浏览器，其余走应用内预览。
     pub fn with_files(role: &str, text: &str, files: Vec<String>) -> Self {
         Self {
             files,

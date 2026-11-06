@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{
-        IntoResponse, Response,
+        IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, post},
@@ -70,7 +70,10 @@ enum IntentKind {
 struct Intent {
     kind: IntentKind,
     fresh: bool,
+    /// PM 的任务书正文，派发开发时落成 `assign/ASSIGN.md`。
     goal: String,
+    /// PM 自述的派发理由，写进任务书末尾。
+    reason: String,
 }
 
 impl AppState {
@@ -185,7 +188,14 @@ impl AppState {
     }
 
     /// 登记 PM 的意图；重复登记以最新一次为准。
-    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str) {
+    fn set_intent(
+        &self,
+        id: &str,
+        kind: IntentKind,
+        fresh: bool,
+        goal: &str,
+        reason: &str,
+    ) {
         if let Ok(mut intents) = self.intents.lock() {
             intents.insert(
                 id.to_string(),
@@ -193,6 +203,7 @@ impl AppState {
                     kind,
                     fresh,
                     goal: goal.to_string(),
+                    reason: reason.to_string(),
                 },
             );
         }
@@ -960,7 +971,6 @@ async fn send_chat(
         if let Some(intent) = app.take_intent(&id) {
             if let Some(guard) = task_guard {
                 runner.reload().map_err(ApiError::internal)?;
-                let _ = &intent.goal;
                 let pause_rx = app.register_job(&id);
                 runner.set_cancel(pause_rx);
                 let app_bg = app.clone();
@@ -968,9 +978,11 @@ async fn send_chat(
                 tokio::spawn(async move {
                     let _guard = guard;
                     let result = match intent.kind {
-                        IntentKind::Plan => runner.run_plan(intent.fresh).await,
-                        IntentKind::Prototype => runner.run_prototype().await,
-                        IntentKind::Dev => runner.run_assigned().await,
+                        IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
+                        IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
+                        IntentKind::Dev => {
+                            runner.run_assigned(&intent.goal, &intent.reason).await
+                        }
                     };
                     if let Err(err) = result {
                         eprintln!("[调度] 执行失败：{err:#}");
@@ -1305,7 +1317,7 @@ async fn read_code_file(
     })))
 }
 
-/// `GET /api/tasks/{id}/code/raw?path=`：项目目录里的图片字节（图片预览用）。
+/// `GET /api/tasks/{id}/code/raw?path=`：项目目录里的可预览资源（图片 / HTML / CSS / JS）。
 async fn read_code_image(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1313,8 +1325,31 @@ async fn read_code_image(
 ) -> Result<Response, ApiError> {
     let ws = open_ws(&app, &id)?;
     let (bytes, mime) = ws
-        .read_code_image(&query.path, 12 * 1024 * 1024)
+        .read_code_asset(&query.path, 12 * 1024 * 1024)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// 兼容旧事件里已经写出去的地址：`/api/tasks/{id}/prototype/{path}`
+/// 永久重定向到不带会话 ID 的 `/api/file/docs/prototype/{path}`。
+async fn redirect_legacy_prototype(Path((_id, path)): Path<(String, String)>) -> Redirect {
+    Redirect::temporary(&format!("/api/file/docs/prototype/{path}"))
+}
+
+/// `GET /api/file/{path}`：按**项目根目录的相对路径**直接返回文件，不含会话 ID。
+///
+/// 例：`/api/file/docs/prototype/index.html`。在已登记项目里找第一个存在该文件的项目
+/// （最近打开的优先），路径越界或类型无法直接打开时返回 404。
+async fn read_project_file(
+    State(app): State<Arc<AppState>>,
+    Path(path): Path<String>,
+) -> Result<Response, ApiError> {
+    let (bytes, mime) = workspace::read_asset_in_scopes(&app.scopes(), &path, 12 * 1024 * 1024)
+        .map_err(|err| ApiError::not_found(format!("{err:#}")))?;
     let mut response = bytes.into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -1326,6 +1361,7 @@ async fn read_code_image(
 
 #[derive(Debug, Deserialize)]
 struct ControlDev {
+    /// 派工单正文（PM 整理过的任务说明），`/control/dev` 时落成 `assign/ASSIGN.md`。
     #[serde(default)]
     goal: String,
     #[serde(default)]
@@ -1333,6 +1369,9 @@ struct ControlDev {
     #[serde(default)]
     fresh: bool,
 }
+
+/// 派工单最少字数：写不到这个长度基本等于没写清目标/范围/验收。
+const MIN_BRIEF_CHARS: usize = 20;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1419,6 +1458,7 @@ fn register_intent(
     kind: IntentKind,
     fresh: bool,
     goal: &str,
+    reason: &str,
 ) -> Result<(), ApiError> {
     let ws = open_ws(app, id)?;
     check_control_token(&ws, headers)?;
@@ -1443,13 +1483,28 @@ fn register_intent(
             state.status.label()
         )));
     }
-    let goal = if goal.trim().is_empty() {
+    let goal = normalize_goal(kind, goal).map_err(ApiError::bad_request)?;
+    app.set_intent(id, kind, fresh, goal, reason);
+    Ok(())
+}
+
+/// 派给开发时 `goal` 是任务书正文，必须写清目标/范围/不做/验收；
+/// 只整理文档或画原型时允许省略（沿用"按用户最新要求执行"）。
+fn normalize_goal<'a>(kind: IntentKind, goal: &'a str) -> Result<&'a str, String> {
+    let goal = goal.trim();
+    if kind == IntentKind::Dev {
+        if goal.chars().count() < MIN_BRIEF_CHARS {
+            return Err(format!(
+                "派工单太短：请在 goal 里写清「目标、范围（改哪些文件/界面）、不做什么、怎么算通过」，至少 {MIN_BRIEF_CHARS} 字。框架会原样落成 assign/ASSIGN.md 交给开发，用户原话不会转给开发。"
+            ));
+        }
+        return Ok(goal);
+    }
+    Ok(if goal.is_empty() {
         "按用户最新要求执行"
     } else {
-        goal.trim()
-    };
-    app.set_intent(id, kind, fresh, goal);
-    Ok(())
+        goal
+    })
 }
 
 /// `POST /control/dev`：直接开发，不写文档。
@@ -1459,8 +1514,15 @@ async fn control_dev(
     headers: axum::http::HeaderMap,
     Json(req): Json<ControlDev>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let _ = &req.reason;
-    register_intent(&app, &id, &headers, IntentKind::Dev, req.fresh, &req.goal)?;
+    register_intent(
+        &app,
+        &id,
+        &headers,
+        IntentKind::Dev,
+        req.fresh,
+        &req.goal,
+        &req.reason,
+    )?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "intent": "dev" })),
@@ -1474,8 +1536,15 @@ async fn control_plan(
     headers: axum::http::HeaderMap,
     Json(req): Json<ControlDev>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let _ = &req.reason;
-    register_intent(&app, &id, &headers, IntentKind::Plan, req.fresh, &req.goal)?;
+    register_intent(
+        &app,
+        &id,
+        &headers,
+        IntentKind::Plan,
+        req.fresh,
+        &req.goal,
+        &req.reason,
+    )?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "intent": "plan" })),
@@ -1489,8 +1558,15 @@ async fn control_prototype(
     headers: axum::http::HeaderMap,
     Json(req): Json<ControlDev>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let _ = &req.reason;
-    register_intent(&app, &id, &headers, IntentKind::Prototype, false, &req.goal)?;
+    register_intent(
+        &app,
+        &id,
+        &headers,
+        IntentKind::Prototype,
+        false,
+        &req.goal,
+        &req.reason,
+    )?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "intent": "prototype" })),
@@ -1871,6 +1947,8 @@ pub async fn serve(
         .route("/tasks/{id}/code", get(list_code_files))
         .route("/tasks/{id}/code/file", get(read_code_file))
         .route("/tasks/{id}/code/raw", get(read_code_image))
+        .route("/tasks/{id}/prototype/{*path}", get(redirect_legacy_prototype))
+        .route("/file/{*path}", get(read_project_file))
         .route("/tasks/{id}/context", post(generate_context))
         .route("/tasks/{id}/control/status", get(control_status))
         .route("/tasks/{id}/control/dev", post(control_dev))
@@ -1956,6 +2034,21 @@ mod tests {
             model: model.map(str::to_string),
             timeout_minutes: timeout,
         }
+    }
+
+    /// 派给开发必须有任务书；只整理文档/画原型允许省略 goal。
+    #[test]
+    fn dev_intent_requires_a_written_brief() {
+        let short = normalize_goal(IntentKind::Dev, "改个按钮");
+        assert!(short.is_err(), "空/过短的派工单必须被拒");
+
+        let brief = "目标：把首页提交按钮改成红色。\n范围：只改 index.html。\n不做：不动尺寸。\n验收：按钮是红色。";
+        assert_eq!(normalize_goal(IntentKind::Dev, brief).unwrap(), brief);
+
+        assert_eq!(
+            normalize_goal(IntentKind::Plan, "  ").unwrap(),
+            "按用户最新要求执行"
+        );
     }
 
     #[test]

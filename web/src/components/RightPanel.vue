@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CodeFileEntry, type FileEntry, type GitChange, type Task } from '../api'
-import FileIcon from './FileIcon.vue'
+import FileTree from './FileTree.vue'
 
 type PanelTab = 'tele' | 'files' | 'code' | 'diff'
 
@@ -51,17 +51,6 @@ async function loadCode() {
   }
 }
 
-const codeGroups = computed(() => {
-  const map = new Map<string, CodeFileEntry[]>()
-  for (const file of codeFiles.value) {
-    const head = file.path.includes('/') ? file.path.split('/')[0] : '根目录'
-    const bucket = map.get(head) ?? []
-    bucket.push(file)
-    map.set(head, bucket)
-  }
-  return Array.from(map.entries())
-})
-
 /* ---- 改动 tab：项目目录的 git 状态（只读）；diff 在弹窗里看 ---- */
 
 const gitFiles = ref<GitChange[]>([])
@@ -109,23 +98,11 @@ watch(
 )
 
 // 打开会话就先数一次改动，页签上的角标不用切换过去才准。
-onMounted(loadGit)
-
-const groups = computed(() => {
-  const map = new Map<string, FileEntry[]>()
-  for (const file of props.files) {
-    const head = file.path.includes('/') ? file.path.split('/')[0] : '根目录'
-    const bucket = map.get(head) ?? []
-    bucket.push(file)
-    map.set(head, bucket)
-  }
-  return Array.from(map.entries())
+// 面板隐藏后再显示会重新挂载，此时如果停在「项目」页签要自己补一次加载。
+onMounted(() => {
+  loadGit()
+  if (props.tab === 'code') loadCode()
 })
-
-function size(value: number): string {
-  if (value < 1024) return `${value} B`
-  return `${(value / 1024).toFixed(1)} KB`
-}
 
 const artifacts = computed(() => {
   const a = props.task?.artifacts
@@ -267,22 +244,11 @@ const agents = computed<AgentRow[]>(() => {
         本会话的产物：<code>.ai-team/task-*</code>（需求、验收、报告、变更、日志）
       </p>
       <div class="file-list">
-        <div v-for="[group, items] in groups" :key="group" class="file-group">
-          <p class="group-name"><FileIcon path="." folder />{{ group }}</p>
-          <button
-            v-for="file in items"
-            :key="file.path"
-            type="button"
-            class="file-item"
-            :class="{ active: file.path === selectedPath }"
-            :title="file.path"
-            @click="emit('openFile', file.path)"
-          >
-            <FileIcon :path="file.path" />
-            <span class="file-path">{{ file.path }}</span>
-            <span class="file-size">{{ size(file.size) }}</span>
-          </button>
-        </div>
+        <FileTree
+          :entries="files"
+          :active-path="selectedPath"
+          @open="emit('openFile', $event)"
+        />
         <p v-if="!files.length" class="empty">本会话还没有产物。</p>
       </div>
     </section>
@@ -304,29 +270,11 @@ const agents = computed<AgentRow[]>(() => {
         <p v-else-if="!codeExists" class="empty">项目目录不存在，无法浏览。</p>
         <p v-else-if="codeLoading && !codeFiles.length" class="empty">读取中…</p>
         <template v-else>
-          <div v-for="[group, items] in codeGroups" :key="group" class="file-group">
-            <p class="group-name"><FileIcon path="." folder />{{ group }}</p>
-            <button
-              v-for="file in items"
-              :key="file.path"
-              type="button"
-              class="file-item"
-              :class="{ active: file.path === codePath, disabled: file.binary }"
-              :disabled="file.binary"
-              :title="
-                file.image
-                  ? `${file.path}（图片预览）`
-                  : file.binary
-                    ? `${file.path}（二进制文件，不支持预览）`
-                    : file.path
-              "
-              @click="emit('openCode', file.path)"
-            >
-              <FileIcon :path="file.path" />
-              <span class="file-path">{{ file.path }}</span>
-              <span class="file-size">{{ file.binary ? '二进制' : size(file.size) }}</span>
-            </button>
-          </div>
+          <FileTree
+            :entries="codeFiles"
+            :active-path="codePath"
+            @open="emit('openCode', $event)"
+          />
           <p v-if="!codeFiles.length" class="empty">项目目录里没有可浏览的文件。</p>
         </template>
       </div>

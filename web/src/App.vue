@@ -59,6 +59,84 @@ const toast = ref('')
 const showPanel = ref(true)
 const showSettings = ref(false)
 
+/* ---- 右侧面板宽度：拖动分隔条调整，记住上次的值 ---- */
+
+const PANEL_MIN = 300
+const PANEL_MAX = 760
+const PANEL_DEFAULT = 380
+const PANEL_STORE_KEY = 'ai-team.panel-width'
+
+/** 面板最多占掉窗口的一半，剩下的留给聊天区。 */
+function clampPanelWidth(value: number): number {
+  const ceiling = Math.max(PANEL_MIN, Math.min(PANEL_MAX, window.innerWidth - 560))
+  return Math.round(Math.min(Math.max(value, PANEL_MIN), ceiling))
+}
+
+function readPanelWidth(): number {
+  try {
+    const saved = Number(window.localStorage.getItem(PANEL_STORE_KEY))
+    if (Number.isFinite(saved) && saved > 0) return clampPanelWidth(saved)
+  } catch {
+    /* 隐私模式下读不到存储，用默认值 */
+  }
+  return clampPanelWidth(PANEL_DEFAULT)
+}
+
+const panelWidth = ref(readPanelWidth())
+const resizingPanel = ref(false)
+let resizeStartX = 0
+let resizeStartWidth = 0
+
+function persistPanelWidth() {
+  try {
+    window.localStorage.setItem(PANEL_STORE_KEY, String(panelWidth.value))
+  } catch {
+    /* 存不上就算了，不影响本次使用 */
+  }
+}
+
+function startPanelResize(event: PointerEvent) {
+  if (event.button !== 0) return
+  resizingPanel.value = true
+  resizeStartX = event.clientX
+  resizeStartWidth = panelWidth.value
+  document.body.classList.add('panel-resizing')
+  window.addEventListener('pointermove', onPanelResize)
+  window.addEventListener('pointerup', stopPanelResize)
+  window.addEventListener('pointercancel', stopPanelResize)
+}
+
+function onPanelResize(event: PointerEvent) {
+  if (!resizingPanel.value) return
+  panelWidth.value = clampPanelWidth(resizeStartWidth - (event.clientX - resizeStartX))
+}
+
+function stopPanelResize() {
+  if (!resizingPanel.value) return
+  resizingPanel.value = false
+  document.body.classList.remove('panel-resizing')
+  window.removeEventListener('pointermove', onPanelResize)
+  window.removeEventListener('pointerup', stopPanelResize)
+  window.removeEventListener('pointercancel', stopPanelResize)
+  persistPanelWidth()
+}
+
+/** 双击分隔条复位默认宽度。 */
+function resetPanelWidth() {
+  panelWidth.value = clampPanelWidth(PANEL_DEFAULT)
+  persistPanelWidth()
+}
+
+/** 分隔条聚焦时用左右方向键微调。 */
+function nudgePanelWidth(delta: number) {
+  panelWidth.value = clampPanelWidth(panelWidth.value + delta)
+  persistPanelWidth()
+}
+
+function onWindowResize() {
+  panelWidth.value = clampPanelWidth(panelWidth.value)
+}
+
 let source: EventSource | null = null
 let pollTimer: number | undefined
 let refreshTimer: number | undefined
@@ -580,6 +658,7 @@ watch(
 )
 
 onMounted(async () => {
+  window.addEventListener('resize', onWindowResize)
   await Promise.all([loadTasks(), loadWorkspaces()])
   const first = tasks.value.find((task) => task.status !== 'delivered') ?? tasks.value[0]
   if (first) await selectTask(first.id)
@@ -589,11 +668,20 @@ onUnmounted(() => {
   closeStream()
   window.clearInterval(pollTimer)
   window.clearTimeout(refreshTimer)
+  window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('pointermove', onPanelResize)
+  window.removeEventListener('pointerup', stopPanelResize)
+  window.removeEventListener('pointercancel', stopPanelResize)
+  document.body.classList.remove('panel-resizing')
 })
 </script>
 
 <template>
-  <div class="layout">
+  <div
+    class="layout"
+    :class="{ 'panel-hidden': !panelVisible }"
+    :style="{ '--panel-width': `${panelWidth}px` }"
+  >
     <SessionSidebar
       :workspaces="workspaces"
       :tasks="tasks"
@@ -694,6 +782,7 @@ onUnmounted(() => {
         :pending-message="pendingForCurrent"
         :sending="sendingHere"
         :queued="queuedForCurrent"
+        :project-root="currentWorkspacePath"
         @send="sendMessage"
         @open-file="openFile"
         @retry="retryLastChat"
@@ -702,6 +791,21 @@ onUnmounted(() => {
       >
       </ChatPanel>
     </main>
+
+    <div
+      v-if="panelVisible"
+      class="panel-resizer"
+      :class="{ dragging: resizingPanel }"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖动调整右侧面板宽度"
+      tabindex="0"
+      title="拖动调整右侧面板宽度，双击复位"
+      @pointerdown="startPanelResize"
+      @dblclick="resetPanelWidth"
+      @keydown.left.prevent="nudgePanelWidth(24)"
+      @keydown.right.prevent="nudgePanelWidth(-24)"
+    ></div>
 
     <RightPanel
       v-if="panelVisible && current"

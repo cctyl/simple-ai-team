@@ -137,6 +137,9 @@ impl JobState {
 pub struct Artifacts {
     #[serde(default)]
     pub input_requirement: Option<String>,
+    /// 本次派工单（`assign/ASSIGN.md`）：PM 写给开发的任务书。
+    #[serde(default)]
+    pub assignment: Option<String>,
     #[serde(default)]
     pub requirement_doc: Option<String>,
     #[serde(default)]

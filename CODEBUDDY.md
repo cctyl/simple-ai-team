@@ -101,10 +101,13 @@ Body:   {"goal":"<任务书：目标/范围/不做/验收>","reason":"...","fres
 
 ### 前端（web/src）
 
-- 三栏：`SessionSidebar` + `ChatPanel` + `RightPanel`。
+- 三栏：`SessionSidebar` + `ChatPanel` + `RightPanel`；右栏宽度可拖动（`.panel-resizer`，
+  宽度存 `localStorage` 的 `ai-team.panel-width`，双击复位）。
 - `StatusBar.vue` 只有一行文字（状态 + 执行者 + 用时 + 错误）。
 - 没有 `ActionBar`，聊天里没有动作卡/变更卡；所有推进靠打字。
 - `RightPanel` 顶部有唯一的「暂停 / 继续」控件。
+- 「产物 / 项目」两个页签的列表都走 `FileTree.vue`：扁平路径拆成目录树，
+  目录可折叠，列表只显示文件名、完整路径放 `title`。
 - `api.ts` 是全部 HTTP 的类型化客户端，`Task` 只保留 `job`、`pausedFrom` 等字段。
 
 ## 修改代码时的注意点

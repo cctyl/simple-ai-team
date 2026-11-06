@@ -261,6 +261,7 @@ export const api = {
   /** 图片字节地址，直接给 `<img src>` 用（`request()` 会补 `/api`，这里自己带上）。 */
   codeRawUrl: (id: string, path: string) =>
     `/api/tasks/${id}/code/raw?path=${encodeURIComponent(path)}`,
+
   /** 项目目录里的 git 改动（只读）。 */
   gitChanges: (id: string) => request<GitChanges>(`/tasks/${id}/git`),
   gitDiff: (id: string, path: string) =>

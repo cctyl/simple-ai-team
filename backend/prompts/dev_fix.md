@@ -13,7 +13,8 @@
 # 输入
 
 - 检查报告（必读）：`{{REVIEW_FILE}}`
-- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`（可能不存在；不存在就按检查报告和用户原话修）
+- 本次任务书（背景）：`{{ASSIGN_FILE}}`（与检查报告冲突时以检查报告为准）
+- 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`（可能不存在；不存在就按检查报告和任务书修）
 - 现有代码：`{{WORK_DIR}}`
 - 你上一版的报告：`{{TASK_DIR}}/report/REPORT.md`
 

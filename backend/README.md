@@ -53,8 +53,9 @@ npm run dev        # 8788，/api 代理到 8787
 2. 和 PM 聊需求。PM 只读回答、可以改文档，不改源码。
 3. PM 判断：
    - 文档/README/CHANGELOG/文案类 → 自己动手；
-   - 需要改代码 → 调 `POST /control/dev` 派发。
-4. 框架收到 202 后登记意图，等 PM 退出再后台执行「文档 → 开发 → 检查」。
+   - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
+4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 退出再后台执行「开发 → 检查」。
+   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。
 5. 检查 PASS 自动交付；FAIL 打回开发，超过 5 次进 `Paused`。
 
 ## 5. 控制接口（PM 用 curl 调用）
@@ -64,12 +65,16 @@ npm run dev        # 8788，/api 代理到 8787
 | 方法 | 路径 | 行为 |
 |---|---|---|
 | GET | `/status` | 查询运行态（idle/running/paused/delivered） |
-| POST | `/dev` | 派发开发；运行中返回 409「正在运行中，请先停止开发」 |
+| POST | `/dev` | 派发开发，`goal` 是任务书正文；运行中 409，`goal` 不足 20 字 400 |
+| POST | `/plan` | 只写三份文档，写完停下等审核；`goal` 作为本次范围写进提示词 |
+| POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
 | POST | `/pause` | 停掉当前任务 |
 | POST | `/resume` | 从暂停处继续 |
 | POST | `/commit` | 受控 git 提交 |
 
-接口**一律立即返回**，长任务在后台执行，进度走 SSE。
+接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev`、`/plan`、`/prototype`
+的 **202 只代表“已受理/已排队”**，真正执行在本轮聊天结束、PM 退出之后；PM 收到 202
+只能说“已开始/已排队”，不能宣布“已生成/已完成”，完成以框架事件或文件为准。
 
 另有一个**用户按钮接口**（不由 PM 调用）：`POST /api/tasks/{id}/context`。
 让 PM 通读项目目录，在项目根写出 `AGENTS.md`（概览、命令、目录结构、入口、主要流程、
@@ -80,7 +85,8 @@ npm run dev        # 8788，/api 代理到 8787
 
 ```
 <项目目录>/.ai-team/task-N-<时间戳>/
-├── input/REQUIREMENT.md      框架从聊天汇总
+├── assign/ASSIGN.md          本次任务书（PM 写，开发只按它干活）；旧的归档为 ASSIGN-00N.md
+├── input/REQUIREMENT.md      框架从聊天汇总（背景与追溯）
 ├── docs/                     REQUIREMENT / ACCEPTANCE / HANDOFF / CHANGELOG / archive
 ├── report/                   REPORT / REVIEW-<n> / DELIVERY
 ├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、scheduler.log
@@ -90,6 +96,13 @@ npm run dev        # 8788，/api 代理到 8787
 ```
 
 旧会话的 `docs/iterations/REQ-xxx/` 会自动读取最新的那一份，不需要搬迁。
+
+原型**不在**会话目录：新会话写到项目里的 `docs/prototype/`（用户直接能看到）；
+旧会话仍回退读 `.ai-team/task-*/prototype/`。原型完成后，聊天事件附带 HTML 文件名按钮，
+按钮指向 `GET /api/file/<项目绝对路径>`（例如
+`/api/file/F:/Project/simple-backup/docs/prototype/index.html`），**地址里不含会话 ID**；
+后端校验该路径落在某个已登记项目内，再直接返回文件并带上正确 MIME，HTML 里的相对 CSS/JS 也能加载。
+旧事件里的相对路径（`/api/file/docs/prototype/...`）仍兼容，按最近打开的项目查找。
 
 ## 7. 配置
 

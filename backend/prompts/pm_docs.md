@@ -15,6 +15,10 @@
 - 用户原始需求：`{{TASK_DIR}}/input/REQUIREMENT.md`
 - 如果项目目录里已有代码或说明（README、package.json 等），可以先读一遍，让交接说明贴合真实项目。
 
+# 本次范围（PM 在派发时写下的）
+
+{{GOAL}}
+
 # 必须产出三份文档（简体中文，全部落在 `{{DOCS_DIR}}/` 目录）
 
 ## 1. `{{DOCS_DIR}}/REQUIREMENT.md` —— 需求文档

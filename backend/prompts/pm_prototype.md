@@ -17,6 +17,10 @@
 - 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
 - 交接说明：`{{DOCS_DIR}}/HANDOFF.md`
 
+# 本次范围（PM 在派发时写下的）
+
+{{GOAL}}
+
 # 必须产出原型（全部落在 `{{PROTOTYPE_DIR}}/` 目录）
 
 把本期要做的关键页面/界面/交互用**静态 HTML** 画出来，供用户审核：
