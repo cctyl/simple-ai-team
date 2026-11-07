@@ -1,0 +1,615 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { api, type AgentPatch, type CliKind, type ModelInfo, type Task } from '../api'
+import ModelCombobox from './ModelCombobox.vue'
+
+// 会话级的「模型 / agent」切换入口，挂在聊天输入框旁边。
+// 模型随时可改；agent（CLI 类型）只在会话还没开始聊天时可改——CLI 的会话记录
+// 存在各自程序里，换 CLI 就续不上原来的对话。
+const props = defineProps<{
+  task: Task | null
+  /** 执行中 / 回复中：正在跑的进程改不了模型，等这轮结束再来。 */
+  busy?: boolean
+}>()
+
+const emit = defineEmits<{
+  saved: [task: Task]
+  /** 打开面板时取到的最新快照，交给上层静默刷新。 */
+  refreshed: [task: Task]
+}>()
+
+const CLIS: Array<{ value: CliKind; label: string }> = [
+  { value: 'pi', label: 'Pi' },
+  { value: 'codebuddy', label: 'CodeBuddy' },
+]
+
+/** 与设置面板共用同一份模型列表缓存，避免重复执行 CLI 命令。 */
+const STORAGE_KEY = 'ai-team-model-lists'
+
+const rootEl = ref<HTMLDivElement | null>(null)
+const popEl = ref<HTMLDivElement | null>(null)
+const open = ref(false)
+const popStyle = ref<Record<string, string>>({})
+const error = ref('')
+const saving = ref(false)
+
+const pmCli = ref<CliKind>('pi')
+const devCli = ref<CliKind>('codebuddy')
+const pmModel = ref('')
+const devModel = ref('')
+
+const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [] })
+const refreshing = reactive<Record<CliKind, boolean>>({ pi: false, codebuddy: false })
+
+/** 页面上可能还留着旧版本的 task 快照（字段缺失），缺字段时退回状态判断，别误报「还没开始聊天」。 */
+const locked = computed(() => {
+  const task = props.task
+  if (!task) return false
+  if (typeof task.agentsLocked === 'boolean') return task.agentsLocked
+  return task.status !== 'chatting'
+})
+const disabled = computed(
+  () => !props.task || Boolean(props.busy) || Boolean(props.task?.busy),
+)
+
+function roleCli(value: CliKind | undefined, role: 'pm' | 'dev'): CliKind {
+  if (value === 'pi' || value === 'codebuddy') return value
+  return role === 'pm' ? 'pi' : 'codebuddy'
+}
+
+function roleModel(value: string | undefined): string {
+  return value ?? ''
+}
+
+function shortModel(model?: string | null): string {
+  const text = (model ?? '').trim()
+  if (!text) return '默认模型'
+  return text
+}
+
+const pmLabel = computed(() => shortModel(props.task?.pmModel))
+const devLabel = computed(() => shortModel(props.task?.devModel))
+
+function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt?: string }>> {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
+  } catch {
+    return {}
+  }
+}
+
+function loadStored() {
+  const stored = readStored()
+  for (const cli of ['pi', 'codebuddy'] as CliKind[]) {
+    const entry = stored[cli]
+    if (entry?.list?.length) modelLists[cli] = entry.list
+  }
+}
+
+function persist(cli: CliKind) {
+  const stored = readStored()
+  stored[cli] = {
+    list: modelLists[cli],
+    fetchedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+  }
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
+  } catch {
+    /* 隐私模式下存不了，本次会话内仍可用 */
+  }
+}
+
+async function refreshModels(cli: CliKind) {
+  if (refreshing[cli]) return
+  refreshing[cli] = true
+  error.value = ''
+  try {
+    // refresh=true：跳过服务端 10 分钟缓存，真正重新执行 CLI 命令
+    modelLists[cli] = await api.listModels(cli, true)
+    persist(cli)
+  } catch (err) {
+    error.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入）`
+  } finally {
+    refreshing[cli] = false
+  }
+}
+
+function positionPop() {
+  const trigger = rootEl.value?.querySelector('.agents-trigger')
+  if (!trigger) return
+  const rect = trigger.getBoundingClientRect()
+  const width = Math.min(348, window.innerWidth - 16)
+  const estimate = 316
+  const spaceBelow = window.innerHeight - rect.bottom
+  const openUp = spaceBelow < estimate + 8 && rect.top > spaceBelow
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+  popStyle.value = {
+    width: `${width}px`,
+    left: `${left}px`,
+    ...(openUp
+      ? { bottom: `${Math.round(window.innerHeight - rect.top + 6)}px` }
+      : { top: `${Math.round(rect.bottom + 6)}px` }),
+  }
+}
+
+function applyTask(task: Task) {
+  pmCli.value = roleCli(task.pmCli, 'pm')
+  devCli.value = roleCli(task.devCli, 'dev')
+  pmModel.value = roleModel(task.pmModel)
+  devModel.value = roleModel(task.devModel)
+}
+
+function syncFromTask() {
+  const task = props.task
+  if (task) applyTask(task)
+}
+
+async function toggle() {
+  if (open.value) {
+    open.value = false
+    return
+  }
+  const task = props.task
+  if (disabled.value || !task) return
+  syncFromTask()
+  error.value = ''
+  positionPop()
+  open.value = true
+
+  // 页面上的快照可能落后（后端刚升级、别处改过设置），打开时对一次最新值。
+  const fresh = await api.getTask(task.id).catch(() => null)
+  if (!fresh || !open.value || props.task?.id !== fresh.id) return
+  emit('refreshed', fresh)
+  // props 要等父组件重渲染才更新，这里直接用返回值填，避免闪一下旧值。
+  applyTask(fresh)
+}
+
+function close() {
+  open.value = false
+  error.value = ''
+}
+
+/** 只提交真正改动过的字段：没动过的模型不能被写成会话覆盖值，否则会脱离设置默认。 */
+function buildPatch(
+  cli: CliKind,
+  model: string,
+  currentCli: CliKind,
+  currentModel: string,
+): AgentPatch | null {
+  const patch: AgentPatch = {}
+  if (cli !== currentCli) patch.cli = cli
+  if (model.trim() !== currentModel) patch.model = model.trim()
+  return Object.keys(patch).length ? patch : null
+}
+
+async function save() {
+  const task = props.task
+  if (!task || saving.value) return
+  const pm = buildPatch(
+    pmCli.value,
+    pmModel.value,
+    roleCli(task.pmCli, 'pm'),
+    roleModel(task.pmModel),
+  )
+  const dev = buildPatch(
+    devCli.value,
+    devModel.value,
+    roleCli(task.devCli, 'dev'),
+    roleModel(task.devModel),
+  )
+  if (!pm && !dev) {
+    open.value = false
+    return
+  }
+  saving.value = true
+  error.value = ''
+  try {
+    const updated = await api.updateTaskAgents(task.id, {
+      ...(pm ? { pm } : {}),
+      ...(dev ? { dev } : {}),
+    })
+    emit('saved', updated)
+    open.value = false
+  } catch (err) {
+    error.value = (err as Error).message
+  } finally {
+    saving.value = false
+  }
+}
+
+function onDocClick(event: MouseEvent) {
+  const target = event.target as Node
+  if (rootEl.value?.contains(target) || popEl.value?.contains(target)) return
+  // 模型下拉列表 Teleport 在 body 上，不在 popEl 内；点它是在选模型，不能当成点外部。
+  if (target instanceof Element && target.closest('.combo-list')) return
+  open.value = false
+}
+
+function onReposition() {
+  if (open.value) positionPop()
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && open.value) {
+    event.stopPropagation()
+    close()
+  }
+}
+
+// 切到别的会话时把弹层收起来，避免显示上一个会话的配置。
+watch(
+  () => props.task?.id,
+  () => {
+    open.value = false
+    error.value = ''
+  },
+)
+
+onMounted(() => {
+  loadStored()
+  document.addEventListener('mousedown', onDocClick)
+  window.addEventListener('resize', onReposition)
+  window.addEventListener('scroll', onReposition, true)
+  window.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocClick)
+  window.removeEventListener('resize', onReposition)
+  window.removeEventListener('scroll', onReposition, true)
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <div ref="rootEl" class="agents">
+    <button
+      type="button"
+      class="agents-trigger"
+      :class="{ open }"
+      :disabled="disabled"
+      :title="
+        disabled
+          ? '执行中不能切换模型，等这一轮结束'
+          : '切换本会话 PM / 开发使用的模型与 agent'
+      "
+      @click="toggle"
+    >
+      <span class="agents-rows">
+        <span class="agents-row">
+          <span class="role-dot pm">PM</span>
+          <span class="model-name">{{ pmLabel }}</span>
+        </span>
+        <span class="agents-row">
+          <span class="role-dot dev">开</span>
+          <span class="model-name">{{ devLabel }}</span>
+        </span>
+      </span>
+      <svg viewBox="0 0 24 24" class="chev"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+
+    <Teleport to="body">
+      <div v-if="open" ref="popEl" class="agents-pop" :style="popStyle">
+        <header class="agents-head">
+          <b>本会话的模型</b>
+          <span class="agents-sub">只影响这个会话，设置里的值是新建会话的默认值</span>
+        </header>
+
+        <p v-if="locked" class="agents-lock">
+          会话已经跑过：agent 已锁定（换 CLI 会读不到原来的对话），模型仍可随时更换。
+        </p>
+        <p v-else class="agents-unlock">
+          这个会话还没有任何记录，可以连同 agent 一起换；只要跑过一次（聊过、生成过文档或原型），
+          就只剩模型能改。
+        </p>
+
+        <section class="agent-block">
+          <div class="agent-head">
+            <span class="role-dot pm">PM</span>
+            <span class="agent-role">项目经理（与你对话、写文档、做检查）</span>
+          </div>
+          <div class="cli-switch" :class="{ locked }">
+            <button
+              v-for="option in CLIS"
+              :key="option.value"
+              type="button"
+              class="cli-opt"
+              :class="{ on: pmCli === option.value }"
+              :disabled="locked || saving"
+              @click="pmCli = option.value"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <ModelCombobox
+            v-model="pmModel"
+            :options="modelLists[pmCli]"
+            :loading="refreshing[pmCli]"
+            placeholder="留空使用 CLI 默认模型"
+            @refresh="refreshModels(pmCli)"
+          />
+        </section>
+
+        <section class="agent-block">
+          <div class="agent-head">
+            <span class="role-dot dev">开发</span>
+            <span class="agent-role">开发（在项目目录里写代码）</span>
+          </div>
+          <div class="cli-switch" :class="{ locked }">
+            <button
+              v-for="option in CLIS"
+              :key="option.value"
+              type="button"
+              class="cli-opt"
+              :class="{ on: devCli === option.value }"
+              :disabled="locked || saving"
+              @click="devCli = option.value"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <ModelCombobox
+            v-model="devModel"
+            :options="modelLists[devCli]"
+            :loading="refreshing[devCli]"
+            placeholder="留空使用 CLI 默认模型"
+            @refresh="refreshModels(devCli)"
+          />
+        </section>
+
+        <p v-if="error" class="agents-error">{{ error }}</p>
+
+        <footer class="agents-foot">
+          <button type="button" class="agents-btn ghost" :disabled="saving" @click="close">
+            取消
+          </button>
+          <button type="button" class="agents-btn primary" :disabled="saving" @click="save">
+            {{ saving ? '保存中…' : '应用' }}
+          </button>
+        </footer>
+      </div>
+    </Teleport>
+  </div>
+</template>
+
+<style scoped>
+.agents {
+  display: flex;
+  align-items: center;
+}
+
+.agents-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(320px, 52vw);
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--muted-fg);
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.agents-trigger:hover:not(:disabled),
+.agents-trigger.open {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+.agents-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.role-dot {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  height: 15px;
+  min-width: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.role-dot.pm {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.role-dot.dev {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.agents-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agents-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.model-name {
+  min-width: 0;
+  max-width: 260px;
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+
+.chev {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.7;
+}
+
+.agents-pop {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+  animation: agents-in 0.12s ease;
+}
+
+@keyframes agents-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.agents-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agents-head b {
+  font-size: 12.5px;
+  color: var(--fg);
+}
+
+.agents-sub {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.agents-lock,
+.agents-unlock {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.agents-lock {
+  background: #fff7ed;
+  color: #b45309;
+}
+
+.agents-unlock {
+  background: #ecfdf5;
+  color: #15803d;
+}
+
+.agent-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-role {
+  font-size: 10.5px;
+  color: var(--muted-fg);
+}
+
+.cli-switch {
+  display: flex;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-soft);
+}
+
+.cli-opt {
+  flex: 1;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cli-opt.on {
+  background: var(--card);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+  color: var(--fg);
+}
+
+.cli-switch.locked {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cli-opt:disabled {
+  cursor: not-allowed;
+  opacity: 0.75;
+}
+
+.agents-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.agents-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.agents-btn {
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.agents-btn.ghost {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-fg);
+}
+
+.agents-btn.primary {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.agents-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+</style>

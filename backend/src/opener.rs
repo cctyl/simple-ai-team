@@ -28,7 +28,6 @@ impl OpenTarget {
             _ => None,
         }
     }
-
 }
 
 /// 用指定程序打开目录；进程后台拉起，不等它退出。
@@ -38,8 +37,6 @@ pub fn open_path(dir: &Path, target: OpenTarget) -> Result<()> {
     }
     platform_open(dir, target)
 }
-
-
 
 /// 注册表里存的是正斜杠路径（`D:/project/x`），explorer / cmd 只认反斜杠，
 /// 传正斜杠时资源管理器会静默回落到「文档」目录。
@@ -191,5 +188,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&missing);
         assert!(open_path(&missing, OpenTarget::Explorer).is_err());
     }
-
 }

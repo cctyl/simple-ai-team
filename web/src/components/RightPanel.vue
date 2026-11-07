@@ -143,16 +143,19 @@ const agents = computed<AgentRow[]>(() => {
   const task = props.task
   const actor = task?.actor ?? ''
   const busy = Boolean(task?.busy)
+  // 聊天回复不登记 job、不置 busy，只靠 chatRunning 暴露；不算进去就会出现
+  // "聊天里 PM 正在思考、面板却显示空闲"。
+  const chatRunning = Boolean(task?.chatRunning)
   // 以 job.agent 为准：只靠 actor 文案会出现"PM 正在写文档、面板却显示空闲"。
   const jobAgent = task?.job?.agent
-  const pmActive = busy && (jobAgent ? jobAgent === 'pm' : /pm/i.test(actor))
+  const pmActive = (busy && (jobAgent ? jobAgent === 'pm' : /pm/i.test(actor))) || (!busy && chatRunning)
   const devActive = busy && (jobAgent ? jobAgent === 'dev' : /dev|开发/i.test(actor))
   return [
     {
       key: 'pm',
       name: 'PM · 需求与复审',
       active: pmActive,
-      note: pmActive ? '正在执行' : '空闲 / 可续聊',
+      note: pmActive ? (chatRunning && !busy ? '正在回复聊天' : '正在执行') : '空闲 / 可续聊',
     },
     {
       key: 'dev',
@@ -204,8 +207,8 @@ const agents = computed<AgentRow[]>(() => {
         <div class="tele-card">
           <p class="tele-title">
             执行者
-            <span class="live" :class="{ on: task.busy }">
-              <i></i>{{ task.busy ? 'LIVE' : 'IDLE' }}
+            <span class="live" :class="{ on: task.busy || task.chatRunning }">
+              <i></i>{{ task.busy || task.chatRunning ? 'LIVE' : 'IDLE' }}
             </span>
           </p>
           <div v-for="agent in agents" :key="agent.key" class="agent-row">

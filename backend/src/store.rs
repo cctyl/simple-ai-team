@@ -293,9 +293,7 @@ mod tests {
         let store = temp_store("workspaces");
         assert!(store.list_workspaces().unwrap().is_empty());
 
-        let first = store
-            .upsert_workspace("D:/projects/app", "app")
-            .unwrap();
+        let first = store.upsert_workspace("D:/projects/app", "app").unwrap();
         assert_eq!(first.id, "ws-1");
         let second = store
             .upsert_workspace("D:/projects/other", "other")
@@ -324,7 +322,9 @@ mod tests {
         assert!(store.remove_workspace("ws-1").unwrap());
         assert!(store.find_workspace("ws-1").unwrap().is_none());
         // 序号只增不减：删掉 ws-1 后新建仍然是 ws-3。
-        let third = store.upsert_workspace("D:/projects/third", "third").unwrap();
+        let third = store
+            .upsert_workspace("D:/projects/third", "third")
+            .unwrap();
         assert_eq!(third.id, "ws-3");
     }
 

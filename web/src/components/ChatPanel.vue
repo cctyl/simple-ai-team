@@ -4,6 +4,7 @@ import type { ActivityEvent, ChatMessage, Task } from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
+import SessionAgents from './SessionAgents.vue'
 
 const props = defineProps<{
   task: Task | null
@@ -25,6 +26,10 @@ const emit = defineEmits<{
   retry: []
   pause: []
   resume: []
+  /** 会话里的模型 / agent 改完了，把最新任务快照交给上层刷新。 */
+  agentsSaved: [task: Task]
+  /** 面板打开时取到的最新快照（静默刷新，不提示）。 */
+  taskRefreshed: [task: Task]
 }>()
 const draft = ref('')
 const scroller = ref<HTMLElement | null>(null)
@@ -108,17 +113,66 @@ interface TraceRow {
   key: string
   time: string
   text: string
-  agent: 'pm' | 'dev'
+  agent: 'pm' | 'dev' | 'frame'
   kind: string
 }
 
+/** 轨迹行只占一行，完整内容在弹窗里看（命令、文件路径常常很长）。 */
+const traceDetail = ref<TraceRow | null>(null)
+const copied = ref(false)
+let copyTimer: number | undefined
+
+const KIND_LABEL: Record<string, string> = {
+  action: '动作',
+  stage: '阶段',
+  info: '信息',
+  warn: '警告',
+  error: '错误',
+  chat: '对话',
+}
+
+function kindLabel(kind: string): string {
+  return KIND_LABEL[kind] ?? kind
+}
+
+function openTrace(row: TraceRow) {
+  traceDetail.value = row
+  copied.value = false
+}
+
+function closeTrace() {
+  traceDetail.value = null
+}
+
+async function copyTrace() {
+  const text = traceDetail.value?.text
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copied.value = true
+    if (copyTimer) window.clearTimeout(copyTimer)
+    copyTimer = window.setTimeout(() => {
+      copied.value = false
+    }, 1500)
+  } catch {
+    // 剪贴板不可用（非 https / 无权限）时保持弹窗内容，允许手动选中复制。
+  }
+}
+
 /**
- * 执行者只看后端 agent 字段：动作事件写英文 id（`pm` / `dev`），其余事件为空（框架发起）。
- * 旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
+ * 执行者只看后端 agent 字段：动作事件写英文 id（`pm` / `dev`）；
+ * 其余事件为空（框架发起，如派工单写入、拉起子进程），显示成中性的「框架」，
+ * 不再兜底归给 PM。旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
  */
-function eventRole(event: { agent?: string | null }): 'pm' | 'dev' {
+function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'frame' {
   const raw = (event.agent ?? '').trim().toLowerCase()
-  return raw === 'dev' || raw === '开发' ? 'dev' : 'pm'
+  if (raw === 'dev' || raw === '开发') return 'dev'
+  if (raw === 'pm') return 'pm'
+  return 'frame'
+}
+
+function agentLabel(agent: TraceRow['agent']): string {
+  return agent === 'dev' ? '开发' : agent === 'pm' ? 'PM' : '框架'
 }
 
 const traceRows = computed<TraceRow[]>(() =>
@@ -140,14 +194,21 @@ const now = ref(Date.now())
 const busySince = ref(Date.now())
 let ticker: number | undefined
 
+function onKeydownEsc(event: KeyboardEvent) {
+  if (event.key === 'Escape' && traceDetail.value) closeTrace()
+}
+
 onMounted(() => {
   ticker = window.setInterval(() => {
     now.value = Date.now()
   }, 1000)
+  window.addEventListener('keydown', onKeydownEsc)
 })
 
 onUnmounted(() => {
   if (ticker) window.clearInterval(ticker)
+  if (copyTimer) window.clearTimeout(copyTimer)
+  window.removeEventListener('keydown', onKeydownEsc)
 })
 
 watch(
@@ -203,6 +264,7 @@ watch(
   () => props.task?.id,
   () => {
     tab.value = 'chat'
+    traceDetail.value = null
     scrollToBottom()
   },
 )
@@ -261,9 +323,15 @@ function onKeydown(event: KeyboardEvent) {
           :key="row.key"
           class="trace-row"
           :class="[row.kind, { fail: row.text.includes('失败') }]"
+          role="button"
+          tabindex="0"
+          :title="`${row.time} · 点击查看这条轨迹的完整内容`"
+          @click="openTrace(row)"
+          @keydown.enter.prevent="openTrace(row)"
+          @keydown.space.prevent="openTrace(row)"
         >
           <span class="trace-time">{{ row.time }}</span>
-          <span class="trace-agent" :class="row.agent">{{ row.agent === 'dev' ? '开发' : 'PM' }}</span>
+          <span class="trace-agent" :class="row.agent">{{ agentLabel(row.agent) }}</span>
           <span class="trace-text">{{ row.text }}</span>
         </div>
       </template>
@@ -411,6 +479,33 @@ function onKeydown(event: KeyboardEvent) {
       </template>
     </div>
 
+    <!-- 轨迹详情：行内只有一行，完整命令 / 路径在这里看，可复制 -->
+    <div v-if="traceDetail" class="trace-modal-mask" @click.self="closeTrace">
+      <section class="trace-modal" role="dialog" aria-modal="true" aria-label="轨迹详情">
+        <header class="trace-modal-head">
+          <div class="trace-modal-title">
+            <span class="trace-modal-kicker">轨迹详情</span>
+            <h3>
+              <span class="trace-agent" :class="traceDetail.agent">
+                {{ agentLabel(traceDetail.agent) }}
+              </span>
+              <span class="tag">{{ kindLabel(traceDetail.kind) }}</span>
+              <span class="trace-modal-time">{{ traceDetail.time }}</span>
+            </h3>
+          </div>
+          <div class="trace-modal-actions">
+            <button type="button" class="btn ghost small" @click="copyTrace">
+              {{ copied ? '已复制' : '复制' }}
+            </button>
+            <button type="button" class="btn ghost small" @click="closeTrace">关闭</button>
+          </div>
+        </header>
+        <div class="trace-modal-body">
+          <pre>{{ traceDetail.text }}</pre>
+        </div>
+      </section>
+    </div>
+
     <div class="composer">
       <p v-if="queueHint" class="composer-lock">
         <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8v.5" /></svg>
@@ -431,6 +526,13 @@ function onKeydown(event: KeyboardEvent) {
           @keydown="onKeydown"
         ></textarea>
         <div class="composer-tools">
+          <!-- 会话级模型切换：PM 与开发各自一份；执行中禁用 -->
+          <SessionAgents
+            :task="task"
+            :busy="busy || sending || Boolean(task?.chatRunning)"
+            @saved="emit('agentsSaved', $event)"
+            @refreshed="emit('taskRefreshed', $event)"
+          />
           <!-- 一个按钮三种状态：执行中=暂停，暂停中=继续，空闲=发送；发送始终可按 Enter -->
           <button
             v-if="canPause"

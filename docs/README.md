@@ -28,6 +28,10 @@
 - [Pi CLI 无头模式与会话恢复](./Pi-CLI-无头模式与会话恢复指南.md)
 - [CodeBuddy CLI 无头模式与会话恢复](./CodeBuddy-CLI-无头模式与会话恢复指南.md)
 
+## 实现方案
+
+- [会话压缩（Compact）实现方案](./会话压缩（Compact）实现方案.md)：通过短命 RPC 进程对 pi 会话执行手动压缩，不改动现有一次性进程主链路。
+
 ## 代码目录说明
 
 - `backend/README.md`：后端命令行、Web 服务、接口和配置。

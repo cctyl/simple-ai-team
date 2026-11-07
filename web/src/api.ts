@@ -77,6 +77,14 @@ export interface Task {
   maxRejectCount: number
   pmSessionId: string
   devSessionId?: string | null
+  /** 会话绑定的 PM / 开发 CLI 类型（建立会话时写死）。 */
+  pmCli: CliKind
+  devCli: CliKind
+  /** 会话实际使用的模型（空串 = 交给 CLI 自选）。 */
+  pmModel: string
+  devModel: string
+  /** true = 已开始聊天，agent 类型锁定，只能改模型。 */
+  agentsLocked: boolean
   /** 所属工作区；旧会话固定为 legacy。 */
   workspaceId: string
   /** 代码所在的目标目录。 */
@@ -144,6 +152,12 @@ export interface AgentSettings {
   cli: CliKind
   model?: string | null
   timeoutMinutes?: number | null
+}
+
+/** 会话内改 agent：`cli` 省略 = 只改模型，`model` 空串 = 交给 CLI 自选。 */
+export interface AgentPatch {
+  cli?: CliKind
+  model?: string
 }
 
 export interface AppConfig {
@@ -234,6 +248,9 @@ export const api = {
   getTask: (id: string) => request<Task>(`/tasks/${id}`),
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  /** 会话内改模型（随时）与 agent 类型（仅会话开始前）。 */
+  updateTaskAgents: (id: string, patch: { pm?: AgentPatch; dev?: AgentPatch }) =>
+    request<Task>(`/tasks/${id}/agents`, { method: 'PUT', body: JSON.stringify(patch) }),
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),

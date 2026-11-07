@@ -200,7 +200,10 @@ onUnmounted(() => {
       <header class="settings-head">
         <div>
           <h3>调度设置</h3>
-          <p>PM 与开发可以使用任意 CLI 组合；保存后对新任务、新阶段生效。</p>
+          <p>
+            这里是默认值：新建会话会自动继承。会话开始后 agent 就固定了（CLI 的会话记录不通用），
+            但模型仍可在聊天输入框旁随时更换。
+          </p>
         </div>
         <button type="button" class="settings-close" aria-label="关闭" @click="emit('close')">
           ×

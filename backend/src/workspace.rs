@@ -66,9 +66,7 @@ pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
                 stack.push(path);
             } else if meta.is_file() {
                 if map.len() >= SNAPSHOT_LIMIT {
-                    bail!(
-                        "项目目录文件超过 {SNAPSHOT_LIMIT} 个，无法精确统计本次改动，已跳过提交"
-                    );
+                    bail!("项目目录文件超过 {SNAPSHOT_LIMIT} 个，无法精确统计本次改动，已跳过提交");
                 }
                 let rel = path
                     .strip_prefix(root)
@@ -158,7 +156,10 @@ impl WorkspaceScope {
 }
 
 /// 扫描范围：已登记的工作区 + 旧布局根目录（永远在最后）。
-pub fn workspace_scopes(store: &crate::store::SettingsStore, legacy_root: &Path) -> Vec<WorkspaceScope> {
+pub fn workspace_scopes(
+    store: &crate::store::SettingsStore,
+    legacy_root: &Path,
+) -> Vec<WorkspaceScope> {
     let mut scopes = Vec::new();
     if let Ok(records) = store.list_workspaces() {
         for record in records {
@@ -431,8 +432,7 @@ impl TaskWorkspace {
         std::fs::create_dir_all(work_dir)
             .with_context(|| format!("无法创建/访问工作目录：{}", work_dir.display()))?;
         let meta = meta_base(work_dir);
-        std::fs::create_dir_all(&meta)
-            .with_context(|| format!("创建 {} 失败", meta.display()))?;
+        std::fs::create_dir_all(&meta).with_context(|| format!("创建 {} 失败", meta.display()))?;
         ensure_meta_gitignore(&meta)?;
 
         let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -716,9 +716,7 @@ impl TaskWorkspace {
             "{}:{}:{}",
             self.task_id,
             std::process::id(),
-            Local::now()
-                .timestamp_nanos_opt()
-                .unwrap_or_default()
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
         );
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         seed.hash(&mut hasher);
@@ -839,9 +837,9 @@ impl TaskWorkspace {
                 if new_layout {
                     return Some(format!("code:{}", display_path(&path)));
                 }
-                path.strip_prefix(&base).ok().map(|rel| {
-                    rel.to_string_lossy().replace('\\', "/")
-                })
+                path.strip_prefix(&base)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             })
             .collect();
         files.sort_by(|a, b| {
@@ -1154,7 +1152,14 @@ impl TaskWorkspace {
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
         for sub in [
-            "input", "docs", "prototype", "report", "code", "changes", "logs", "assign",
+            "input",
+            "docs",
+            "prototype",
+            "report",
+            "code",
+            "changes",
+            "logs",
+            "assign",
         ] {
             collect_entries(&self.root.join(sub), &self.root, 0, &mut entries);
         }
@@ -1278,7 +1283,11 @@ impl TaskWorkspace {
     }
 
     /// 读取项目目录里的可预览资源（图片 / HTML / CSS / JS），返回（内容, MIME）。
-    pub fn read_code_asset(&self, relative: &str, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
+    pub fn read_code_asset(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, &'static str)> {
         read_asset_at(&self.resolve_in_code(relative)?, max_bytes)
     }
 
@@ -1387,8 +1396,8 @@ pub fn read_asset_in_scopes(
 
     // 绝对路径：必须落在某个已登记项目内，避免变成"读任意文件"的接口。
     if candidate.is_absolute() {
-        let target = std::fs::canonicalize(candidate)
-            .with_context(|| format!("文件不存在：{relative}"))?;
+        let target =
+            std::fs::canonicalize(candidate).with_context(|| format!("文件不存在：{relative}"))?;
         for scope in scopes.iter().filter(|scope| !scope.legacy) {
             let Ok(root) = std::fs::canonicalize(&scope.path) else {
                 continue;
@@ -1421,14 +1430,10 @@ pub fn read_asset_in_scopes(
 fn read_asset_at(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, &'static str)> {
     let mime = asset_mime(path)
         .with_context(|| format!("不支持直接打开的文件类型：{}", path.display()))?;
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
     if meta.len() > max_bytes {
-        bail!(
-            "文件过大：{} 字节，超过 {} 字节上限",
-            meta.len(),
-            max_bytes
-        );
+        bail!("文件过大：{} 字节，超过 {} 字节上限", meta.len(), max_bytes);
     }
     let bytes = std::fs::read(path).with_context(|| format!("读取文件失败：{}", path.display()))?;
     Ok((bytes, mime))
@@ -1444,10 +1449,10 @@ fn resolve_under(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         bail!("非法的文件路径：{relative}");
     }
-    let base = std::fs::canonicalize(root)
-        .with_context(|| format!("目录不存在：{}", root.display()))?;
-    let target = std::fs::canonicalize(base.join(rel))
-        .with_context(|| format!("文件不存在：{relative}"))?;
+    let base =
+        std::fs::canonicalize(root).with_context(|| format!("目录不存在：{}", root.display()))?;
+    let target =
+        std::fs::canonicalize(base.join(rel)).with_context(|| format!("文件不存在：{relative}"))?;
     if !target.starts_with(&base) {
         bail!("非法的文件路径：{relative}");
     }
@@ -1640,7 +1645,9 @@ fn collect_files(
             if summary.sample.len() < 12 {
                 // 相对代码目录展示，嵌套文件才不会只剩文件名。
                 if let Ok(rel) = path.strip_prefix(root) {
-                    summary.sample.push(rel.display().to_string().replace('\\', "/"));
+                    summary
+                        .sample
+                        .push(rel.display().to_string().replace('\\', "/"));
                 }
             }
         }
@@ -1793,7 +1800,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
 
-        assert!(ws.archive_assign().unwrap().is_none(), "没有旧派工单时不应归档");
+        assert!(
+            ws.archive_assign().unwrap().is_none(),
+            "没有旧派工单时不应归档"
+        );
         ws.write_assign("task-1", "标题", "目标：改按钮", "小改动")
             .unwrap();
         assert!(ws.assign_path().is_file());
@@ -1814,8 +1824,7 @@ mod tests {
 
     #[test]
     fn prototype_validation_requires_non_empty_html() {
-        let base =
-            std::env::temp_dir().join(format!("ai-team-proto-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("ai-team-proto-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
         // 没有原型目录时不通过。
@@ -1942,7 +1951,12 @@ mod tests {
         let report = ws.validate_agents_md();
         assert!(!report.ok);
         assert!(report.missing_sections.iter().any(|item| item == "入口"));
-        assert!(report.missing_sections.iter().any(|item| item == "主要流程"));
+        assert!(
+            report
+                .missing_sections
+                .iter()
+                .any(|item| item == "主要流程")
+        );
 
         // 章节齐全且体量达标：通过。
         let body = "# AGENTS.md\n\n## 1. 概览\n\n一个给测试用的项目，用来验证说明书的校验规则。\n\n\
@@ -2059,7 +2073,10 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect();
-        assert_eq!(names, vec!["docs/a.md".to_string(), "docs/b.md".to_string()]);
+        assert_eq!(
+            names,
+            vec!["docs/a.md".to_string(), "docs/b.md".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2268,8 +2285,7 @@ mod tests {
         std::fs::create_dir_all(project.join("src")).unwrap();
         std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
 
-        let ws =
-            TaskWorkspace::create_in(&project, 2, Some("ws-2"), Some("改造项目")).unwrap();
+        let ws = TaskWorkspace::create_in(&project, 2, Some("ws-2"), Some("改造项目")).unwrap();
         assert!(ws.task_id.starts_with("task-2-"));
         assert_eq!(ws.root, project.join(META_DIR).join(&ws.task_id));
         assert_eq!(ws.code_dir(), project);

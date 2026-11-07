@@ -9,7 +9,8 @@
 use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
 use crate::chat::{self, ChatMessage};
 use crate::config::{
-    CliKind, DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig,
+    AgentConfig, CliKind, DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig,
+    Role,
 };
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict, has_marker};
@@ -76,6 +77,12 @@ impl Runner {
         let mut state = TaskState::new(&ws.task_id, title, cfg.config.max_reject_count);
         let work_dir = ws.work_dir.as_deref().map(crate::workspace::display_path);
         state.set_workspace(ws.workspace_id.as_deref(), work_dir.as_deref());
+        // 新建会话就把 agent 类型钉死：CLI 的会话记录只存在于各自程序里，
+        // 开聊之后再换 CLI 会续不上记忆。
+        state.bind_agents(
+            cfg.config.pm.cli_kind(CliKind::Pi),
+            cfg.config.dev.cli_kind(CliKind::Codebuddy),
+        );
         state.control_token = ws.ensure_control_token()?;
         state.transition(StageStatus::Chatting, "创建会话");
         state.save(&ws.state_path())?;
@@ -187,15 +194,46 @@ impl Runner {
         self.save()
     }
 
+    /// 会话实际使用的 agent 配置：CLI 类型以建立会话时的绑定为准，
+    /// 模型以会话级覆盖为准，都没有时回落到设置面板的默认值。
+    fn agent_cfg(&self, role: Role) -> AgentConfig {
+        let base = match role {
+            Role::Pm => &self.cfg.config.pm,
+            Role::Dev => &self.cfg.config.dev,
+        };
+        let mut cfg = base.clone();
+        let fallback = role.default_cli();
+        let bound = match role {
+            Role::Pm => self.state.pm_cli,
+            Role::Dev => self.state.dev_cli,
+        };
+        let cli = bound.unwrap_or_else(|| base.cli_kind(fallback));
+        // 绑定的 CLI 与配置里的命令不是同一个程序时丢掉命令，让自动探测接管，
+        // 否则会把 pi 的参数喂给 codebuddy（反之亦然）。
+        if cfg.cli_kind(fallback) != cli {
+            cfg.command = None;
+        }
+        cfg.cli = Some(cli);
+        let model = match role {
+            Role::Pm => &self.state.pm_model,
+            Role::Dev => &self.state.dev_model,
+        };
+        if let Some(model) = model {
+            cfg.model = Some(model.clone()).filter(|m| !m.trim().is_empty());
+        }
+        cfg
+    }
+
     fn pm_cli(&self) -> CliKind {
-        self.cfg.config.pm.cli_kind(CliKind::Pi)
+        self.agent_cfg(Role::Pm).cli_kind(CliKind::Pi)
     }
 
     fn dev_cli(&self) -> CliKind {
-        self.cfg.config.dev.cli_kind(CliKind::Codebuddy)
+        self.agent_cfg(Role::Dev).cli_kind(CliKind::Codebuddy)
     }
 
     fn pm_plan(&self, cli: CliKind) -> Result<AgentCommandPlan> {
+        let cfg = self.agent_cfg(Role::Pm);
         let session = match cli {
             CliKind::Pi => Session::Resume(self.state.pm_session_id.as_str()),
             CliKind::Codebuddy => {
@@ -207,8 +245,8 @@ impl Runner {
             }
         };
         match cli {
-            CliKind::Pi => agent::pi::plan(&self.cfg.config.pm, &session),
-            CliKind::Codebuddy => agent::codebuddy::plan(&self.cfg.config.pm, &session),
+            CliKind::Pi => agent::pi::plan(&cfg, &session),
+            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
         }
     }
 
@@ -229,9 +267,7 @@ impl Runner {
             cwd: self.ws.root.clone(),
             log_dir: self.ws.logs_dir(),
             timeout_minutes: self
-                .cfg
-                .config
-                .pm
+                .agent_cfg(Role::Pm)
                 .timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES),
         };
         let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
@@ -249,8 +285,9 @@ impl Runner {
 
     fn dev_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
         let cli = self.dev_cli();
+        let cfg = self.agent_cfg(Role::Dev);
         match cli {
-            CliKind::Codebuddy => agent::codebuddy::plan(&self.cfg.config.dev, &session),
+            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
             CliKind::Pi => {
                 let id = match &session {
                     Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
@@ -264,7 +301,7 @@ impl Runner {
                         }
                     },
                 };
-                agent::pi::plan(&self.cfg.config.dev, &Session::Resume(&id))
+                agent::pi::plan(&cfg, &Session::Resume(&id))
             }
         }
     }
@@ -286,9 +323,7 @@ impl Runner {
             cwd: self.ws.code_dir(),
             log_dir: self.ws.logs_dir(),
             timeout_minutes: self
-                .cfg
-                .config
-                .dev
+                .agent_cfg(Role::Dev)
                 .timeout_minutes(DEFAULT_DEV_TIMEOUT_MINUTES),
         };
         agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await
@@ -569,7 +604,8 @@ impl Runner {
             self.reporter.warn(err);
         }
         if !has_marker(&result.final_text, "PROTOTYPE: DONE") {
-            self.reporter.warn("PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）");
+            self.reporter
+                .warn("PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）");
         }
         if !self.ws.validate_prototype() {
             self.state.end_job();
@@ -581,10 +617,8 @@ impl Runner {
         }
         self.state.end_job();
         self.save()?;
-        self.reporter.info(&format!(
-            "原型已产出：{}",
-            self.ws.prototype_display()
-        ));
+        self.reporter
+            .info(&format!("原型已产出：{}", self.ws.prototype_display()));
         Ok(true)
     }
 
@@ -645,7 +679,9 @@ impl Runner {
         // 已有说明书时要求增量合并，避免把人工写的结论冲掉。
         let target = self.ws.agents_md_path();
         let existing_rule = if crate::workspace::file_is_non_empty(&target, 1) {
-            let bytes = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+            let bytes = std::fs::metadata(&target)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             format!(
                 "# 已有文件\n\n`AGENTS.md` 已存在（{bytes} 字节）。**先完整读一遍**，保留里面人工撰写的内容和仍然正确的结论，只更新过期、缺失的部分；不要推倒重写，不确定的段落原样保留。\n"
             )
@@ -675,7 +711,10 @@ impl Runner {
                 prompt.push_str(RESUME_NOTE);
             }
 
-            let result = match self.run_pm(&format!("context-{}", attempt + 1), prompt).await {
+            let result = match self
+                .run_pm(&format!("context-{}", attempt + 1), prompt)
+                .await
+            {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
@@ -755,10 +794,7 @@ impl Runner {
         };
         // 派过几次活就用第几份日志，别让第二轮的提示词覆盖第一轮。
         let round = self.ws.assign_round().max(1);
-        let result = match self
-            .run_dev(&format!("dev-{round}"), prompt, session)
-            .await
-        {
+        let result = match self.run_dev(&format!("dev-{round}"), prompt, session).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -768,8 +804,7 @@ impl Runner {
         };
         if let Some(id) = &result.session_id {
             self.state.set_dev_session(Some(id.clone()));
-            self.reporter
-                .info(&format!("开发会话 ID 已记录：{id}"));
+            self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
         }
         if result.cancelled {
             self.manual_pause("")?;
@@ -1098,7 +1133,8 @@ impl Runner {
             .as_deref()
             .filter(|text| !text.trim().is_empty())
         {
-            if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("report", report))
+            if let Err(err) =
+                chat::append(&self.ws.chat_path(), &ChatMessage::new("report", report))
             {
                 self.reporter
                     .warn(&format!("写入完整审查报告到聊天记录失败：{err}"));
@@ -1398,10 +1434,9 @@ impl Runner {
         let result = match result {
             Ok(result) => result,
             Err(err) => {
-                self.reporter
-                    .warn(&format!("调用 PM 汇报失败：{err:#}"));
+                self.reporter.warn(&format!("调用 PM 汇报失败：{err:#}"));
                 return Ok(());
-            },
+            }
         };
         if result.cancelled {
             return Ok(());
@@ -1411,10 +1446,7 @@ impl Runner {
         }
         let reply = result.final_text.trim();
         if !reply.is_empty() {
-            chat::append(
-                &self.ws.chat_path(),
-                &ChatMessage::new("pm", reply),
-            )?;
+            chat::append(&self.ws.chat_path(), &ChatMessage::new("pm", reply))?;
         }
         Ok(())
     }
@@ -1574,7 +1606,10 @@ fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> Stri
         .replace("{{TOKEN}}", token)
         .replace("{{DOCS_DIR}}", docs_dir)
         .replace("{{TASK_DIR}}", task_dir)
-        .replace("{{BACKGROUND_RULE}}", &background_rule(&format!("{base}/exec"), token))
+        .replace(
+            "{{BACKGROUND_RULE}}",
+            &background_rule(&format!("{base}/exec"), token),
+        )
 }
 
 #[cfg(test)]
@@ -1583,24 +1618,11 @@ mod tests {
 
     #[test]
     fn stage_events_cover_flow() {
-        assert!(stage_event_text(
-            StageStatus::DocsGenerating,
-            StageStatus::DevRunning,
-            ""
-        )
-        .is_some());
-        assert!(stage_event_text(
-            StageStatus::DevRunning,
-            StageStatus::Reviewing,
-            ""
-        )
-        .is_some());
-        assert!(stage_event_text(
-            StageStatus::Reviewing,
-            StageStatus::Delivered,
-            ""
-        )
-        .is_some());
+        assert!(
+            stage_event_text(StageStatus::DocsGenerating, StageStatus::DevRunning, "").is_some()
+        );
+        assert!(stage_event_text(StageStatus::DevRunning, StageStatus::Reviewing, "").is_some());
+        assert!(stage_event_text(StageStatus::Reviewing, StageStatus::Delivered, "").is_some());
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
     }
 
@@ -1617,7 +1639,12 @@ mod tests {
     /// PM 的控制接口说明里要有「起服务」这一档，否则用户说「跑起来」时它会卡住。
     #[test]
     fn control_rule_explains_background_processes() {
-        let rule = control_rule("http://127.0.0.1:8787/api/tasks/t-1/control", "tok", "D", "T");
+        let rule = control_rule(
+            "http://127.0.0.1:8787/api/tasks/t-1/control",
+            "tok",
+            "D",
+            "T",
+        );
         assert!(rule.contains("起服务"));
         assert!(rule.contains("/control/exec"));
         assert!(!rule.contains("{{"));

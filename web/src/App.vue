@@ -307,7 +307,14 @@ function startPolling() {
 async function loadTasks() {
   try {
     // 旧布局（workspace/task-*）里的历史会话不再展示。
-    tasks.value = (await api.listTasks()).filter((task) => task.workspaceId !== 'legacy')
+    const list = (await api.listTasks()).filter((task) => task.workspaceId !== 'legacy')
+    tasks.value = list
+    // 顺手用列表里的新快照刷新当前会话：后端升级（DTO 多了字段）或状态变化后，
+    // 不需要用户重新点一次会话，也不会继续拿旧对象显示「还没开始聊天」。
+    if (currentId.value) {
+      const fresh = list.find((item) => item.id === currentId.value)
+      if (fresh) current.value = fresh
+    }
   } catch (error) {
     notify((error as Error).message)
   } finally {
@@ -618,6 +625,23 @@ async function renameTask(id: string, title: string) {
   }
 }
 
+/** 面板打开时取到的最新快照：静默替换，避免页面一直用落后字段。 */
+function onTaskRefreshed(task: Task) {
+  const index = tasks.value.findIndex((item) => item.id === task.id)
+  if (index >= 0) tasks.value[index] = task
+  if (currentId.value === task.id) current.value = task
+}
+
+/** 会话里换了模型 / agent：后端是唯一事实源，把最新快照写回列表与当前会话。 */
+function onAgentsSaved(task: Task) {
+  const index = tasks.value.findIndex((item) => item.id === task.id)
+  if (index >= 0) tasks.value[index] = task
+  if (currentId.value === task.id) current.value = task
+  notify(
+    `已更新本会话：PM ${task.pmModel || '默认模型'} / 开发 ${task.devModel || '默认模型'}`,
+  )
+}
+
 /** 执行中发的消息先排队，当前这条回复结束后按顺序自动发出。 */
 const chatQueue = ref<{ taskId: string; text: string }[]>([])
 const queuedForCurrent = computed(
@@ -913,6 +937,8 @@ onUnmounted(() => {
         @retry="retryLastChat"
         @pause="pauseTask"
         @resume="resumeTask"
+        @agents-saved="onAgentsSaved"
+        @task-refreshed="onTaskRefreshed"
       >
       </ChatPanel>
     </main>

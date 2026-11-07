@@ -3,6 +3,7 @@
 //! 只保留一条流程：讨论 → 文档 → 开发 → 检查 → 打回修复 → 交付。
 //! 旧的 REQ/Patch/Ops 状态值在反序列化时归一化到新状态，旧 state.json 零搬迁。
 
+use crate::config::CliKind;
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -191,6 +192,20 @@ pub struct TaskState {
     pub pm_session_id: String,
     #[serde(default)]
     pub dev_session_id: Option<String>,
+    /// 会话建立时绑定的 PM / 开发 CLI 类型。
+    ///
+    /// CLI 的会话记录存在各自的程序里（pi 的会话 ID 在 pi 里，codebuddy 的在 codebuddy 里），
+    /// 换 CLI 就续不上原来的对话，所以必须在建立会话时写死。旧 state.json 没有这两个字段，
+    /// 读到 `None` 时沿用当前设置（保持既有行为）。
+    #[serde(default)]
+    pub pm_cli: Option<CliKind>,
+    #[serde(default)]
+    pub dev_cli: Option<CliKind>,
+    /// 会话级模型覆盖：`None` = 跟随设置面板的默认模型；`Some("")` = 显式用 CLI 默认模型。
+    #[serde(default)]
+    pub pm_model: Option<String>,
+    #[serde(default)]
+    pub dev_model: Option<String>,
     #[serde(default)]
     pub reject_count: u32,
     pub max_reject_count: u32,
@@ -234,6 +249,10 @@ impl TaskState {
             status: StageStatus::Chatting,
             pm_session_id,
             dev_session_id: None,
+            pm_cli: None,
+            dev_cli: None,
+            pm_model: None,
+            dev_model: None,
             reject_count: 0,
             max_reject_count,
             artifacts: Artifacts::default(),
@@ -255,6 +274,30 @@ impl TaskState {
     pub fn set_workspace(&mut self, workspace_id: Option<&str>, work_dir: Option<&str>) {
         self.workspace_id = workspace_id.map(str::to_string);
         self.work_dir = work_dir.map(str::to_string);
+        self.updated_at = timestamp();
+    }
+
+    /// 把 PM / 开发的 CLI 类型写进台账（新建会话时调用）。
+    ///
+    /// 一旦会话开始聊天就锁定：会话记录存在对应 CLI 内部，换 CLI 等于丢记忆。
+    pub fn bind_agents(&mut self, pm: CliKind, dev: CliKind) {
+        self.pm_cli = Some(pm);
+        self.dev_cli = Some(dev);
+        self.updated_at = timestamp();
+    }
+
+    /// 切到另一个 CLI 后，原来的会话 ID 与模型标识都不再有意义，一并重置。
+    pub fn reset_pm_session(&mut self, cli: CliKind) {
+        self.pm_cli = Some(cli);
+        self.pm_session_id = format!("{}-pm", self.task_id);
+        self.pm_model = None;
+        self.updated_at = timestamp();
+    }
+
+    pub fn reset_dev_session(&mut self, cli: CliKind) {
+        self.dev_cli = Some(cli);
+        self.dev_session_id = None;
+        self.dev_model = None;
         self.updated_at = timestamp();
     }
 
@@ -428,6 +471,34 @@ mod tests {
         assert_eq!(state.job.as_ref().unwrap().label(), "开发正在实现");
         state.end_job();
         assert!(state.job.is_none());
+    }
+
+    #[test]
+    fn agent_binding_is_persisted_and_reset_clears_session() {
+        let dir = std::env::temp_dir().join(format!("ai-team-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        let mut state = TaskState::new("task-bind", "绑定", 5);
+        state.bind_agents(CliKind::Pi, CliKind::Codebuddy);
+        state.pm_model = Some("shangtang/glm-5.2".to_string());
+        state.save(&path).unwrap();
+
+        let mut loaded = TaskState::load(&path).unwrap();
+        assert_eq!(loaded.pm_cli, Some(CliKind::Pi));
+        assert_eq!(loaded.dev_cli, Some(CliKind::Codebuddy));
+
+        // 换 CLI 会同时丢掉旧会话 ID 与旧 CLI 的模型标识。
+        loaded.reset_pm_session(CliKind::Codebuddy);
+        assert_eq!(loaded.pm_cli, Some(CliKind::Codebuddy));
+        assert_eq!(loaded.pm_session_id, "task-bind-pm");
+        assert!(loaded.pm_model.is_none());
+
+        loaded.reset_dev_session(CliKind::Pi);
+        assert_eq!(loaded.dev_cli, Some(CliKind::Pi));
+        assert!(loaded.dev_session_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

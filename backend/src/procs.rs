@@ -206,7 +206,8 @@ fn record_exit(ws: &TaskWorkspace, name: &str, pid: u32, code: Option<i32>) {
             "===== {} 进程退出（PID {}，退出码 {}）=====",
             crate::state::timestamp(),
             pid,
-            code.map(|c| c.to_string()).unwrap_or_else(|| "未知".to_string())
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "未知".to_string())
         );
         let _ = file.flush();
     }
@@ -330,12 +331,8 @@ fn guess_name(command: &str) -> String {
 /// 工作目录：缺省用项目代码目录；显式指定时必须落在项目目录内。
 fn resolve_cwd(ws: &TaskWorkspace, cwd: &str) -> Result<PathBuf> {
     let code_dir = ws.code_dir();
-    let base = canonical_dir(&display_path(&code_dir)).with_context(|| {
-        format!(
-            "项目代码目录不存在或不可访问：{}",
-            display_path(&code_dir)
-        )
-    })?;
+    let base = canonical_dir(&display_path(&code_dir))
+        .with_context(|| format!("项目代码目录不存在或不可访问：{}", display_path(&code_dir)))?;
     let raw = cwd.trim();
     if raw.is_empty() {
         return Ok(base);
@@ -381,13 +378,7 @@ fn process_alive(pid: u32) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = Command::new("tasklist")
-        .args([
-            "/FI",
-            &format!("PID eq {pid}"),
-            "/FO",
-            "CSV",
-            "/NH",
-        ])
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match out {
@@ -449,7 +440,10 @@ mod tests {
 
     #[test]
     fn process_name_accepts_safe_names() {
-        assert_eq!(process_name("dev-server", "npm run dev").unwrap(), "dev-server");
+        assert_eq!(
+            process_name("dev-server", "npm run dev").unwrap(),
+            "dev-server"
+        );
         assert_eq!(process_name("  web_1.0 ", "x").unwrap(), "web_1.0");
     }
 
@@ -457,8 +451,11 @@ mod tests {
     fn process_name_guesses_from_command() {
         assert_eq!(process_name("", "npm run dev").unwrap(), "npm");
         assert_eq!(
-            process_name("", "\"F:/Project/app/server/target/debug/simple-backup.exe\" --port 18080")
-                .unwrap(),
+            process_name(
+                "",
+                "\"F:/Project/app/server/target/debug/simple-backup.exe\" --port 18080"
+            )
+            .unwrap(),
             "simple-backup"
         );
     }

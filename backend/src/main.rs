@@ -94,9 +94,11 @@ fn resolve_work_dir(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-
 /// 所有可见会话（跨工作区），按更新时间倒序；软删除的会话不列出。
-fn collect_tasks(loaded: &LoadedConfig, legacy_root: &Path) -> Vec<(String, TaskWorkspace, TaskState)> {
+fn collect_tasks(
+    loaded: &LoadedConfig,
+    legacy_root: &Path,
+) -> Vec<(String, TaskWorkspace, TaskState)> {
     let mut rows = Vec::new();
     for scope in workspace::workspace_scopes(&loaded.store, legacy_root) {
         for ws in TaskWorkspace::list(&scope.meta).unwrap_or_default() {

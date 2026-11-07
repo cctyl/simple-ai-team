@@ -106,6 +106,20 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 同属用户按钮类接口的还有 `POST /api/tasks/{id}/open`：用系统默认文件管理器打开本会话的
 产物目录（`.ai-team/task-*/`，即 docs / report / logs 所在处），无请求体，成功返回 204。
 
+`PUT /api/tasks/{id}/agents` 改**本会话**的 agent 与模型（聊天输入框右侧的按钮）：
+请求体形如 `{"pm":{"cli":"pi","model":"shangtang/glm-5.2"},"dev":{"model":""}}`，
+`model` 省略 = 不改、空串 = 交回 CLI 自选；`cli` 省略 = 不改。
+
+- 模型随时可改，下一轮执行生效；改 `cli` 只有在**会话确实还没动过**时才允许，
+  否则返回 409——pi 与 codebuddy 的会话记录各自独立存放，换 CLI 后原来的会话 ID 就失效了。
+  「动过」的判据是 CLI 侧可能有会话：`chat.jsonl` 里已有任意一条记录（user / pm /
+  event / report 都算，`/plan`、`/prototype` 只写 event），或者 `logs/` 下存在
+  `<stage>.prompt.md`（`agent::run` 一进来就写）。**不看有没有用户发言**——
+  没说过话不代表没建立过会话；
+- 会话建立时（`Runner::start_session`）会把当时的 CLI 类型写进 `state.json`
+  的 `pmCli`/`devCli`，此后设置面板改默认值不再影响已有会话，只影响新建会话；
+- 换 CLI 会同时重置该角色的会话 ID 与模型覆盖（`pmModel`/`devModel`）。
+
 ## 6. 目录
 
 ```
@@ -138,7 +152,9 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
   `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型、超时。
 
-网页「⚙ 设置」读写 `/api/config`；保存不改写 `config.json`。
+网页「⚙ 设置」读写 `/api/config`；保存不改写 `config.json`。设置里的是**默认值**：
+新建会话时写进 `state.json` 的 `pmCli`/`devCli`（模型同理，但只有会话里显式改过才落
+`pmModel`/`devModel`），之后在聊天输入框右侧改的是**该会话自己**的配置。
 
 ## 8. 端口
 

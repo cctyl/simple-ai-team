@@ -59,21 +59,53 @@ pub fn append(path: &Path, message: &ChatMessage) -> Result<()> {
     Ok(())
 }
 
-/// 从聊天记录开头找第一条用户消息；只读文件头，避免长会话整文件解析。
-pub fn first_user_text(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 16 * 1024];
-    let read = file.read(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf[..read]);
-    for line in text.lines() {
-        if let Ok(msg) = serde_json::from_str::<ChatMessage>(line) {
-            if msg.role == "user" && !msg.text.trim().is_empty() {
-                return Some(msg.text);
-            }
+/// 逐行扫描聊天记录，`visit` 返回 false 时提前结束。
+///
+/// 用 `lines()` 而不是固定大小的缓冲区：单条超长消息（粘贴大段日志、整份需求）
+/// 不会把缓冲截成半行而解析失败。
+fn scan_messages(path: &Path, mut visit: impl FnMut(&ChatMessage) -> bool) {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<ChatMessage>(&line) else {
+            continue;
+        };
+        if !visit(&msg) {
+            return;
         }
     }
-    None
+}
+
+pub fn first_user_text(path: &Path) -> Option<String> {
+    let mut found = None;
+    scan_messages(path, |msg| {
+        if msg.role == "user" && !msg.text.trim().is_empty() {
+            found = Some(msg.text.clone());
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// 聊天记录里有没有任何一条有效记录（user / pm / event / report 都算）。
+///
+/// 会话「动过没有」看这个：新建会话会先落一个 0 字节的 `chat.jsonl` 占位，
+/// 所以「文件存在」不能当证据；而只要出现过任何一条记录，就说明框架已经和
+/// agent 交互过（`/plan`、`/prototype` 这类动作只会写 event，没有 user 行）。
+pub fn has_any_record(path: &Path) -> bool {
+    let mut found = false;
+    scan_messages(path, |_| {
+        found = true;
+        false
+    });
+    found
 }
 
 /// 取最近若干轮，拼成给 PM 的上下文。
@@ -135,6 +167,40 @@ mod tests {
                 .unwrap();
         assert!(old.files.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("files"));
+    }
+
+    /// 回归：首条用户消息超过旧实现 16KB 的缓冲区时会被截成半行解析失败，
+    /// 于是「聊过很久」的会话被误判成还没开始聊天。
+    #[test]
+    fn long_first_message_is_still_detected() {
+        let dir = std::env::temp_dir().join(format!("ai-team-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chat.jsonl");
+
+        let long = format!("需求：{}", "日志".repeat(20_000));
+        let mut lines = vec![serde_json::to_string(&ChatMessage::new("user", &long)).unwrap()];
+        lines.push(serde_json::to_string(&ChatMessage::new("pm", "收到")).unwrap());
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        assert!(has_any_record(&path));
+        assert_eq!(first_user_text(&path).as_deref(), Some(long.as_str()));
+
+        // 只有 event、没有用户说话的会话：用户没发过言，但会话已经动过。
+        let quiet = dir.join("quiet.jsonl");
+        std::fs::write(
+            &quiet,
+            serde_json::to_string(&ChatMessage::new("event", "已开始生成文档")).unwrap() + "\n",
+        )
+        .unwrap();
+        assert!(first_user_text(&quiet).is_none());
+        assert!(has_any_record(&quiet), "event 行同样说明会话动过");
+
+        // 新建会话落的是 0 字节占位文件，不能算「动过」。
+        let empty = dir.join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        assert!(!has_any_record(&empty));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

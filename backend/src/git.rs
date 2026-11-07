@@ -67,7 +67,10 @@ impl Repo {
     }
 
     fn workdir(&self) -> PathBuf {
-        self.repo.workdir().map(Path::to_path_buf).unwrap_or_default()
+        self.repo
+            .workdir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
     }
 }
 
@@ -99,7 +102,9 @@ pub fn changes(dir: &Path) -> Result<Vec<GitChange>> {
         let item = item.context("读取 git 状态失败")?;
         match item {
             gix::status::Item::IndexWorktree(inner) => match inner {
-                gix::status::index_worktree::Item::Modification { rela_path, status, .. } => {
+                gix::status::index_worktree::Item::Modification {
+                    rela_path, status, ..
+                } => {
                     let Some((code, label, _)) = classify(&status) else {
                         continue;
                     };

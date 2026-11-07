@@ -17,7 +17,7 @@ use axum::{
         IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -117,10 +117,7 @@ impl AppState {
     }
 
     fn clear_job(&self, id: &str) {
-        self.jobs
-            .lock()
-            .expect("任务信号锁不应中毒")
-            .remove(id);
+        self.jobs.lock().expect("任务信号锁不应中毒").remove(id);
     }
 
     /// 注册聊天回复的取消通道；与 jobs 分开，互不覆盖。
@@ -134,10 +131,7 @@ impl AppState {
     }
 
     fn clear_chat(&self, id: &str) {
-        self.chats
-            .lock()
-            .expect("聊天信号锁不应中毒")
-            .remove(id);
+        self.chats.lock().expect("聊天信号锁不应中毒").remove(id);
     }
 
     /// 该任务是否正在后台回复聊天。刷新页面不影响后台执行，前端据此显示「PM 正在思考」。
@@ -161,22 +155,12 @@ impl AppState {
 
     /// 暂停：优先停后台长任务；没有长任务时才停正在回复的聊天。
     fn signal_pause(&self, id: &str) -> bool {
-        if let Some(tx) = self
-            .jobs
-            .lock()
-            .expect("任务信号锁不应中毒")
-            .remove(id)
-        {
+        if let Some(tx) = self.jobs.lock().expect("任务信号锁不应中毒").remove(id) {
             if tx.send(true).is_ok() {
                 return true;
             }
         }
-        if let Some(tx) = self
-            .chats
-            .lock()
-            .expect("聊天信号锁不应中毒")
-            .remove(id)
-        {
+        if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id) {
             return tx.send(true).is_ok();
         }
         false
@@ -207,14 +191,7 @@ impl AppState {
     }
 
     /// 登记 PM 的意图；重复登记以最新一次为准。
-    fn set_intent(
-        &self,
-        id: &str,
-        kind: IntentKind,
-        fresh: bool,
-        goal: &str,
-        reason: &str,
-    ) {
+    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str, reason: &str) {
         if let Ok(mut intents) = self.intents.lock() {
             intents.insert(
                 id.to_string(),
@@ -317,6 +294,14 @@ struct TaskDto {
     max_reject_count: u32,
     pm_session_id: String,
     dev_session_id: Option<String>,
+    /// 会话绑定的 PM / 开发 CLI 类型（旧会话回落到当前设置）。
+    pm_cli: String,
+    dev_cli: String,
+    /// 会话实际使用的模型（空串 = 交给 CLI 自选）。
+    pm_model: String,
+    dev_model: String,
+    /// true = 会话已经有聊天记录/已进入执行阶段，agent 类型锁定，只能改模型。
+    agents_locked: bool,
     /// 会话所属工作区；旧会话固定为 `legacy`。
     workspace_id: String,
     /// 代码所在的目标目录。
@@ -370,15 +355,48 @@ fn status_key(status: StageStatus) -> String {
         .unwrap_or_default()
 }
 
-fn task_dto(state: &TaskState, ws: &TaskWorkspace, chat_running: bool) -> TaskDto {
+/// 「能不能换 agent」的唯一依据：这个会话在 CLI 侧有没有已经建立会话。
+///
+/// 两条证据，任意一条成立就不能换：
+/// 1. 聊天记录里已有任意一条记录（user / pm / event / report 都算）——
+///    `/plan`、`/prototype` 这类动作只写 event，不会有 user 行；
+/// 2. agent 真的起过：`agent::run` 一进来就写 `<stage>.prompt.md`，能覆盖
+///    「进程刚起来、聊天记录还没落盘」的时序窗口。
+///
+/// 注意不要用「有没有用户发言」判断：没有用户发言不等于 CLI 侧没有会话。
+fn agent_has_run(ws: &TaskWorkspace) -> bool {
+    if crate::chat::has_any_record(&ws.chat_path()) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(ws.logs_dir()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".prompt.md")
+    })
+}
+
+fn task_dto(
+    state: &TaskState,
+    ws: &TaskWorkspace,
+    chat_running: bool,
+    cfg: &LoadedConfig,
+) -> TaskDto {
+    // 聊天记录只读一遍：标题兜底和「是否已开始聊天」都靠它。
+    let first_user = crate::chat::first_user_text(&ws.chat_path());
     // 老会话的标题还停在「新会话」：用聊天记录里的第一条用户消息兜底。
     let title = if state.title.trim() == crate::state::DEFAULT_TITLE {
-        crate::chat::first_user_text(&ws.chat_path())
-            .map(|text| crate::state::title_from_message(&text))
+        first_user
+            .as_deref()
+            .map(crate::state::title_from_message)
             .unwrap_or_else(|| state.title.clone())
     } else {
         state.title.clone()
     };
+    let started = agent_has_run(ws);
     TaskDto {
         id: state.task_id.clone(),
         title,
@@ -390,6 +408,27 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace, chat_running: bool) -> TaskDt
         max_reject_count: state.max_reject_count,
         pm_session_id: state.pm_session_id.clone(),
         dev_session_id: state.dev_session_id.clone(),
+        // 旧会话没有绑定字段：展示当前设置的值，用户改一次就落盘绑定。
+        pm_cli: state
+            .pm_cli
+            .unwrap_or_else(|| cfg.config.pm.cli_kind(CliKind::Pi))
+            .as_str()
+            .to_string(),
+        dev_cli: state
+            .dev_cli
+            .unwrap_or_else(|| cfg.config.dev.cli_kind(CliKind::Codebuddy))
+            .as_str()
+            .to_string(),
+        pm_model: state
+            .pm_model
+            .clone()
+            .unwrap_or_else(|| cfg.config.pm.model.clone().unwrap_or_default()),
+        dev_model: state
+            .dev_model
+            .clone()
+            .unwrap_or_else(|| cfg.config.dev.model.clone().unwrap_or_default()),
+        // 已经有聊天记录，或者已经离开讨论阶段：CLI 会话语义已经绑定，不能再换 agent。
+        agents_locked: started || state.status != StageStatus::Chatting,
         // 归属以扫描到的目录为准（`ws.workspace_id` 由调用方按 scope 填入）；
         // state.json 里的历史值只是兜底——工作区记录被移除后又重新打开会拿到新 ID。
         workspace_id: ws
@@ -452,7 +491,12 @@ async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto
             }
             // 会话就在这个目录下被扫出来，归属由目录决定，不认 state.json 里的旧 ID。
             ws.workspace_id = Some(scope.workspace_id.clone());
-            items.push(task_dto(&state, &ws, app.chat_running(&ws.task_id)));
+            items.push(task_dto(
+                &state,
+                &ws,
+                app.chat_running(&ws.task_id),
+                &app.cfg(),
+            ));
         }
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -582,9 +626,8 @@ async fn open_workspace_external(
     Path(id): Path<String>,
     Json(req): Json<OpenExternal>,
 ) -> Result<StatusCode, ApiError> {
-    let target = opener::OpenTarget::parse(&req.target).ok_or_else(|| {
-        ApiError::bad_request(format!("不支持的外部程序：{}", req.target))
-    })?;
+    let target = opener::OpenTarget::parse(&req.target)
+        .ok_or_else(|| ApiError::bad_request(format!("不支持的外部程序：{}", req.target)))?;
     let scope = app
         .scopes()
         .into_iter()
@@ -774,11 +817,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn is_noise_dir(name: &str) -> bool {
     matches!(
         name,
-        "node_modules"
-            | "$RECYCLE.BIN"
-            | "System Volume Information"
-            | "__pycache__"
-            | ".git"
+        "node_modules" | "$RECYCLE.BIN" | "System Volume Information" | "__pycache__" | ".git"
     )
 }
 
@@ -858,7 +897,12 @@ async fn create_task(
         if let Some(task_id) = app.cached_create(key) {
             let ws = open_ws(&app, &task_id)?;
             let state = load_state(&ws)?;
-            return Ok(Json(task_dto(&state, &ws, app.chat_running(&task_id))));
+            return Ok(Json(task_dto(
+                &state,
+                &ws,
+                app.chat_running(&task_id),
+                &app.cfg(),
+            )));
         }
     }
 
@@ -867,7 +911,7 @@ async fn create_task(
     // 真正想开新会话时，只要在旧会话里说过话，这里就不再拦。
     let meta = workspace::meta_base(std::path::Path::new(&record.path));
     for candidate in TaskWorkspace::list(&meta).unwrap_or_default() {
-        let Ok(state) = load_state(&candidate) else {
+        let Ok(mut state) = load_state(&candidate) else {
             continue;
         };
         if state.hidden
@@ -878,16 +922,31 @@ async fn create_task(
         {
             continue;
         }
-        if chat::first_user_text(&candidate.chat_path()).is_some() {
+        // 跑过一次的会话（哪怕只是点过生成文档）就不再复用，避免把已有进度顶掉。
+        if agent_has_run(&candidate) {
             continue;
         }
         if !created_within_minutes(&state.created_at, 10) {
             continue;
         }
+        // 空会话可以被「新建会话」复用：顺手把绑定刷新成当前设置，
+        // 这样「设置里改了默认 agent → 新建会话」立刻生效（它还没开始聊天）。
+        let cfg = app.cfg();
+        let pm_cli = cfg.config.pm.cli_kind(CliKind::Pi);
+        let dev_cli = cfg.config.dev.cli_kind(CliKind::Codebuddy);
+        if state.pm_cli != Some(pm_cli) || state.dev_cli != Some(dev_cli) {
+            state.bind_agents(pm_cli, dev_cli);
+            state.pm_session_id = format!("{}-pm", state.task_id);
+            state.dev_session_id = None;
+            if let Err(err) = state.save(&candidate.state_path()) {
+                eprintln!("[建会话] 刷新空会话的 agent 绑定失败：{err:#}");
+            }
+        }
         return Ok(Json(task_dto(
             &state,
             &candidate,
             app.chat_running(&candidate.task_id),
+            &cfg,
         )));
     }
 
@@ -907,7 +966,12 @@ async fn create_task(
     if let Some(key) = request_id.as_deref() {
         app.remember_create(key, &ws.task_id);
     }
-    Ok(Json(task_dto(&runner.state, &ws, app.chat_running(&ws.task_id))))
+    Ok(Json(task_dto(
+        &runner.state,
+        &ws,
+        app.chat_running(&ws.task_id),
+        &app.cfg(),
+    )))
 }
 
 /// `DELETE /api/tasks/{id}`：软删除。任务目录与项目文件一律保留。
@@ -918,7 +982,12 @@ async fn delete_task(
     let ws = open_ws(&app, &id)?;
     let mut state = load_state(&ws)?;
     if state.hidden {
-        return Ok(Json(task_dto(&state, &ws, app.chat_running(&id))));
+        return Ok(Json(task_dto(
+            &state,
+            &ws,
+            app.chat_running(&id),
+            &app.cfg(),
+        )));
     }
     if state.status.is_busy() || app.is_executing(&id) {
         return Err(ApiError::conflict(
@@ -940,7 +1009,12 @@ async fn delete_task(
         &ChatMessage::new("event", "会话已从列表删除（文件仍保留在 .ai-team 下）"),
     );
     drop(guard);
-    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
+    Ok(Json(task_dto(
+        &state,
+        &ws,
+        app.chat_running(&id),
+        &app.cfg(),
+    )))
 }
 
 async fn get_task(
@@ -949,7 +1023,12 @@ async fn get_task(
 ) -> Result<Json<TaskDto>, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
+    Ok(Json(task_dto(
+        &state,
+        &ws,
+        app.chat_running(&id),
+        &app.cfg(),
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -972,7 +1051,126 @@ async fn rename_task(
     state.updated_at = crate::state::timestamp();
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
     let _ = std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"));
-    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
+    Ok(Json(task_dto(
+        &state,
+        &ws,
+        app.chat_running(&id),
+        &app.cfg(),
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentPatch {
+    /// `pi` / `codebuddy`；省略表示只改模型。
+    #[serde(default)]
+    cli: Option<String>,
+    /// 模型标识；空串表示交回 CLI 自选。省略表示不改。
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentsUpdate {
+    #[serde(default)]
+    pm: Option<AgentPatch>,
+    #[serde(default)]
+    dev: Option<AgentPatch>,
+}
+
+fn normalize_model(model: &str) -> Result<String, ApiError> {
+    let model = model.trim();
+    if model.chars().count() > 200 {
+        return Err(ApiError::bad_request("模型标识过长（上限 200 字符）"));
+    }
+    Ok(model.to_string())
+}
+
+fn requested_cli(patch: &AgentPatch) -> Result<Option<CliKind>, ApiError> {
+    match patch
+        .cli
+        .as_deref()
+        .map(str::trim)
+        .filter(|cli| !cli.is_empty())
+    {
+        Some(raw) => CliKind::parse(raw)
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request(format!("不支持的 CLI 类型：{raw}"))),
+        None => Ok(None),
+    }
+}
+
+/// `PUT /api/tasks/{id}/agents`：会话内改模型（随时可改）与 CLI 类型。
+///
+/// CLI 只能在该会话还没开始聊天时切换：CLI 的会话记录存在各自程序里
+/// （pi 的 ID 在 pi 中，codebuddy 的在 codebuddy 中），换 CLI 就续不上原对话。
+async fn update_task_agents(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AgentsUpdate>,
+) -> Result<Json<TaskDto>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let mut state = load_state(&ws)?;
+    if state.status.is_busy() || app.is_executing(&id) || app.chat_running(&id) {
+        return Err(ApiError::conflict(
+            "会话正在执行，等这一轮结束再切换模型或 agent",
+        ));
+    }
+    let cfg = app.cfg();
+    let locked = state.status != StageStatus::Chatting || agent_has_run(&ws);
+
+    if let Some(patch) = &req.pm {
+        let current = state
+            .pm_cli
+            .unwrap_or_else(|| cfg.config.pm.cli_kind(CliKind::Pi));
+        // 旧会话第一次动设置时把当前生效的 CLI 落盘：从那以后它就和默认设置解耦了。
+        if state.pm_cli.is_none() {
+            state.pm_cli = Some(current);
+        }
+        if let Some(cli) = requested_cli(patch)? {
+            if cli != current {
+                if locked {
+                    return Err(ApiError::conflict(
+                        "会话已开始（已有聊天记录），PM 的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                    ));
+                }
+                // 换 CLI 后原来的会话 ID / 模型标识都不再有效。
+                state.reset_pm_session(cli);
+            } else if state.pm_cli.is_none() {
+                state.pm_cli = Some(cli);
+            }
+        }
+        if let Some(model) = patch.model.as_deref() {
+            state.pm_model = Some(normalize_model(model)?);
+        }
+    }
+
+    if let Some(patch) = &req.dev {
+        let current = state
+            .dev_cli
+            .unwrap_or_else(|| cfg.config.dev.cli_kind(CliKind::Codebuddy));
+        if state.dev_cli.is_none() {
+            state.dev_cli = Some(current);
+        }
+        if let Some(cli) = requested_cli(patch)? {
+            if cli != current {
+                if locked {
+                    return Err(ApiError::conflict(
+                        "会话已开始（已有聊天记录），开发的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                    ));
+                }
+                state.reset_dev_session(cli);
+            } else if state.dev_cli.is_none() {
+                state.dev_cli = Some(cli);
+            }
+        }
+        if let Some(model) = patch.model.as_deref() {
+            state.dev_model = Some(normalize_model(model)?);
+        }
+    }
+
+    state.updated_at = crate::state::timestamp();
+    state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    Ok(Json(task_dto(&state, &ws, app.chat_running(&id), &cfg)))
 }
 
 async fn chat_history(
@@ -1294,9 +1492,7 @@ async fn activity_history(
 /// 会话是不是在 `minutes` 分钟内创建的（用于复用空会话的判断）。
 fn created_within_minutes(created_at: &str, minutes: i64) -> bool {
     chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%d %H:%M:%S")
-        .map(|created| {
-            (chrono::Local::now().naive_local() - created).num_minutes() <= minutes
-        })
+        .map(|created| (chrono::Local::now().naive_local() - created).num_minutes() <= minutes)
         .unwrap_or(false)
 }
 
@@ -1373,8 +1569,7 @@ async fn git_changes(
             "files": [],
         })));
     }
-    let files =
-        crate::git::changes(&dir).map_err(|err| ApiError::internal(format!("{err:#}")))?;
+    let files = crate::git::changes(&dir).map_err(|err| ApiError::internal(format!("{err:#}")))?;
     // 项目目录可能只是某个仓库的子目录，这时把仓库根也告诉前端。
     let repo_root = crate::git::repo_root(&dir).map(|path| workspace::display_path(&path));
     Ok(Json(json!({
@@ -1526,7 +1721,10 @@ fn header_token(headers: &axum::http::HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-fn check_control_token(ws: &TaskWorkspace, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+fn check_control_token(
+    ws: &TaskWorkspace,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiError> {
     let expected = ws.ensure_control_token().map_err(ApiError::internal)?;
     let provided = header_token(headers);
     if provided.trim() == expected {
@@ -1605,10 +1803,7 @@ fn register_intent(
     if state.status == StageStatus::Paused {
         return Err(ApiError::conflict("当前任务已暂停，请先继续或结束本轮"));
     }
-    if !matches!(
-        state.status,
-        StageStatus::Chatting | StageStatus::Delivered
-    ) {
+    if !matches!(state.status, StageStatus::Chatting | StageStatus::Delivered) {
         return Err(ApiError::conflict(format!(
             "当前状态「{}」不能派发",
             state.status.label()
@@ -1875,10 +2070,7 @@ async fn control_exec_stop(
     if !stopped.is_empty() {
         let _ = chat::append(
             &ws.chat_path(),
-            &ChatMessage::new(
-                "event",
-                &format!("后台进程已停止：{}", stopped.join("、")),
-            ),
+            &ChatMessage::new("event", &format!("后台进程已停止：{}", stopped.join("、"))),
         );
     }
     Ok((
@@ -2169,6 +2361,7 @@ pub async fn serve(
             "/tasks/{id}",
             get(get_task).patch(rename_task).delete(delete_task),
         )
+        .route("/tasks/{id}/agents", put(update_task_agents))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/chat/retry", post(retry_chat))
         .route("/tasks/{id}/events", get(task_events))
@@ -2181,7 +2374,10 @@ pub async fn serve(
         .route("/tasks/{id}/code", get(list_code_files))
         .route("/tasks/{id}/code/file", get(read_code_file))
         .route("/tasks/{id}/code/raw", get(read_code_image))
-        .route("/tasks/{id}/prototype/{*path}", get(redirect_legacy_prototype))
+        .route(
+            "/tasks/{id}/prototype/{*path}",
+            get(redirect_legacy_prototype),
+        )
         .route("/file/{*path}", get(read_project_file))
         .route("/tasks/{id}/context", post(generate_context))
         .route("/tasks/{id}/control/status", get(control_status))
@@ -2265,6 +2461,66 @@ mod tests {
         assert_eq!(header_token(&hyphenated), "def456");
 
         assert_eq!(header_token(&axum::http::HeaderMap::new()), "");
+    }
+
+    /// 回归：锁定 agent 的依据是「CLI 侧可能已经建好会话」，不是「用户发过言」。
+    #[test]
+    fn agent_has_run_ignores_who_spoke() {
+        let dir = std::env::temp_dir().join(format!("ai-team-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("判定")).unwrap();
+        std::fs::create_dir_all(ws.logs_dir()).unwrap();
+
+        // 刚建好的空会话：0 字节占位 + 没有阶段日志。
+        std::fs::write(ws.chat_path(), "").unwrap();
+        assert!(!agent_has_run(&ws));
+
+        // 点了「生成文档」：只有 event，没有 user，但会话已经动过。
+        std::fs::write(
+            ws.chat_path(),
+            serde_json::to_string(&ChatMessage::new("event", "已开始生成文档")).unwrap() + "\n",
+        )
+        .unwrap();
+        assert!(agent_has_run(&ws));
+
+        // 聊天记录还没落盘，但 agent 已经起过：prompt 存档就是证据。
+        std::fs::write(ws.chat_path(), "").unwrap();
+        assert!(!agent_has_run(&ws));
+        std::fs::write(ws.logs_dir().join("plan.prompt.md"), "提示词").unwrap();
+        assert!(agent_has_run(&ws));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_patch_validates_cli_and_model() {
+        assert_eq!(normalize_model("  m1 ").ok().as_deref(), Some("m1"));
+        assert!(normalize_model(&"x".repeat(201)).is_err());
+
+        let patch = AgentPatch {
+            cli: Some(" cbc ".to_string()),
+            model: None,
+        };
+        assert_eq!(
+            requested_cli(&patch).ok().flatten(),
+            Some(CliKind::Codebuddy)
+        );
+
+        let patch = AgentPatch {
+            cli: Some("gpt-cli".to_string()),
+            model: None,
+        };
+        assert!(requested_cli(&patch).is_err());
+
+        let patch = AgentPatch {
+            cli: Some("  ".to_string()),
+            model: Some("m".to_string()),
+        };
+        assert_eq!(
+            requested_cli(&patch).ok().flatten(),
+            None,
+            "只改模型时不动 CLI"
+        );
     }
 
     fn dto(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettingsDto {

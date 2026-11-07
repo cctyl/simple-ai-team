@@ -487,11 +487,17 @@ pub fn extract_content_text(content: &Value) -> Option<String> {
     }
 }
 
+/// 单个工具参数的保留上限。
+///
+/// 时间线行在界面上只占一行（CSS 省略号），点开详情弹窗要看完整内容，
+/// 所以这里不为「一行能放下」而截断，只挡住畸形超长输入。
+const TOOL_INPUT_CHARS: usize = 2_000;
+
 /// 把工具参数压成一行人话。
 pub fn summarize_tool_input(input: &Value) -> String {
     match input {
         Value::Null => String::new(),
-        Value::String(text) => format!("：{}", one_line(text, 120)),
+        Value::String(text) => format!("：{}", one_line(text, TOOL_INPUT_CHARS)),
         Value::Object(map) => {
             let priority = [
                 "command",
@@ -508,7 +514,7 @@ pub fn summarize_tool_input(input: &Value) -> String {
             let mut parts = Vec::new();
             for key in priority {
                 if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
-                    let shown = one_line(text, 100);
+                    let shown = one_line(text, TOOL_INPUT_CHARS);
                     if !shown.is_empty() {
                         parts.push(format!("{key}={shown}"));
                     }
@@ -549,5 +555,16 @@ mod tests {
         let input = json!({"file_path": "code/index.html"});
         let summary = summarize_tool_input(&input);
         assert!(summary.contains("code/index.html"));
+    }
+
+    /// 长命令不能被截断，否则轨迹详情弹窗里看到的还是半截。
+    #[test]
+    fn keeps_long_command_intact() {
+        let command = format!(
+            "cd F:/Project/demo && curl -s -o /dev/null -w '%{{http_code}}' {}",
+            "x".repeat(300)
+        );
+        let summary = summarize_tool_input(&json!({ "command": command }));
+        assert!(summary.contains(&command), "命令被截断：{summary}");
     }
 }
