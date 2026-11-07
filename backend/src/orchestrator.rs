@@ -126,6 +126,15 @@ impl Runner {
         self.state.save(&self.ws.state_path())
     }
 
+    /// 托管进程接口地址（含任务 ID）：`{control_url}/api/tasks/{id}/control/exec`。
+    fn exec_base(&self) -> String {
+        format!(
+            "{}/api/tasks/{}/control/exec",
+            self.control_url.trim_end_matches('/'),
+            self.state.task_id
+        )
+    }
+
     fn set_status(&mut self, to: StageStatus, reason: &str) -> Result<()> {
         let from = self.state.status;
         self.state.transition(to, reason);
@@ -721,6 +730,7 @@ impl Runner {
         self.save()?;
         self.reporter.stage("阶段 2/3：开发实现");
 
+        let background = background_rule(&self.exec_base(), &self.state.control_token);
         let mut prompt = prompts::render(
             prompts::DEV_IMPLEMENT,
             &[
@@ -728,6 +738,7 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
+                ("BACKGROUND_RULE", &background),
             ],
         );
         prompt.push_str(&format!(
@@ -1108,6 +1119,7 @@ impl Runner {
         self.reporter
             .stage(&format!("开发修复（第 {reject_no} 次打回）"));
 
+        let background = background_rule(&self.exec_base(), &self.state.control_token);
         let prompt = prompts::render(
             prompts::DEV_FIX,
             &[
@@ -1117,6 +1129,7 @@ impl Runner {
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
+                ("BACKGROUND_RULE", &background),
             ],
         );
 
@@ -1449,6 +1462,44 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
     }
 }
 
+/// 长跑进程规则：PM 与开发共用一份措辞，避免两边说法漂移。
+/// `{{EXEC_BASE}}` 是完整的托管接口地址（含任务 ID）。
+const BACKGROUND_RULE: &str = r#"**判定标准只有一条：本轮结束之后，它还要不要继续活着。**
+
+| 情况 | 例子 | 怎么做 |
+| --- | --- | --- |
+| 会一直运行、占端口、命令不返回 | `npm run dev`、`vite`、`uvicorn app:app`、数据库、编译好的 `server.exe` | 交给框架托管 |
+| 会自己结束、能拿到退出码 | `npm run build`、`cargo test`、`git status`、`curl` 自测、一次性脚本 | 自己跑，不要走接口 |
+
+交给框架托管（进程直接由框架拉起，不在你的进程树里，你退出不影响它）：
+
+```bash
+curl -s -o - -w '\n%{http_code}' -X POST {{EXEC_BASE}} \
+  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
+  -d '{"cmd":"npm run dev","name":"dev-server"}'
+```
+
+- `cmd` 是完整命令行；`name` 决定日志文件名（同名只能有一个，要重启先 stop）；`cwd` 省略时就是项目目录，显式指定必须落在项目目录内；
+- **台账按项目共享**：同一项目的所有会话查 `/exec` 看到的是同一份列表，能互相停掉对方的进程。不要去排查、也不要向用户解释「这是哪个会话启动的」——进程属于项目，不属于会话；
+- **Windows 的 `cmd` 不认 `./` 这种前缀**（会报「'.' 不是内部或外部命令」）：要么写完整路径 `F:/proj/server/target/debug/app.exe`，要么写 `.\\target\\debug\\app.exe`；
+- 要指定端口就写在 cmd 里：`{"cmd":"set PORT=8082&& F:/proj/server/target/debug/app.exe"}`。框架不会替项目设 `PORT`（启动前会把它清掉），所以不写就是项目自己的默认端口；
+- 返回 202 + `pid` + `log`。**判断依据是下面两样，不是“日志有没有字”**：
+  1. 查状态：`curl -s {{EXEC_BASE}} -H "X-AiTeam-Token: {{TOKEN}}"`，看 `running` 与 `exitCode`；
+  2. 日志里出现 `进程退出（PID x，退出码 y）` 就是它自己退出了，`y` 非 0 说明启动失败。
+  然后在日志里找监听证据（如 `Listening on 127.0.0.1:5173`），或用 `curl` 打端口确认；
+- 同一服务**最多重启 2 次**。还起不来就把日志最后 20 行贴给用户，说清是端口被占、缺依赖还是路径不对，不要继续换参数硬试；
+- 停掉：`curl -s -o - -w '\n%{http_code}' -X POST {{EXEC_BASE}}/stop -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"name":"dev-server"}'`；端口被占时先 stop 再 start；
+- 停止一律走上面的接口，**不要用 `taskkill` / `Stop-Process` / `pkill` 收尾**；
+- 在自己 shell 里起的服务会随本轮结束被回收，CLI 的沙箱也会拦下 `start` / `Start-Process` / WMI 这类「创建分离进程」的动作——别在这上面浪费轮次。
+"#;
+
+/// 把长跑进程规则渲染成提示词片段：`exec_base` 指向 `/control/exec`。
+fn background_rule(exec_base: &str, token: &str) -> String {
+    BACKGROUND_RULE
+        .replace("{{EXEC_BASE}}", exec_base)
+        .replace("{{TOKEN}}", token)
+}
+
 /// PM 在讨论阶段可用的控制接口说明（模板替换，避免 format! 的括号转义）。
 const CONTROL_RULE: &str = r#"# 控制接口（你唯一的执行方式）
 
@@ -1491,7 +1542,13 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
 
 原型会写进 `{{TASK_DIR}}/prototype/`（静态 HTML，可在浏览器直接打开）。画完会停下等用户审核，用户说「可以开发」再调 `/dev`。
 
-## 5. 查询进度 / 暂停 / 提交
+## 5. 起服务（用户说「把项目跑起来」「我要看效果」「打开看看」）
+
+**不用派给开发，也不要自己在 shell 里跑**：你的进程本轮回复结束就退出，服务会被一起带走。直接调托管接口，服务由框架拉起：
+
+{{BACKGROUND_RULE}}
+
+## 6. 查询进度 / 暂停 / 提交
 
 ```bash
 curl -s {{BASE}}/status -H "X-AiTeam-Token: {{TOKEN}}"
@@ -1517,6 +1574,7 @@ fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> Stri
         .replace("{{TOKEN}}", token)
         .replace("{{DOCS_DIR}}", docs_dir)
         .replace("{{TASK_DIR}}", task_dir)
+        .replace("{{BACKGROUND_RULE}}", &background_rule(&format!("{base}/exec"), token))
 }
 
 #[cfg(test)]
@@ -1544,6 +1602,25 @@ mod tests {
         )
         .is_some());
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
+    }
+
+    /// 长跑进程规则必须给出可抄的托管接口，且占位符全部替换干净。
+    #[test]
+    fn background_rule_points_at_exec_endpoint() {
+        let rule = background_rule("http://127.0.0.1:8787/api/tasks/t-1/control/exec", "tok");
+        assert!(rule.contains("http://127.0.0.1:8787/api/tasks/t-1/control/exec/stop"));
+        assert!(rule.contains("X-AiTeam-Token: tok"));
+        assert!(rule.contains("npm run dev"));
+        assert!(!rule.contains("{{"));
+    }
+
+    /// PM 的控制接口说明里要有「起服务」这一档，否则用户说「跑起来」时它会卡住。
+    #[test]
+    fn control_rule_explains_background_processes() {
+        let rule = control_rule("http://127.0.0.1:8787/api/tasks/t-1/control", "tok", "D", "T");
+        assert!(rule.contains("起服务"));
+        assert!(rule.contains("/control/exec"));
+        assert!(!rule.contains("{{"));
     }
 
     /// 202 只是受理：控制接口说明里不许出现“已生成/已完成”这种越权结论。

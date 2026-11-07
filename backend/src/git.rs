@@ -129,15 +129,39 @@ pub fn changes(dir: &Path) -> Result<Vec<GitChange>> {
                     if skip(&local) {
                         continue;
                     }
-                    found.insert(
-                        local.clone(),
-                        GitChange {
-                            path: local,
-                            status: "??".to_string(),
-                            label: "新增".to_string(),
-                            untracked: true,
-                        },
-                    );
+                    // git 对整个未跟踪目录只报一条目录记录；展开成里面的具体文件，
+                    // 每条才能点击预览对比。展开结果为空（空目录）时保留目录条目。
+                    let absolute = dir.join(&local);
+                    let mut expanded = Vec::new();
+                    if absolute.is_dir() {
+                        expand_untracked_dir(&absolute, &local, &mut expanded);
+                    }
+                    if expanded.is_empty() {
+                        found.insert(
+                            local.clone(),
+                            GitChange {
+                                path: local,
+                                status: "??".to_string(),
+                                label: "新增".to_string(),
+                                untracked: true,
+                            },
+                        );
+                    } else {
+                        for file in expanded {
+                            if skip(&file) {
+                                continue;
+                            }
+                            found.insert(
+                                file.clone(),
+                                GitChange {
+                                    path: file,
+                                    status: "??".to_string(),
+                                    label: "新增".to_string(),
+                                    untracked: true,
+                                },
+                            );
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -164,6 +188,52 @@ pub fn changes(dir: &Path) -> Result<Vec<GitChange>> {
 /// 调度器自己的数据目录不算项目改动。
 fn skip(local: &str) -> bool {
     local.is_empty() || local == ".ai-team" || local.starts_with(".ai-team/")
+}
+
+/// 展开未跟踪目录时跳过的依赖/构建目录（通常体积巨大且不是有效改动）。
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
+/// 递归收集未跟踪目录里的所有文件（相对项目目录、正斜杠）。
+/// 忽略隐藏条目与 `SKIP_DIRS`，上限 500 个，避免巨型目录刷屏。
+fn expand_untracked_dir(absolute: &Path, local_prefix: &str, out: &mut Vec<String>) {
+    if out.len() >= 500 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(absolute) else {
+        return;
+    };
+    let mut sub_dirs = Vec::new();
+    for entry in entries.flatten() {
+        if out.len() >= 500 {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(meta) = entry.metadata() else { continue };
+        let child = format!("{local_prefix}/{name}");
+        if meta.is_dir() {
+            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            sub_dirs.push((entry.path(), child));
+        } else if meta.is_file() && !name.starts_with('.') {
+            out.push(child);
+        }
+    }
+    for (path, child) in sub_dirs {
+        expand_untracked_dir(&path, &child, out);
+        if out.len() >= 500 {
+            return;
+        }
+    }
 }
 
 /// 索引 → 工作区的状态归类。

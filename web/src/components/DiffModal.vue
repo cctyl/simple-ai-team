@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { api } from '../api'
+import { isHtmlPath, isMarkdownPath, projectFileUrl } from '../fileUrl'
+import { renderMarkdown } from '../markdown'
 
 interface DiffLine {
   op: 'add' | 'del' | 'ctx'
@@ -11,11 +14,24 @@ const props = defineProps<{
   lines: DiffLine[]
   truncated: boolean
   loading: boolean
+  /** 当前会话 ID：预览 Markdown 时按会话读项目目录里的全文。 */
+  taskId: string
+  /** 项目目录：HTML 预览用它拼出 `/api/file/...` 地址。 */
+  projectRoot?: string | null
 }>()
 
 const emit = defineEmits<{ close: [] }>()
 
 const changesOnly = ref(false)
+/** 当前是否显示「渲染后的全文」而不是 diff。 */
+const showRendered = ref(false)
+const renderedContent = ref<string | null>(null)
+const renderedTruncated = ref(false)
+const rendering = ref(false)
+
+const isMarkdown = computed(() => isMarkdownPath(props.path))
+const isHtml = computed(() => isHtmlPath(props.path))
+const canPreview = computed(() => !props.loading && (isMarkdown.value || isHtml.value))
 
 const stats = computed(() => {
   let add = 0
@@ -54,6 +70,52 @@ const visibleLines = computed<DisplayLine[]>(() => {
   return kept
 })
 
+/** 预览：HTML 交给浏览器新窗口渲染，Markdown 在弹窗里显示渲染后的文档。 */
+async function preview() {
+  if (isHtml.value) {
+    const url = projectFileUrl(props.projectRoot, props.path)
+    window.open(url, '_blank', 'noopener')
+    return
+  }
+  if (showRendered.value) {
+    showRendered.value = false
+    return
+  }
+  showRendered.value = true
+  if (renderedContent.value !== null) return
+  rendering.value = true
+  try {
+    const result = await api.codeFile(props.taskId, props.path)
+    renderedContent.value = result.content
+    renderedTruncated.value = result.truncated
+  } catch (error) {
+    renderedContent.value = `读取失败：${(error as Error).message}`
+    renderedTruncated.value = false
+  } finally {
+    rendering.value = false
+  }
+}
+
+const previewLabel = computed(() => {
+  if (isHtml.value) return '预览'
+  return showRendered.value ? '查看改动' : '预览'
+})
+
+const previewTitle = computed(() =>
+  isHtml.value ? '在新窗口打开渲染后的 HTML' : '显示渲染后的文档',
+)
+
+// 弹窗常驻、只换文件：切到别的文件时回到 diff 视图，全文缓存按文件读。
+watch(
+  () => props.path,
+  () => {
+    showRendered.value = false
+    renderedContent.value = null
+    renderedTruncated.value = false
+    rendering.value = false
+  },
+)
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') emit('close')
 }
@@ -76,7 +138,16 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             <em class="del">-{{ stats.del }}</em>
           </span>
           <button
-            v-if="!loading && lines.length"
+            v-if="canPreview"
+            type="button"
+            class="btn ghost small"
+            :title="previewTitle"
+            @click="preview"
+          >
+            {{ previewLabel }}
+          </button>
+          <button
+            v-if="!loading && lines.length && !showRendered"
             type="button"
             class="btn ghost small"
             @click="changesOnly = !changesOnly"
@@ -87,10 +158,20 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
       </header>
 
-      <p v-if="truncated" class="file-modal-hint">改动较大，当前只显示前面一部分。</p>
+      <p v-if="showRendered ? renderedTruncated : truncated" class="file-modal-hint">
+        {{ showRendered ? '文件较大，预览只显示前面一部分。' : '改动较大，当前只显示前面一部分。' }}
+      </p>
 
       <div class="file-modal-body diff-modal-body">
         <p v-if="loading" class="empty">加载中…</p>
+        <template v-else-if="showRendered">
+          <p v-if="rendering" class="empty">加载中…</p>
+          <div
+            v-else
+            class="markdown file-markdown"
+            v-html="renderMarkdown(renderedContent ?? '')"
+          ></div>
+        </template>
         <pre v-else class="diff-canvas"><span
           v-for="(line, index) in visibleLines"
           :key="index"

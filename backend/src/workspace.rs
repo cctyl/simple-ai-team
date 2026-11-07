@@ -1076,6 +1076,21 @@ impl TaskWorkspace {
         self.root.join("logs")
     }
 
+    /// 项目级元数据目录：`<项目>/.ai-team`（旧布局退回会话根目录）。
+    /// 跨会话共享的数据放这里——比如后台进程台账，"这个项目在跑什么"
+    /// 是项目的事，不是哪个会话的事。
+    pub fn project_meta_dir(&self) -> PathBuf {
+        match &self.work_dir {
+            Some(dir) => meta_base(dir),
+            None => self.root.clone(),
+        }
+    }
+
+    /// 项目级后台进程目录：`<项目>/.ai-team/runtime`。
+    pub fn project_runtime_dir(&self) -> PathBuf {
+        self.project_meta_dir().join("runtime")
+    }
+
     pub fn timeline_path(&self) -> PathBuf {
         self.root.join("logs/timeline.md")
     }
@@ -1134,11 +1149,13 @@ impl TaskWorkspace {
         max + 1
     }
 
-    /// 列出会话元数据里可预览的文件（docs / report / changes / logs / input）。
+    /// 列出会话元数据里可预览的文件（docs / report / changes / logs / input / assign）。
     /// 项目源码不在元数据目录里，文件面板不展示大仓库内容。
     pub fn file_entries(&self) -> Vec<FileEntry> {
         let mut entries = Vec::new();
-        for sub in ["input", "docs", "prototype", "report", "code", "changes", "logs"] {
+        for sub in [
+            "input", "docs", "prototype", "report", "code", "changes", "logs", "assign",
+        ] {
             collect_entries(&self.root.join(sub), &self.root, 0, &mut entries);
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1167,20 +1184,27 @@ impl TaskWorkspace {
         Ok((text, truncated))
     }
 
-    /// 把任务内相对路径解析成绝对路径，并确保没有跳出任务目录。
+    /// 把任务内路径解析成绝对路径，并确保没有跳出任务目录。
+    ///
+    /// 既接受任务内的相对路径（文件列表、文件树），也接受任务内的绝对路径：
+    /// `state.artifacts` 里存的是绝对路径（提示词要直接用），前端「硬证据」按钮
+    /// 会把它原样传回来。绝对路径一样要落在任务目录内，越界与 `..` 一律拒绝。
     pub fn resolve_inside(&self, relative: &str) -> Result<PathBuf> {
-        let rel = Path::new(relative);
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            bail!("非法的文件路径：{relative}");
-        }
         let root = std::fs::canonicalize(&self.root)
             .with_context(|| format!("任务目录不存在：{}", self.root.display()))?;
-        let target = std::fs::canonicalize(self.root.join(rel))
-            .with_context(|| format!("文件不存在：{relative}"))?;
+        let given = Path::new(relative);
+        let target = if given.is_absolute() {
+            std::fs::canonicalize(given).with_context(|| format!("文件不存在：{relative}"))?
+        } else {
+            if given
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                bail!("非法的文件路径：{relative}");
+            }
+            std::fs::canonicalize(root.join(given))
+                .with_context(|| format!("文件不存在：{relative}"))?
+        };
         if !target.starts_with(&root) {
             bail!("非法的文件路径：{relative}");
         }
@@ -2096,6 +2120,31 @@ mod tests {
             ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
             "report/REPORT.md"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_inside_accepts_task_absolute_paths_but_not_outside() {
+        let base = std::env::temp_dir().join(format!("ai-team-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(ws.dev_report_archive_path(), "report").unwrap();
+
+        // 相对路径照旧可用。
+        assert!(ws.resolve_inside("report/REPORT.md").is_ok());
+        // artifacts 里存的是绝对路径，前端原样点开也要能读。
+        let absolute = ws.dev_report_archive_path().display().to_string();
+        assert!(ws.resolve_inside(&absolute).is_ok());
+        assert_eq!(
+            ws.read_text_file(&absolute, 1024).unwrap().0.trim(),
+            "report"
+        );
+
+        // 越界仍然拒绝：任务目录外的绝对路径、以及带 `..` 的相对路径。
+        let outside = base.join("outside.md");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(ws.resolve_inside(&outside.display().to_string()).is_err());
+        assert!(ws.resolve_inside("../outside.md").is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

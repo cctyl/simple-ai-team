@@ -215,6 +215,9 @@ impl Reporter {
     }
 
     /// agent 的动作流水（读取文件、写代码、跑命令……）。
+    ///
+    /// `agent` 只能是英文 id（`pm` / `dev`）：事件流与 `timeline.md` 一律存英文，
+    /// 中文标签由前端映射，避免同一字段两套写法。
     pub fn action(&self, agent: &str, detail: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
         self.console_line(&format!("[{agent}] {detail}"));

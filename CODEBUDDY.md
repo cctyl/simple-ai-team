@@ -1,122 +1,80 @@
-# CODEBUDDY.md
+# CODEBUDDY.md This file provides guidance to CodeBuddy when working with code in this repository.
 
-This file provides guidance to CodeBuddy when working with code in this repository.
+## 环境前置
+
+Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 都要能在 PATH 里执行（`pi --version` / `codebuddy --version`）。根目录 `.bat` 脚本还依赖 `pythonw`。首次部署先跑 `cargo run -- doctor` 自检，不消耗模型额度。
+
+`backend/README.md` 是权威的启动与接口说明；`docs/README.md` 中「初步流程 / 设计方案」等链接指向已不存在的文件，`docs/prototype/v2_*/README.md` 描述的是旧版 REQ/Patch/Ops 状态机，都与当前聊天驱动实现不符，以代码和 `backend/README.md` 为准。
 
 ## 常用命令
 
-### 后端（Rust，edition 2024，需 Rust 1.85+）
+### 后端（在 `backend/` 下执行）
 
-```powershell
-cd backend
-cargo build
-cargo test                                    # 全部单元测试
-cargo test <名称子串>
-cargo run -- doctor                           # 环境自检（不消耗模型额度）
-cargo run -- doctor --dir D:\某个项目          # 顺带检查目标目录可写
-cargo run -- serve --port 8787                 # 启动 Web（只绑 127.0.0.1）
-cargo run -- list                             # 列出历史会话
-cargo run -- show [任务ID] --tail 60           # 状态、目录、时间线
-```
+| 命令 | 说明 |
+|---|---|
+| `cargo build` | 编译出 `target/debug/ai-team.exe`，即 `restart-backend.bat` 与 `scripts/launch.py` 期望的可执行文件。 |
+| `cargo run -- doctor` | 环境自检：CLI 可执行性、模型列表、目录可写；不启动服务、不调用模型。加 `--dir <路径>` 顺带检查该目录。失败退出码 2。 |
+| `cargo run -- serve --port 8787` | 启动唯一的常驻进程（axum），只绑 `127.0.0.1`。`--static-dir` 可覆盖默认的 `../web/dist`。打开 `http://127.0.0.1:8787`。 |
+| `cargo run -- list` / `cargo run -- show <任务ID> --tail 30` | 只读查看跨工作区会话列表，或单个会话的状态、会话 ID、产物、状态迁移与时间线尾部。排查线上状态时优先用它们，不要手改 `state.json`。 |
+| `cargo test` | 运行后端全部单元测试（集中在 `protocol` / `prompts` / `state` / `workspace` / `procs` / `config` / `server` 等模块的 `#[cfg(test)]`）。 |
+| `cargo test <名称过滤>` | 跑单个测试，例如 `cargo test every_template_placeholder_is_provided`；加 `-- --nocapture` 看输出。改动 `backend/prompts/*.md` 后必须跑该测试，它保证所有 `{{KEY}}` 占位符都被提供。 |
+| `cargo fmt -- --check` / `cargo clippy` | 仓库没有自定义 rustfmt/clippy 配置，用标准 Rust 工具做格式与静态检查。 |
 
-只保留 Web 模式：不再有 `run` 子命令，也不可能一条命令跑完。
+### 前端（在 `web/` 下执行）
 
-### 前端（Vue 3 + TypeScript + Vite，Node 18.20+）
+| 命令 | 说明 |
+|---|---|
+| `npm ci` | 依据 `package-lock.json` 安装依赖（`restart-frontend.bat` 用的是 `npm install`，仅在 `node_modules` 不存在时执行）。 |
+| `npm run dev` | Vite 开发服务器 `127.0.0.1:8788`，`/api` 代理到 8787。必须与后端同时运行。 |
+| `npm run build` | 实际是 `vue-tsc -b && vite build`，输出到 `web/dist`，由 Rust 后端以 SPA fallback 托管，生产环境同源、无需代理。这是前端唯一的类型检查关口。 |
+| `npm run preview` | 本地预览 `web/dist`。 |
 
-```powershell
-cd web
-npm install
-npm run dev            # http://127.0.0.1:8788，/api 代理到 8787
-npm run build          # vue-tsc -b + vite build
-```
+`package.json` 没有 lint 与 test 脚本，前端没有测试用例；`tsconfig.app.json` 开启 `noUnusedLocals` / `noUnusedParameters` / `erasableSyntaxOnly`，未使用变量会直接让 build 失败。
 
-### Windows 脚本
+### 根目录一键脚本（Windows）
 
-`restart-backend.bat`（8787）、`restart-frontend.bat`（8788），日志在 `logs/`。
+| 命令 | 说明 |
+|---|---|
+| `restart-backend.bat` | `taskkill /F /T /IM ai-team.exe` → `cargo build` → `pythonw scripts/launch.py backend`（分离进程、隐藏窗口），日志追加到 `logs/backend.log`。 |
+| `restart-frontend.bat` | 按 8788 端口找到并杀掉旧进程 → 必要时 `npm install` → `pythonw scripts/launch.py frontend`，日志 `logs/frontend.log`，访问 `http://127.0.0.1:8788`。 |
+| `python scripts/launch.py backend\|frontend` | 单独后台拉起某一端；backend 直接执行 `ai-team.exe serve`，端口取 CLI 默认值。 |
 
-## 测试
-在当前目录下的 workspace 目录下，创建测试项目，或选择之前的项目来进行测试。
+**关键约束：不要在脚本里 `set PORT=…`。** 该变量会被子进程继承并传给 agent 及它启动的项目进程，导致用户项目绑到框架端口；`procs.rs` 在启动托管进程前会显式 `env_remove("PORT")`。端口 8787（后端）、8788（Vite）、10000 起（被开发产品自用，由 PM 在 HANDOFF 中分配）。
 
-## 架构
+## 架构总览
 
-权威流程文档：`docs/初步流程.md`。改动流程/状态/产物前先读它。
+这是一个「AI 团队调度器」：网页是唯一入口，用户在聊天里提需求，PM（默认 `pi`）判断自己做文档/原型还是派发给开发（CLI 可配），框架负责拉起子进程、校验文件、推进状态。**调度器自身不在目标项目里跑代码**——开发进程的 cwd 是用户在界面里打开的目录。
 
-### 大图
+三条铁律贯穿全部设计（`backend/README.md`）：agent 之间不直接通讯，一切经框架中转；**文件才是事实**，文档、`REPORT.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，模型口头说「做完了」不算；记忆靠会话 ID，角色（PM/开发）与 CLI 类型（pi/codebuddy）是两个正交维度，四种组合都支持。
 
-```
-你 ──聊天──> 框架 ai-team（Rust）──spawn──> PM（pi）
-                    │                        （写文档、判断派发、检查）
-                    └──spawn──> 开发（codebuddy）（改项目目录源码）
-```
+### 一次请求的真实链路
 
-- **agent 之间不直接通信**，全部经框架 + 磁盘中转。
-- **agent 是短命子进程**，记忆靠会话 ID（pi 固定 ID；codebuddy 抓 `session_id` 后 `--resume`）。
-- **完成判定只看文件**：三份文档、`report/REPORT.md`、`REVIEW-<n>.md` 的 `CHECK:` 行。
+没有轮询式 scheduler loop，系统完全由 HTTP 驱动。`server.rs` 是唯一的常驻进程（`AppState` 持有任务锁、聊天锁、`jobs`/`chats` 两套独立的 watch 取消通道、PM 串行门、幂等键、意图表）。`POST /chat` 立即返回 202，后台拉起短命的 PM 进程；PM 在提示词指引下用 `curl` 调用 `/api/tasks/{id}/control/*`（头 `X-AiTeam-Token`，令牌在会话目录 `control.token`），`register_intent()` 只把意图存进 `AppState.intents` 就返回 202；**等 PM 进程退出后**，后台任务 `take_intent()` 再 `tokio::spawn` 长任务交给 `orchestrator::Runner`。因此 `/dev`、`/plan`、`/prototype` 的 202 只代表「已受理/排队」，真正执行在本轮聊天结束之后；`CONTROL_RULE` 硬性禁止 PM 把 202 说成「已完成」。聊天回复经 SSE 的 `chat` 事件与前端轮询收取，刷新页面不中断。
 
-### 唯一状态机
+`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Delivered`，检查 FAIL 则 `DevFixing → Reviewing`，任意失败或打回超 `maxRejectCount`（默认 5）转 `Paused`。转移写 history 与 `updated_at`，`pause()` 清 `job`；`paused_from()` 从 history 反查以便精准重试。`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → 删旧 → rename 的原子写。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态；把锁交给后台任务前的 `reload()` 会重读磁盘。唯一真正的循环是 `review_loop()`（PASS 交付、FAIL 打回修复）。启动时 `pause_interrupted_tasks` 把残留 busy 任务转 Paused。
 
-```
-Chatting → DocsGenerating → DevRunning → Reviewing → Delivered
-                                  ↑           │
-                                  └── DevFixing
-（异常 → Paused）
+### 提示词、子进程与「文件即事实」
 
-旁路：Chatting/Delivered ──按钮「项目说明书」──> ContextGenerating ──> 回到原状态
-```
+`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 10 个模板，`render()` 只做 `{{KEY}}` 替换，并有单测保证占位符不漏。动态片段（续聊说明、`control_rule`、`background_rule`）在 `orchestrator.rs` 里拼装，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。改提示词的行为约定时，要同时看模板与 `orchestrator.rs` 里注入的片段。
 
-没有文档确认、没有验收确认、没有 REQ/Patch/Ops 三种模式。
+`agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；有超时、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 
-### PM 怎么触发开发
+验收全部落在 `workspace.rs` 的校验函数里：三份文档各 ≥80 字节且含 `AC-<数字>：` 条目，`REPORT.md` ≥50 字节，`REVIEW-n.md` 必须真实存在且 `protocol.rs` 倒序解析出 `CHECK: PASS/FAIL`（先判 FAIL，容忍大小写/反引号/中文）；缺结论会补发 `PM_RECHECK` / `PM_REVIEW_REMIND`，仍无文件即 Paused。`PROTOTYPE: DONE`、`DEV: DONE` 之类的标记只是非阻断告警。文档/产物校验失败按 `artifactRetry`（默认 2）重发补写指令；交付时由**调度器自己**写 `DELIVERY.md` 与 `docs/CHANGELOG.md`，再让 PM 用同一会话汇报。
 
-框架给 PM 一份提示词，里面写死控制接口：
+### 数据分层与会话目录
 
-```
-POST {CONTROL_URL}/api/tasks/{TASK_ID}/control/dev
-Header: X-AiTeam-Token: {CONTROL_TOKEN}
-Body:   {"goal":"<任务书：目标/范围/不做/验收>","reason":"...","fresh":true|false}
-```
+`backend/config.json` 是静态默认值（`workspaceRoot`、pm/dev 的 cli/command/timeout、`maxRejectCount`、`artifactRetry`、`settingsDb`），**永不回写**；设置面板的改动存 SQLite `backend/data/ai-team.db`（`store.rs`，短开短关连接，含 `agent_settings` 与 `workspaces` 表，保存后内存热加载）。工作区路径 canonicalize 后登记为 `ws-N`，删除只移记录。
 
-- `goal` 是 PM 写好的**任务书**，不是用户原话；少于 20 字直接 400。
-- 接口**只登记意图并立即返回**（202 / 400 / 409 / 401），不抢任务锁、不跑长任务。
-- 等 PM 进程退出、聊天请求收尾后，`server.rs::send_chat` 重新读 `state.json`，
-  把锁句柄移交给 `tokio::spawn`：先把任务书写进 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），再「开发 → 检查」。
-- 用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不转给开发。
-- 开发运行中再次派发 → **409「正在运行中，请先停止开发」**。
-- 没有调用接口 = PM 自己处理完了，框架不调度。
+会话目录在**用户项目**里：`<项目>/.ai-team/task-{工作区序号}-{时间戳}/`，含 `assign/ASSIGN.md`（旧任务书归档为 `ASSIGN-00N.md`）、`input/REQUIREMENT.md`、`docs/`、`report/`、`logs/`、`chat.jsonl`、`control.token`、`state.json`；`.ai-team/.gitignore` 自动写 `*` 以免污染用户仓库。项目级 `<项目>/.ai-team/runtime/processes.json` 是 `/control/exec` 的长跑进程台账，同项目所有会话共享可见可停。原型写到项目 `docs/prototype/`，`POST /context` 让 PM 在项目根生成/增量合并 `AGENTS.md`（≥400 字节 + 5 个必需章节）。旧布局 `<root>/task-*/code`、`docs/iterations/REQ-xxx/`、旧原型 URL、旧 state 值都有兼容兜底，改动目录结构时不要顺手删掉。
 
-### 模块（backend/src）
+### 前端
 
-- `orchestrator.rs`：`Runner` 提供 `chat` / `chat_readonly` / `generate_docs` /
-  `dev_and_review` / `run_assigned` / `resume_paused` / `commit`；检查 PASS 直接写交付摘要。
-- `state.rs`：`StageStatus`（7 个状态）+ `TaskState`（含 `job` 运行态、`control_token`）；
-  旧状态值在反序列化时归一化。
-- `server.rs`：REST + SSE；`/control/*` 控制接口；`jobs`/`chats` 两套暂停通道；
-  `POST /tasks/{id}/context` 是用户按钮入口（生成 `AGENTS.md`，不经 PM 聊天）；
-  `intents` 意图表；每任务一把 `pm_gates` 串行锁，避免只读聊天和后台复审同时调用 PM。
-- `agent/mod.rs`：启动子进程、stdin 喂提示词、事件流解析、超时杀进程树；
-  暂停只认 `true`，通道关闭不再当成取消。
-- `workspace.rs`：目录约定、产物校验、路径安全；`docs_relative()` 优先扁平 `docs/`，
-  旧会话回退到最新的 `docs/iterations/REQ-xxx/`；`archive_docs()` 归档旧文档。
-- `prompts.rs` + `prompts/*.md`：编译期内嵌。`pm_chat.md` 是唯一入口，
-  负责判断"自己做还是派给开发"，并给出 curl 模板。
+`web/src/App.vue` 是唯一的容器与状态持有者（无 router、无 Pinia），所有 API 调用、SSE/轮询生命周期、面板拖拽、弹窗都在这里；子组件只留少量本地 UI 状态，真正数据源始终是后端，`loadXxx` 里用 `currentId` 比对防串台。`api.ts` 把所有请求硬编码前缀 `/api`；`vite.config.ts` 把 8788 的 `/api` 代理到 8787，后端 CORS 白名单也只放 8788 —— 端口或前缀变更必须三处同步。SSE 连接时后端先回放最近 300 条事件再推实时流，而 `/activity` 从 `timeline.md` 反解析出的是同一批事件，所以前端按内容键去重是必需的。`localStorage` 只存 UI 偏好（面板宽度、折叠分组、上次目录、模型列表缓存）；`chatRunning` 是刷新后恢复乐观态的唯一依据。生产构建由 Rust 后端 `ServeDir` + `ServeFile` 作 SPA fallback 托管 `web/dist`，找不到 dist 时只提供 API。
 
-### 前端（web/src）
+### 跨模块的不变量
 
-- 三栏：`SessionSidebar` + `ChatPanel` + `RightPanel`；右栏宽度可拖动（`.panel-resizer`，
-  宽度存 `localStorage` 的 `ai-team.panel-width`，双击复位）。
-- `StatusBar.vue` 只有一行文字（状态 + 执行者 + 用时 + 错误）。
-- 没有 `ActionBar`，聊天里没有动作卡/变更卡；所有推进靠打字。
-- `RightPanel` 顶部有唯一的「暂停 / 继续」控件。
-- 「产物 / 项目」两个页签的列表都走 `FileTree.vue`：扁平路径拆成目录树，
-  目录可折叠，列表只显示文件名、完整路径放 `title`。
-- `api.ts` 是全部 HTTP 的类型化客户端，`Task` 只保留 `job`、`pausedFrom` 等字段。
-
-## 修改代码时的注意点
-
-- 任何"完成判定"必须文件证据驱动，模型自述永远不当门槛。
-- `state.json` 原子写；新增状态要同步 `StageStatus::label/actor/is_busy` 与前端 `Status`。
-- 排查 agent 行为先看 `logs/<阶段>.prompt.md` 和 `logs/<阶段>.jsonl`。
-- 产物路径一律经 `workspace.rs` 动态解析，不要硬编码 `docs/`；代码路径用 `ws.code_dir()`。
-- 新字段要 `#[serde(default)]` 兼容旧 `state.json`；会话列表必须过滤 `hidden`。
-- 用户输入的目录走 `workspace::canonical_dir()`，展示用 `display_path()`。
-- agent 行为规则优先改 `prompts/*.md`（软约束），校验类硬规则改 `workspace.rs`。
-- 文档与代码不一致时以代码为准，并同步更新 `docs/初步流程.md` 与 `backend/README.md`。
+- **Windows 进程标志**：所有子进程带 `CREATE_NO_WINDOW`；`/exec` 额外加 `CREATE_NEW_PROCESS_GROUP`。**禁止 `cmd /C` 外套 `DETACHED_PROCESS`**，实测会让子进程 stdout 丢失、日志恒为 0 字节。agent 是短命子进程，它自己用 shell 起的服务会随进程树被回收，所以 dev server、预览服务、数据库这类长跑进程必须交给 `/control/exec` 托管。
+- **cwd 分工是硬耦合**：PM 的 cwd 是元数据目录 `ws.root`，开发的 cwd 是用户真实项目 `ws.code_dir()`；提示词里 `WORK_DIR` 与 `TASK_DIR` 严格区分，开发模板明令不许改 `docs/` / `input/`。
+- **路径与鉴权层层设防**：任务 ID 拒绝路径分隔符与 `..`，`resolve_inside` / `resolve_under` 一律 canonicalize 后 `starts_with(root)`；`/api/file/{*path}` 的绝对路径必须落在已登记工作区内；`/control/*` 校验每会话令牌，UI 侧 `/tasks/{id}/pause|resume` 不需要；服务只监听 127.0.0.1。读取有容量上限（文本 512KB、资源 12MB、diff 4000 行）。
+- **软删除**：`deleteTask` / `removeWorkspace` 只置 `state.hidden` 或移注册记录，文件、日志、代码全部保留。
+- **git 边界**：`git.rs` 只读，用 `gix` + `similar` 不起子进程；唯一写操作是 `workspace.rs::commit_paths`，只暂存实际改动、排除 `.ai-team/`、不自动 `git init`。PM 被明令不许自己执行 git。

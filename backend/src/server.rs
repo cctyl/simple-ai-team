@@ -6,7 +6,7 @@ use crate::opener;
 use crate::orchestrator::Runner;
 use crate::state::{Artifacts, StageStatus, TaskState, Transition};
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
-use crate::timeline::EventBus;
+use crate::timeline::{EventBus, TimelineEvent};
 use crate::workspace::{self, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
 use axum::{
@@ -138,6 +138,25 @@ impl AppState {
             .lock()
             .expect("聊天信号锁不应中毒")
             .remove(id);
+    }
+
+    /// 该任务是否正在后台回复聊天。刷新页面不影响后台执行，前端据此显示「PM 正在思考」。
+    fn chat_running(&self, id: &str) -> bool {
+        self.chats
+            .lock()
+            .expect("聊天信号锁不应中毒")
+            .contains_key(id)
+    }
+
+    /// 聊天收尾事件：前端据此刷新对话并结束「PM 正在思考」。
+    fn publish_chat_event(&self, id: &str, text: String) {
+        self.bus.publish(TimelineEvent {
+            task_id: id.to_string(),
+            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            kind: "chat".to_string(),
+            agent: Some("pm".to_string()),
+            text,
+        });
     }
 
     /// 暂停：优先停后台长任务；没有长任务时才停正在回复的聊天。
@@ -313,6 +332,8 @@ struct TaskDto {
     artifacts: Artifacts,
     history: Vec<Transition>,
     has_chat: bool,
+    /// 是否正在后台回复聊天（刷新页面后前端据此恢复「PM 正在思考」）。
+    chat_running: bool,
 }
 
 /// 一行状态用的运行态信息。
@@ -349,7 +370,7 @@ fn status_key(status: StageStatus) -> String {
         .unwrap_or_default()
 }
 
-fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
+fn task_dto(state: &TaskState, ws: &TaskWorkspace, chat_running: bool) -> TaskDto {
     // 老会话的标题还停在「新会话」：用聊天记录里的第一条用户消息兜底。
     let title = if state.title.trim() == crate::state::DEFAULT_TITLE {
         crate::chat::first_user_text(&ws.chat_path())
@@ -389,6 +410,7 @@ fn task_dto(state: &TaskState, ws: &TaskWorkspace) -> TaskDto {
         artifacts: state.artifacts.clone(),
         history: state.history.clone(),
         has_chat: ws.chat_path().is_file(),
+        chat_running,
     }
 }
 
@@ -430,7 +452,7 @@ async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto
             }
             // 会话就在这个目录下被扫出来，归属由目录决定，不认 state.json 里的旧 ID。
             ws.workspace_id = Some(scope.workspace_id.clone());
-            items.push(task_dto(&state, &ws));
+            items.push(task_dto(&state, &ws, app.chat_running(&ws.task_id)));
         }
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -569,6 +591,18 @@ async fn open_workspace_external(
         .find(|scope| scope.workspace_id == id)
         .ok_or_else(|| ApiError::not_found("工作区不存在，请重新打开目录"))?;
     opener::open_path(&scope.path, target)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/tasks/{id}/open`：用系统默认文件管理器打开本会话的产物目录
+/// （`<项目>/.ai-team/task-*`，docs / report / logs 都在这里）。
+async fn open_task_dir(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    opener::open_path(&ws.root, opener::OpenTarget::Explorer)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -824,8 +858,37 @@ async fn create_task(
         if let Some(task_id) = app.cached_create(key) {
             let ws = open_ws(&app, &task_id)?;
             let state = load_state(&ws)?;
-            return Ok(Json(task_dto(&state, &ws)));
+            return Ok(Json(task_dto(&state, &ws, app.chat_running(&task_id))));
         }
+    }
+
+    // 同一工作区里如果已有「刚创建、一句话没说」的空会话，直接返回它：
+    // 无论重复触发来自哪里（双击、重试、网络重发），都不会冒出第二个空会话。
+    // 真正想开新会话时，只要在旧会话里说过话，这里就不再拦。
+    let meta = workspace::meta_base(std::path::Path::new(&record.path));
+    for candidate in TaskWorkspace::list(&meta).unwrap_or_default() {
+        let Ok(state) = load_state(&candidate) else {
+            continue;
+        };
+        if state.hidden
+            || state.workspace_id.as_deref() != Some(record.id.as_str())
+            || state.status != StageStatus::Chatting
+            || state.status.is_busy()
+            || app.is_executing(&candidate.task_id)
+        {
+            continue;
+        }
+        if chat::first_user_text(&candidate.chat_path()).is_some() {
+            continue;
+        }
+        if !created_within_minutes(&state.created_at, 10) {
+            continue;
+        }
+        return Ok(Json(task_dto(
+            &state,
+            &candidate,
+            app.chat_running(&candidate.task_id),
+        )));
     }
 
     let seq = workspace_seq(&record.id);
@@ -844,7 +907,7 @@ async fn create_task(
     if let Some(key) = request_id.as_deref() {
         app.remember_create(key, &ws.task_id);
     }
-    Ok(Json(task_dto(&runner.state, &ws)))
+    Ok(Json(task_dto(&runner.state, &ws, app.chat_running(&ws.task_id))))
 }
 
 /// `DELETE /api/tasks/{id}`：软删除。任务目录与项目文件一律保留。
@@ -855,7 +918,7 @@ async fn delete_task(
     let ws = open_ws(&app, &id)?;
     let mut state = load_state(&ws)?;
     if state.hidden {
-        return Ok(Json(task_dto(&state, &ws)));
+        return Ok(Json(task_dto(&state, &ws, app.chat_running(&id))));
     }
     if state.status.is_busy() || app.is_executing(&id) {
         return Err(ApiError::conflict(
@@ -870,12 +933,14 @@ async fn delete_task(
 
     state.set_hidden(true);
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    // 会话删掉后没人再管这些托管进程，顺手停掉，避免残留监听端口。
+    let _ = crate::procs::stop(&ws, "");
     let _ = chat::append(
         &ws.chat_path(),
         &ChatMessage::new("event", "会话已从列表删除（文件仍保留在 .ai-team 下）"),
     );
     drop(guard);
-    Ok(Json(task_dto(&state, &ws)))
+    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
 }
 
 async fn get_task(
@@ -884,7 +949,7 @@ async fn get_task(
 ) -> Result<Json<TaskDto>, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    Ok(Json(task_dto(&state, &ws)))
+    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -907,7 +972,7 @@ async fn rename_task(
     state.updated_at = crate::state::timestamp();
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
     let _ = std::fs::write(ws.root.join("logs/task.txt"), format!("{title}\n"));
-    Ok(Json(task_dto(&state, &ws)))
+    Ok(Json(task_dto(&state, &ws, app.chat_running(&id))))
 }
 
 async fn chat_history(
@@ -927,7 +992,7 @@ async fn send_chat(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<ChatRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if req.message.chars().count() > 8000 {
         return Err(ApiError::bad_request("消息太长（上限 8000 字）"));
     }
@@ -935,7 +1000,7 @@ async fn send_chat(
     let state = load_state(&ws)?;
     // 任何阶段都允许发消息：执行中一律走只读聊天，由 PM 串行锁排队。
     let readonly = state.status.is_busy();
-    let _chat_guard = app
+    let chat_guard = app
         .chat_locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
@@ -949,51 +1014,76 @@ async fn send_chat(
         )
     };
 
-    let mut runner = Runner::open(
-        &app.cfg(),
-        ws,
-        Some(app.bus.clone()),
-        app.control_url.clone(),
-    )
-    .map_err(ApiError::internal)?;
-    runner.set_pm_gate(app.pm_gate(&id));
-    runner.set_cancel(app.register_chat(&id));
-    let reply_result = if readonly {
-        runner.chat_readonly(&req.message).await
-    } else {
-        runner.chat(&req.message).await
-    };
-    app.clear_chat(&id);
-    let reply = reply_result.map_err(ApiError::internal)?;
-
-    // PM 通过控制接口登记了派发意图：等它退出、聊天收尾后，再把锁交给后台任务。
-    if !readonly {
-        if let Some(intent) = app.take_intent(&id) {
-            if let Some(guard) = task_guard {
-                runner.reload().map_err(ApiError::internal)?;
-                let pause_rx = app.register_job(&id);
-                runner.set_cancel(pause_rx);
-                let app_bg = app.clone();
-                let task_id = id.clone();
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let result = match intent.kind {
-                        IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
-                        IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
-                        IntentKind::Dev => {
-                            runner.run_assigned(&intent.goal, &intent.reason).await
-                        }
-                    };
-                    if let Err(err) = result {
-                        eprintln!("[调度] 执行失败：{err:#}");
-                    }
-                    app_bg.clear_job(&task_id);
-                });
-                return Ok(Json(json!({ "reply": reply, "dispatched": true })));
+    // 聊天放进后台执行：浏览器刷新/断开只结束 HTTP 请求，不再连带杀掉 PM。
+    // 前端拿 202 立即返回，靠 SSE 的 chat 事件和轮询收结果。
+    let chat_rx = app.register_chat(&id);
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let pm_gate = app.pm_gate(&id);
+    let control_url = app.control_url.clone();
+    let app_bg = app.clone();
+    let task_id = id.clone();
+    let message = req.message;
+    tokio::spawn(async move {
+        let _chat_guard = chat_guard;
+        let mut runner = match Runner::open(&cfg, ws, Some(bus.clone()), control_url) {
+            Ok(runner) => runner,
+            Err(err) => {
+                app_bg.clear_chat(&task_id);
+                app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
+                return;
+            }
+        };
+        runner.set_pm_gate(pm_gate);
+        runner.set_cancel(chat_rx);
+        let reply_result = if readonly {
+            runner.chat_readonly(&message).await
+        } else {
+            runner.chat(&message).await
+        };
+        app_bg.clear_chat(&task_id);
+        match &reply_result {
+            Ok(_) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
+            Err(err) => {
+                app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
+                eprintln!("[聊天] PM 回复失败：{err:#}");
             }
         }
-    }
-    Ok(Json(json!({ "reply": reply, "dispatched": false })))
+
+        // PM 通过控制接口登记了派发意图：聊天收尾后，把锁交给后台任务。
+        if !readonly && reply_result.is_ok() {
+            if let Some(intent) = app_bg.take_intent(&task_id) {
+                if let Some(guard) = task_guard {
+                    if let Err(err) = runner.reload() {
+                        eprintln!("[调度] 重新加载任务状态失败：{err:#}");
+                    } else {
+                        let pause_rx = app_bg.register_job(&task_id);
+                        runner.set_cancel(pause_rx);
+                        let app_job = app_bg.clone();
+                        let job_task_id = task_id.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            let result = match intent.kind {
+                                IntentKind::Plan => {
+                                    runner.run_plan(intent.fresh, &intent.goal).await
+                                }
+                                IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
+                                IntentKind::Dev => {
+                                    runner.run_assigned(&intent.goal, &intent.reason).await
+                                }
+                            };
+                            if let Err(err) = result {
+                                eprintln!("[调度] 执行失败：{err:#}");
+                            }
+                            app_job.clear_job(&job_task_id);
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
 async fn resume_task(
@@ -1014,18 +1104,33 @@ async fn resume_task(
     let cfg = app.cfg();
     let bus = app.bus.clone();
 
-    // 讨论阶段的暂停继续要同步等 PM 回复，前端才能显示"PM 正在思考"并刷新结果。
+    // 讨论阶段的暂停继续同样放后台：刷新页面不再中断 PM 回复。
     if state.paused_from() == Some(StageStatus::Chatting) {
         let chat_rx = app.register_chat(&id);
-        let mut runner = Runner::open(&cfg, ws, Some(bus), app.control_url.clone())
-            .map_err(ApiError::internal)?;
-        runner.set_pm_gate(app.pm_gate(&id));
-        runner.set_cancel(chat_rx);
-        let result = runner.resume_paused().await;
-        app.clear_chat(&id);
-        drop(guard);
-        result.map_err(ApiError::internal)?;
-        return Ok(StatusCode::OK);
+        let pm_gate = app.pm_gate(&id);
+        let control_url = app.control_url.clone();
+        let app_bg = app.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+                Ok(mut runner) => {
+                    runner.set_pm_gate(pm_gate);
+                    runner.set_cancel(chat_rx);
+                    runner.resume_paused().await
+                }
+                Err(err) => Err(err.context("打开任务失败")),
+            };
+            app_bg.clear_chat(&task_id);
+            match &result {
+                Ok(_) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
+                Err(err) => {
+                    app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
+                    eprintln!("[聊天] PM 回复失败：{err:#}");
+                }
+            }
+        });
+        return Ok(StatusCode::ACCEPTED);
     }
 
     let job_rx = app.register_job(&id);
@@ -1070,13 +1175,13 @@ async fn pause_task(
 async fn retry_chat(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
     if state.status.is_busy() {
         return Err(ApiError::conflict("PM 正在执行，暂不能重试"));
     }
-    let _chat_guard = app
+    let chat_guard = app
         .chat_locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
@@ -1085,18 +1190,35 @@ async fn retry_chat(
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能重试"))?;
 
-    let mut runner = Runner::open(
-        &app.cfg(),
-        ws,
-        Some(app.bus.clone()),
-        app.control_url.clone(),
-    )
-    .map_err(ApiError::internal)?;
-    runner.set_pm_gate(app.pm_gate(&id));
-    runner.set_cancel(app.register_chat(&id));
-    let reply = runner.retry_last_chat().await.map_err(ApiError::internal)?;
-    app.clear_chat(&id);
-    Ok(Json(json!({ "reply": reply })))
+    // 与 send_chat 一致：重试也在后台执行，刷新页面不影响。
+    let chat_rx = app.register_chat(&id);
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let pm_gate = app.pm_gate(&id);
+    let control_url = app.control_url.clone();
+    let app_bg = app.clone();
+    let task_id = id.clone();
+    tokio::spawn(async move {
+        let _chat_guard = chat_guard;
+        let _task_guard = _task_guard;
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_pm_gate(pm_gate);
+                runner.set_cancel(chat_rx);
+                runner.retry_last_chat().await
+            }
+            Err(err) => Err(err.context("打开任务失败")),
+        };
+        app_bg.clear_chat(&task_id);
+        match &result {
+            Ok(_) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
+            Err(err) => {
+                app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
+                eprintln!("[聊天] PM 回复失败：{err:#}");
+            }
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
 async fn task_events(
@@ -1167,6 +1289,15 @@ async fn activity_history(
         }
     }
     Ok(Json(events))
+}
+
+/// 会话是不是在 `minutes` 分钟内创建的（用于复用空会话的判断）。
+fn created_within_minutes(created_at: &str, minutes: i64) -> bool {
+    chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%d %H:%M:%S")
+        .map(|created| {
+            (chrono::Local::now().naive_local() - created).num_minutes() <= minutes
+        })
+        .unwrap_or(false)
 }
 
 fn parse_timeline_line(line: &str, task_id: &str) -> Option<crate::timeline::TimelineEvent> {
@@ -1654,6 +1785,108 @@ async fn control_commit(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ControlExecStart {
+    /// 完整命令行，由 agent 决定（例如 `npm run dev`）。
+    cmd: String,
+    /// 进程名：决定日志文件名，也用于后续查询/停止；为空时从命令行首词推导。
+    #[serde(default)]
+    name: String,
+    /// 工作目录，缺省是项目代码目录；显式指定时必须落在项目目录内。
+    #[serde(default)]
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlExecStop {
+    /// 为空表示停掉全部后台进程。
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /control/exec`：由框架托管启动一个长跑进程（不挂在 agent 的进程树里）。
+async fn control_exec_start(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ControlExecStart>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let running = crate::procs::list(&ws).map_err(ApiError::internal)?;
+    if let Some(existing) = running
+        .iter()
+        .find(|p| p.running && !req.name.trim().is_empty() && p.record.name == req.name.trim())
+    {
+        return Err(ApiError::conflict(format!(
+            "同名进程「{}」已在运行（PID {}），要重启请先调 stop",
+            existing.record.name, existing.record.pid
+        )));
+    }
+    let record = crate::procs::start(&ws, &req.cmd, &req.name, &req.cwd)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let log = crate::procs::log_display(&ws, &record.name);
+    let _ = chat::append(
+        &ws.chat_path(),
+        &ChatMessage::new(
+            "event",
+            &format!(
+                "后台进程「{}」已由框架启动（PID {}），日志：{}",
+                record.name, record.pid, log
+            ),
+        ),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "name": record.name,
+            "pid": record.pid,
+            "cwd": record.cwd,
+            "log": log,
+            "hint": "进程由框架托管，agent 退出不影响它；用 GET 同一地址查状态，POST .../exec/stop 停止",
+        })),
+    ))
+}
+
+/// `GET /control/exec`：列出后台进程与存活状态（agent 用它确认「起没起来」）。
+async fn control_exec_list(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let processes = crate::procs::list(&ws).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "processes": processes })))
+}
+
+/// `POST /control/exec/stop`：停止指定（或全部）后台进程。
+async fn control_exec_stop(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ControlExecStop>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let stopped = crate::procs::stop(&ws, &req.name)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    if !stopped.is_empty() {
+        let _ = chat::append(
+            &ws.chat_path(),
+            &ChatMessage::new(
+                "event",
+                &format!("后台进程已停止：{}", stopped.join("、")),
+            ),
+        );
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "stopped": stopped })),
+    ))
+}
+
 /// `POST /api/tasks/{id}/context`：让 PM 通读项目目录，在项目根生成 `AGENTS.md`。
 ///
 /// 与 `/control/*` 不同：这是用户点按钮发起的一次性动作，不经过 PM 聊天，
@@ -1942,6 +2175,7 @@ pub async fn serve(
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))
         .route("/tasks/{id}/file", get(read_file))
+        .route("/tasks/{id}/open", post(open_task_dir))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
         .route("/tasks/{id}/code", get(list_code_files))
@@ -1957,6 +2191,11 @@ pub async fn serve(
         .route("/tasks/{id}/control/pause", post(control_pause))
         .route("/tasks/{id}/control/resume", post(control_resume))
         .route("/tasks/{id}/control/commit", post(control_commit))
+        .route(
+            "/tasks/{id}/control/exec",
+            get(control_exec_list).post(control_exec_start),
+        )
+        .route("/tasks/{id}/control/exec/stop", post(control_exec_stop))
         .route("/tasks/{id}/pause", post(pause_task))
         .route("/tasks/{id}/resume", post(resume_task))
         .with_state(app_state);

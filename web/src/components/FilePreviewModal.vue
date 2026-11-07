@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { isHtmlPath, isMarkdownPath, projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 
 const props = defineProps<{
@@ -9,13 +10,21 @@ const props = defineProps<{
   imageUrl?: string | null
   truncated: boolean
   loading: boolean
+  /** 项目目录：HTML 预览用它拼出 `/api/file/...` 地址。 */
+  projectRoot?: string | null
 }>()
 
 const emit = defineEmits<{ close: [] }>()
 const raw = ref(false)
 
-const isMarkdown = computed(() => /\.(md|markdown)$/i.test(props.path))
+const isMarkdown = computed(() => isMarkdownPath(props.path))
+const isHtml = computed(() => isHtmlPath(props.path))
 const rendered = computed(() => renderMarkdown(props.content))
+
+/** 源码看 HTML 时给个预览入口：交给浏览器新窗口渲染（相对 css/js 也能带上）。 */
+function previewHtml() {
+  window.open(projectFileUrl(props.projectRoot, props.path), '_blank', 'noopener')
+}
 
 watch(
   () => props.path,
@@ -44,6 +53,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <a v-if="imageUrl" class="btn ghost small" :href="imageUrl" target="_blank" rel="noreferrer">
             新窗口打开
           </a>
+          <button
+            v-if="isHtml && !loading"
+            type="button"
+            class="btn ghost small"
+            title="在新窗口打开渲染后的 HTML"
+            @click="previewHtml"
+          >
+            预览
+          </button>
           <button
             v-if="isMarkdown && !loading && content && !imageUrl"
             type="button"

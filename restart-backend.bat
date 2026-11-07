@@ -1,13 +1,14 @@
 @echo off
+
 setlocal
 cd /d "%~dp0backend"
-set "PORT=8787"
 if not exist "..\logs" mkdir "..\logs"
 
-echo [backend] stopping old process on port %PORT%
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":%PORT%" ^| findstr "LISTENING"') do (
-    taskkill /F /T /PID %%P >nul 2>&1
-)
+rem 端口不在这里定义：ai-team 自己决定（`serve --port`，默认 8787，见 backend/src/cli.rs）。
+rem 以前这里写 set "PORT=8787"，这个变量会被框架继承、再传给 agent 和它启动的项目进程，
+rem 谁的项目也读 PORT 就会绑到框架的端口上。旧实例改为按进程名停掉，脚本里不再出现端口。
+echo [backend] stopping old ai-team.exe
+taskkill /F /T /IM ai-team.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 
 echo [backend] building, output: ..\logs\backend.log
@@ -24,5 +25,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [backend] done: http://127.0.0.1:%PORT%  log: logs\backend.log
+echo [backend] done, log: logs\backend.log
 exit /b 0

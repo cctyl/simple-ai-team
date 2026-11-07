@@ -9,6 +9,7 @@ mod git;
 mod models;
 mod opener;
 mod orchestrator;
+mod procs;
 mod prompts;
 mod protocol;
 mod server;

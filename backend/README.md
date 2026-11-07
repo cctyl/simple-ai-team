@@ -51,6 +51,8 @@ npm run dev        # 8788，/api 代理到 8787
 
 1. 左侧「打开目录」→ 新建会话（状态 `Chatting`）。
 2. 和 PM 聊需求。PM 只读回答、可以改文档，不改源码。
+   聊天由后台执行：`POST /chat`（含重试、暂停后继续聊天）立即返回 202，
+   回复经 SSE 的 `chat` 事件与轮询收取；**刷新页面不会中断 PM 回复**。
 3. PM 判断：
    - 文档/README/CHANGELOG/文案类 → 自己动手；
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
@@ -71,15 +73,38 @@ npm run dev        # 8788，/api 代理到 8787
 | POST | `/pause` | 停掉当前任务 |
 | POST | `/resume` | 从暂停处继续 |
 | POST | `/commit` | 受控 git 提交 |
+| GET | `/exec` | 列出框架托管的后台进程（`running` + 日志路径） |
+| POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd` 可选；同名在跑 409 |
+| POST | `/exec/stop` | 停止指定（`name`）或全部后台进程 |
 
 接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev`、`/plan`、`/prototype`
 的 **202 只代表“已受理/已排队”**，真正执行在本轮聊天结束、PM 退出之后；PM 收到 202
 只能说“已开始/已排队”，不能宣布“已生成/已完成”，完成以框架事件或文件为准。
 
+### 长跑进程（`/exec`）
+
+agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束、CLI 退出时被回收；CLI 的沙箱
+还会拦下 `start` / `Start-Process` / WMI 这类“创建分离进程”的动作。所以会持续占用端口、
+不返回的进程（dev server、预览服务、数据库）必须交给框架托管：
+
+- 框架直接 spawn（Windows 带 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`），不在 agent 的进程树里，agent 退出不影响；
+- 输出追加到 `<项目>/.ai-team/runtime/<name>.log`，不占用任何管道；进程退出时日志末尾追加 `进程退出（PID x，退出码 y）`；
+- PID、命令行、日志路径、`exitCode` 落 `<项目>/.ai-team/runtime/processes.json`——**台账按项目共享**，同一项目的任何会话（用各自的令牌）都能查、能停，不管进程是哪个会话启动的；
+- 启动前清掉继承来的 `PORT`：框架自己的端口不该顶掉项目端口；要指定端口就在 `cmd` 里写 `set PORT=8082&&...`；
+- `cwd` 缺省为项目目录，显式指定时必须落在项目目录内；`name` 决定日志文件名，同名只能有一个。
+
+202 返回 `pid` 与 `log`；`GET /exec` 每项带 `running`、`exitCode`、`aliveSeconds`。
+判断“起来了没有”看这两项 + 日志里的监听证据，而不是“日志有没有字”。
+
+> Windows 注意：**不要**在 `cmd /C` 外面套 `DETACHED_PROCESS`——实测该组合会让 cmd 丢掉子进程的 stdout，日志恒为 0 字节。
+
 另有一个**用户按钮接口**（不由 PM 调用）：`POST /api/tasks/{id}/context`。
 让 PM 通读项目目录，在项目根写出 `AGENTS.md`（概览、命令、目录结构、入口、主要流程、
 编码约定、改代码注意）；已有该文件时增量合并。校验只看文件（≥400 字节 + 必需章节），
 完成后回到进入前的状态，执行中或暂停时返回 409。
+
+同属用户按钮类接口的还有 `POST /api/tasks/{id}/open`：用系统默认文件管理器打开本会话的
+产物目录（`.ai-team/task-*/`，即 docs / report / logs 所在处），无请求体，成功返回 204。
 
 ## 6. 目录
 
@@ -96,6 +121,9 @@ npm run dev        # 8788，/api 代理到 8787
 ```
 
 旧会话的 `docs/iterations/REQ-xxx/` 会自动读取最新的那一份，不需要搬迁。
+
+跨会话共享的数据在项目级：`<项目>/.ai-team/runtime/`（后台进程台账与日志），
+同一项目的所有会话都能查、能停这些进程。
 
 原型**不在**会话目录：新会话写到项目里的 `docs/prototype/`（用户直接能看到）；
 旧会话仍回退读 `.ai-team/task-*/prototype/`。原型完成后，聊天事件附带 HTML 文件名按钮，

@@ -95,6 +95,26 @@ function persistPanelWidth() {
   }
 }
 
+/* ---- 上次打开的会话：刷新后优先回到它，而不是按「最近更新」重挑 ---- */
+
+const LAST_TASK_KEY = 'ai-team.last-task'
+
+function readLastTaskId(): string {
+  try {
+    return window.localStorage.getItem(LAST_TASK_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function persistLastTaskId(id: string) {
+  try {
+    window.localStorage.setItem(LAST_TASK_KEY, id)
+  } catch {
+    /* 隐私模式下写不了 localStorage，退化为按规则挑一个 */
+  }
+}
+
 function startPanelResize(event: PointerEvent) {
   if (event.button !== 0) return
   resizingPanel.value = true
@@ -193,10 +213,45 @@ async function openIn(target: 'explorer' | 'vscode' | 'terminal') {
   }
 }
 
+/** 产物面板：用默认文件管理器打开本会话的 `.ai-team/task-*` 目录。 */
+async function openArtifactDir() {
+  const id = currentId.value
+  if (!id || openingApp.value) return
+  openingApp.value = 'dir'
+  try {
+    await api.openArtifactDir(id)
+    notify('已用文件管理器打开产物目录')
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '打开失败')
+  } finally {
+    openingApp.value = ''
+  }
+}
+
 function notify(text: string) {
   toast.value = text
   window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => (toast.value = ''), 4000)
+}
+
+/** 点击顶栏的会话 ID 复制，方便用命令行 `show <id>` 查这条会话。 */
+async function copySessionId() {
+  const id = current.value?.id
+  if (!id) return
+  try {
+    await navigator.clipboard.writeText(id)
+    notify(`会话 ID 已复制：${id}`)
+  } catch {
+    const box = document.createElement('textarea')
+    box.value = id
+    box.style.position = 'fixed'
+    box.style.opacity = '0'
+    document.body.appendChild(box)
+    box.select()
+    const copied = document.execCommand('copy')
+    box.remove()
+    notify(copied ? `会话 ID 已复制：${id}` : `会话 ID：${id}`)
+  }
 }
 
 function closeStream() {
@@ -204,18 +259,29 @@ function closeStream() {
   source = null
 }
 
+// 事件去重键：timeline.md（activity 接口）和 SSE 回放（bus.recent）是同一批事件的
+// 两个来源，只比较最后一条挡不住「整段回放」，必须按内容建索引，否则轨迹整段翻倍。
+function eventKey(event: ActivityEvent): string {
+  return `${event.kind}|${event.agent ?? ''}|${event.at}|${event.text}`
+}
+
+const eventKeys = new Set<string>()
+
 function openStream(id: string) {
   closeStream()
   source = new EventSource(`/api/tasks/${id}/events`)
   source.onmessage = (message) => {
     try {
       const event = JSON.parse(message.data) as ActivityEvent
-      const last = events.value[events.value.length - 1]
-      if (!last || last.at !== event.at || last.text !== event.text) {
+      const key = eventKey(event)
+      if (!eventKeys.has(key)) {
+        eventKeys.add(key)
         events.value.push(event)
       }
       if (events.value.length > 400) events.value.splice(0, events.value.length - 400)
-      if (event.kind !== 'action') scheduleRefresh()
+      // 后台聊天收尾：结束「PM 正在思考」，刷新对话。
+      if (event.kind === 'chat') void finishChatIfDone(id)
+      else if (event.kind !== 'action') scheduleRefresh()
     } catch {
       /* ignore malformed event */
     }
@@ -232,6 +298,8 @@ function scheduleRefresh() {
 function startPolling() {
   window.clearInterval(pollTimer)
   pollTimer = window.setInterval(() => {
+    // 后台聊天轮询兜底（SSE 断开/丢事件时也能收尾）。
+    if (pendingTaskId.value) void finishChatIfDone(pendingTaskId.value)
     if (currentId.value && current.value?.busy) void loadTask(currentId.value)
   }, 2500)
 }
@@ -283,8 +351,13 @@ async function loadActivity(id: string) {
     // 请求在途时用户可能已经切到别的会话，过期的响应不能覆盖当前面板。
     if (currentId.value !== id) return
     events.value = list
+    eventKeys.clear()
+    for (const item of list) eventKeys.add(eventKey(item))
   } catch {
-    if (currentId.value === id) events.value = []
+    if (currentId.value === id) {
+      events.value = []
+      eventKeys.clear()
+    }
   }
 }
 
@@ -393,9 +466,11 @@ function closeDiff() {
 async function selectTask(id: string) {
   if (currentId.value === id) return
   currentId.value = id
+  persistLastTaskId(id)
   current.value = null
   messages.value = []
   events.value = []
+  eventKeys.clear()
   files.value = []
   selectedPath.value = null
   fileContent.value = ''
@@ -409,6 +484,12 @@ async function selectTask(id: string) {
   await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
   openStream(id)
   startPolling()
+  // 刷新页面后恢复：PM 还在后台回复这条聊天，继续显示「PM 正在思考」。
+  if ((current.value as Task | null)?.chatRunning) {
+    pendingTaskId.value = id
+    pendingMessage.value = ''
+    sending.value = true
+  }
   if ((current.value as Task | null)?.status === 'chatting') tab.value = 'tele'
 }
 
@@ -553,25 +634,51 @@ async function sendMessage(text: string) {
   await dispatchChat(id, text)
 }
 
+/**
+ * 后台聊天收尾：PM 的回复由后端落盘，这里轮询/SSE 任一到达后结束「PM 正在思考」。
+ * 回复已出现、或后端已不在回复聊天（失败/被暂停）都算结束。
+ */
+async function finishChatIfDone(id: string) {
+  if (pendingTaskId.value !== id) return
+  try {
+    const [list, task] = await Promise.all([api.chat(id), api.getTask(id)])
+    if (pendingTaskId.value !== id) return
+    if (currentId.value === id) {
+      messages.value = list
+      current.value = task
+      const index = tasks.value.findIndex((item) => item.id === id)
+      if (index >= 0) tasks.value[index] = task
+    }
+    const last = [...list].reverse().find((message) => message.role === 'user' || message.role === 'pm')
+    if (last?.role === 'pm' || !task.chatRunning) {
+      pendingMessage.value = ''
+      pendingTaskId.value = ''
+      sending.value = false
+      const next = chatQueue.value.shift()
+      if (next) void dispatchChat(next.taskId, next.text)
+    }
+  } catch {
+    /* 网络抖动留给下一轮轮询 */
+  }
+}
+
 async function dispatchChat(id: string, text: string) {
   sending.value = true
   pendingTaskId.value = id
   pendingMessage.value = text
   try {
     await api.sendChat(id, text)
+    // 请求立即返回，PM 在后台回复；先把用户消息刷出来，结果由 finishChatIfDone 收尾。
     if (currentId.value === id) {
       await loadTask(id)
       await loadChat(id)
     }
   } catch (error) {
     notify((error as Error).message)
-    if (currentId.value === id) await loadChat(id)
-  } finally {
     pendingMessage.value = ''
     pendingTaskId.value = ''
     sending.value = false
-    const next = chatQueue.value.shift()
-    if (next) void dispatchChat(next.taskId, next.text)
+    if (currentId.value === id) await loadChat(id)
   }
 }
 
@@ -585,14 +692,12 @@ async function retryLastChat() {
   try {
     await api.retryChat(id)
     await loadTask(id)
-    await loadChat(id)
   } catch (error) {
     notify((error as Error).message)
-    if (currentId.value) await loadChat(currentId.value)
-  } finally {
     pendingMessage.value = ''
     pendingTaskId.value = ''
     sending.value = false
+    if (currentId.value) await loadChat(currentId.value)
   }
 }
 
@@ -631,7 +736,11 @@ async function resumeTask() {
   if (!currentId.value) return
   const id = currentId.value
   const chatResume = (current.value?.pausedFrom ?? '') === 'chatting'
-  if (chatResume) sending.value = true
+  if (chatResume) {
+    // 聊天继续也在后台跑，挂起 pending 交给 finishChatIfDone 收尾。
+    sending.value = true
+    pendingTaskId.value = id
+  }
   try {
     await api.resumeTask(id)
     notify('已从暂停阶段继续')
@@ -639,9 +748,12 @@ async function resumeTask() {
     await loadChat(id)
   } catch (error) {
     notify((error as Error).message)
+    if (chatResume) {
+      pendingMessage.value = ''
+      pendingTaskId.value = ''
+      sending.value = false
+    }
     if (currentId.value) await loadChat(currentId.value)
-  } finally {
-    sending.value = false
   }
 }
 
@@ -660,7 +772,11 @@ watch(
 onMounted(async () => {
   window.addEventListener('resize', onWindowResize)
   await Promise.all([loadTasks(), loadWorkspaces()])
-  const first = tasks.value.find((task) => task.status !== 'delivered') ?? tasks.value[0]
+  // 优先恢复上次打开的会话；它被删掉/隐藏了，才按「最近的未交付会话」重挑。
+  const savedId = readLastTaskId()
+  const saved = savedId ? tasks.value.find((task) => task.id === savedId) : undefined
+  const first =
+    saved ?? tasks.value.find((task) => task.status !== 'delivered') ?? tasks.value[0]
   if (first) await selectTask(first.id)
 })
 
@@ -711,6 +827,15 @@ onUnmounted(() => {
                 @click="showPicker = true"
               >
                 <em class="meta-label">工作区</em>{{ currentWorkspace?.name || '未命名' }}
+              </button>
+              <button
+                v-if="current?.id"
+                type="button"
+                class="session-id"
+                :title="`会话 ID：${current?.id}（点击复制，可用于命令行 show）`"
+                @click="copySessionId"
+              >
+                <em class="meta-label">会话 ID</em><span class="session-id-text">{{ current?.id }}</span>
               </button>
               <span class="ws-path-inline" :title="`项目目录：${currentWorkspacePath}`">
                 <em class="meta-label">目录</em>{{ currentWorkspacePath }}
@@ -820,6 +945,7 @@ onUnmounted(() => {
       @open-file="openFile"
       @open-code="openCodeFile"
       @open-diff="openDiff"
+      @open-dir="openArtifactDir"
     />
 
     <FilePreviewModal
@@ -829,6 +955,7 @@ onUnmounted(() => {
       :image-url="previewImage"
       :truncated="truncated"
       :loading="loadingFile"
+      :project-root="previewScope === 'code' ? currentWorkspacePath : ''"
       @close="showFilePreview = false"
     />
 
@@ -838,6 +965,8 @@ onUnmounted(() => {
       :lines="diffLines"
       :truncated="diffTruncated"
       :loading="diffLoading"
+      :task-id="currentId ?? ''"
+      :project-root="currentWorkspacePath"
       @close="closeDiff"
     />
 

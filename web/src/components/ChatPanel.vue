@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ActivityEvent, ChatMessage, Task } from '../api'
+import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
 
@@ -41,6 +42,7 @@ const canRetry = computed(() => {
   return (
     lastConversation?.role === 'user' &&
     !props.sending &&
+    !props.task?.chatRunning &&
     !props.task?.busy &&
     ['chatting'].includes(props.task?.status ?? '')
   )
@@ -97,19 +99,8 @@ function isProjectFile(file: string): boolean {
   return file.startsWith('code:')
 }
 
-function encodeSegment(segment: string): string {
-  // 保留 Windows 盘符里的冒号，地址看起来就是 F:/Project/...
-  return encodeURIComponent(segment).replace(/%3A/gi, ':')
-}
-
-function projectFileUrl(file: string): string {
-  const path = attachmentPath(file).replace(/\\/g, '/')
-  const absolute = path.startsWith('/') || /^[A-Za-z]:\//.test(path)
-  const full = absolute
-    ? path
-    : `${(props.projectRoot ?? '').replace(/\\/g, '/').replace(/\/+$/, '')}/${path}`
-  const segments = full.split('/').filter(Boolean).map(encodeSegment)
-  return `/api/file/${segments.join('/')}`
+function previewUrl(file: string): string {
+  return projectFileUrl(props.projectRoot, attachmentPath(file))
 }
 
 /** 轨迹：agent 的动作流水，按事件流到达顺序展示。 */
@@ -121,15 +112,21 @@ interface TraceRow {
   kind: string
 }
 
+/**
+ * 执行者只看后端 agent 字段：动作事件写英文 id（`pm` / `dev`），其余事件为空（框架发起）。
+ * 旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
+ */
+function eventRole(event: { agent?: string | null }): 'pm' | 'dev' {
+  const raw = (event.agent ?? '').trim().toLowerCase()
+  return raw === 'dev' || raw === '开发' ? 'dev' : 'pm'
+}
+
 const traceRows = computed<TraceRow[]>(() =>
   props.events.map((event, index) => ({
     key: `e${index}-${event.at}`,
     time: fmtTime(event.at),
     text: event.text,
-    agent:
-      (event.agent ?? '').toLowerCase().includes('dev') || event.text.includes('开发')
-        ? 'dev'
-        : 'pm',
+    agent: eventRole(event),
     kind: event.kind,
   })),
 )
@@ -171,12 +168,6 @@ const liveElapsed = computed(() => {
   if (seconds < 60) return `用时 ${seconds} 秒`
   return `用时 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
 })
-
-/** 从轨迹文本里取出工具名，例如「调用 write（…）」→ write。 */
-function toolName(text: string): string {
-  const matched = text.match(/^(?:调用\s*)?([A-Za-z_][A-Za-z0-9_-]*)/)
-  return matched ? matched[1] : 'agent'
-}
 
 /**
  * 发送中的乐观气泡：如果服务端已经把同一条用户消息写进记录（切走再切回会重新拉取），
@@ -272,8 +263,7 @@ function onKeydown(event: KeyboardEvent) {
           :class="[row.kind, { fail: row.text.includes('失败') }]"
         >
           <span class="trace-time">{{ row.time }}</span>
-          <span class="trace-tool">{{ toolName(row.text) }}</span>
-          <span class="trace-agent">{{ row.agent === 'dev' ? '开发' : 'PM' }}</span>
+          <span class="trace-agent" :class="row.agent">{{ row.agent === 'dev' ? '开发' : 'PM' }}</span>
           <span class="trace-text">{{ row.text }}</span>
         </div>
       </template>
@@ -310,10 +300,10 @@ function onKeydown(event: KeyboardEvent) {
                   <a
                     v-if="isProjectFile(file)"
                     class="msg-file"
-                    :href="projectFileUrl(file)"
+                    :href="previewUrl(file)"
                     target="_blank"
                     rel="noreferrer"
-                    :title="projectFileUrl(file)"
+                    :title="previewUrl(file)"
                   >
                     <FileIcon :path="attachmentPath(file)" />
                     <span>{{ baseName(file) }}</span>
@@ -367,10 +357,10 @@ function onKeydown(event: KeyboardEvent) {
                   <a
                     v-if="isProjectFile(file)"
                     class="msg-file"
-                    :href="projectFileUrl(file)"
+                    :href="previewUrl(file)"
                     target="_blank"
                     rel="noreferrer"
-                    :title="projectFileUrl(file)"
+                    :title="previewUrl(file)"
                   >
                     <FileIcon :path="attachmentPath(file)" />
                     <span>{{ baseName(file) }}</span>
@@ -404,7 +394,7 @@ function onKeydown(event: KeyboardEvent) {
       </div>
 
       <!-- PM 思考中 -->
-        <div v-if="sending" class="row r-pm">
+        <div v-if="sending || task?.chatRunning" class="row r-pm">
         <span class="gut">now</span>
         <span class="spine"><span class="avatar pm typing"><span></span><span></span><span></span></span></span>
         <div class="cont">

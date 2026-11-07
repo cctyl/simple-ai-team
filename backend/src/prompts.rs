@@ -97,6 +97,7 @@ mod tests {
             ("AGENTS_FILE", "A"),
             ("TODAY", "2026-01-01"),
             ("EXISTING_RULE", "X"),
+            ("BACKGROUND_RULE", "B"),
         ];
         for template in [
             PM_CHAT,

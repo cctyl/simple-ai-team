@@ -33,6 +33,10 @@
 
 5. 最后一行单独输出：`DEV: FIXED`
 
+# 长跑进程（开发服务器 / 预览服务 / 数据库）
+
+{{BACKGROUND_RULE}}
+
 # 规则
 
 - 只允许修改 `{{WORK_DIR}}` 里的代码与 `{{TASK_DIR}}/report/REPORT.md`，不要改 `{{DOCS_DIR}}/`；不要新建 `test/`、`tmp/` 等顶层目录。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type CodeFileEntry, type FileEntry, type GitChange, type Task } from '../api'
 import FileTree from './FileTree.vue'
 
@@ -23,6 +23,8 @@ const emit = defineEmits<{
   openFile: [path: string]
   openCode: [path: string]
   openDiff: [path: string]
+  /** 用系统默认文件管理器打开产物目录。 */
+  openDir: []
 }>()
 
 /* ---- 目录 tab：项目目录里的文件（二进制不给预览） ---- */
@@ -79,8 +81,8 @@ watch(
   () => props.tab,
   (value) => {
     if (value === 'diff') loadGit()
-    // 每次切到「项目」都重扫一遍：目录里的文件随时会被 agent 或编辑器改动。
-    if (value === 'code') loadCode()
+    // 「项目」页签不随切换重扫：首次进入才加载，之后交给后台定时任务与手动「刷新」。
+    if (value === 'code' && !codeLoaded.value) loadCode()
   },
 )
 
@@ -97,11 +99,24 @@ watch(
   },
 )
 
+/** 项目目录的后台扫描间隔：切页签不扫盘，只有这里到点才更新一次。 */
+const CODE_REFRESH_MS = 10 * 60 * 1000
+let codeRefreshTimer: number | undefined
+
 // 打开会话就先数一次改动，页签上的角标不用切换过去才准。
 // 面板隐藏后再显示会重新挂载，此时如果停在「项目」页签要自己补一次加载。
 onMounted(() => {
   loadGit()
   if (props.tab === 'code') loadCode()
+  codeRefreshTimer = window.setInterval(() => {
+    // 页面在后台时不扫：浏览器本来就会节流定时器，省掉一次目录遍历。
+    // 还没加载过（从没打开过「项目」页签）也不用扫，等用户第一次切过去再说。
+    if (codeLoaded.value && !document.hidden) loadCode()
+  }, CODE_REFRESH_MS)
+})
+
+onUnmounted(() => {
+  if (codeRefreshTimer) window.clearInterval(codeRefreshTimer)
 })
 
 const artifacts = computed(() => {
@@ -240,9 +255,19 @@ const agents = computed<AgentRow[]>(() => {
     </section>
 
     <section v-show="tab === 'files'" class="panel-body files">
-      <p v-if="workDir" class="files-hint" :title="workDir">
-        本会话的产物：<code>.ai-team/task-*</code>（需求、验收、报告、变更、日志）
-      </p>
+      <div class="files-head">
+        <p v-if="workDir" class="files-hint" :title="workDir">
+          本会话的产物：<code>.ai-team/task-*</code>（需求、验收、报告、变更、日志）
+        </p>
+        <button
+          type="button"
+          class="link-btn files-dir-btn"
+          title="用系统文件管理器打开本会话的产物目录（.ai-team/task-*）"
+          @click="emit('openDir')"
+        >
+          打开目录
+        </button>
+      </div>
       <div class="file-list">
         <FileTree
           :entries="files"

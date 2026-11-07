@@ -24,6 +24,15 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    /// 机器可读标识：事件流、API 一律用它，中文由前端映射。
+    pub fn id(self) -> &'static str {
+        match self {
+            AgentKind::Pm => "pm",
+            AgentKind::Dev => "dev",
+        }
+    }
+
+    /// 人可读标签：终端日志与失败诊断用。
     pub fn label(self) -> &'static str {
         match self {
             AgentKind::Pm => "PM",
@@ -251,7 +260,7 @@ pub async fn run(
         tokio::select! {
             message = rx.recv() => {
                 match message {
-                    Some(AgentEvent::Action(line)) => reporter.action(invocation.kind.label(), &line),
+                    Some(AgentEvent::Action(line)) => reporter.action(invocation.kind.id(), &line),
                     None => break,
                 }
             }

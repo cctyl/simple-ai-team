@@ -40,7 +40,9 @@ def main():
         if not os.path.isfile(exe):
             sys.stderr.write("missing %s\n" % exe)
             return 3
-        start([exe, "serve", "--port", "8787"], os.path.join(ROOT, "backend"), "backend.log")
+        # 端口不再写死在这里：用 CLI 自己的默认值（backend/src/cli.rs，8787）。
+        # 要换端口就改那一处，或者在这里补 ["serve", "--port", "xxxx"]。
+        start([exe, "serve"], os.path.join(ROOT, "backend"), "backend.log")
         return 0
     if target == "frontend":
         node = shutil.which("node")

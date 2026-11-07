@@ -91,6 +91,8 @@ export interface Task {
   artifacts: Artifacts
   history: HistoryItem[]
   hasChat: boolean
+  /** PM 正在后台回复聊天（刷新页面后据此恢复「PM 正在思考」）。 */
+  chatRunning?: boolean
 }
 
 export interface ChatMessage {
@@ -104,7 +106,7 @@ export interface ChatMessage {
 export interface ActivityEvent {
   taskId: string
   at: string
-  kind: 'stage' | 'info' | 'warn' | 'error' | 'action'
+  kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat'
   agent?: string | null
   text: string
 }
@@ -235,16 +237,19 @@ export const api = {
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
+  /** 聊天改为后台执行：请求立即返回 202，回复经 SSE/轮询收取。 */
   sendChat: (id: string, message: string) =>
-    request<{ reply: string; dispatched?: boolean }>(`/tasks/${id}/chat`, {
+    request<{ started: boolean }>(`/tasks/${id}/chat`, {
       method: 'POST',
       body: JSON.stringify({ message }),
     }),
   retryChat: (id: string) =>
-    request<{ reply: string }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
+    request<{ started: boolean }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
   activity: (id: string, limit = 300) =>
     request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
+  /** 用系统默认文件管理器打开本会话的产物目录（`.ai-team/task-*`）。 */
+  openArtifactDir: (id: string) => request<void>(`/tasks/${id}/open`, { method: 'POST' }),
   file: (id: string, path: string) =>
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
