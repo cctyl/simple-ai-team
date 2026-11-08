@@ -1119,6 +1119,51 @@ impl TaskWorkspace {
         self.root.join("chat.jsonl")
     }
 
+    /// 聊天粘贴图片的落盘目录：`input/images/`。
+    ///
+    /// 放在任务目录（PM 的 cwd）而不是项目目录：既是会话产物，也不会污染用户仓库
+    /// （`.ai-team/.gitignore` 已经是 `*`）。
+    pub fn images_dir(&self) -> PathBuf {
+        self.root.join("input/images")
+    }
+
+    /// 保存一张粘贴进来的图片，返回相对会话目录的路径（`input/images/xxx.png`）。
+    ///
+    /// 文件名完全由服务端生成，只按**文件魔数**决定扩展名：不信任前端给的
+    /// Content-Type / 文件名，避免把任意内容伪装成图片写进会话目录。
+    pub fn save_pasted_image(&self, bytes: &[u8]) -> Result<String> {
+        if bytes.is_empty() {
+            bail!("图片内容为空");
+        }
+        let (ext, _mime) = detect_image(bytes)
+            .with_context(|| "只支持 PNG / JPEG / GIF / WebP 图片（无法识别文件头）")?;
+        let dir = self.images_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建图片目录失败：{}", dir.display()))?;
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut seq = 1u32;
+        let name = loop {
+            let candidate = format!("paste-{stamp}-{seq:02}.{ext}");
+            if !dir.join(&candidate).exists() {
+                break candidate;
+            }
+            seq += 1;
+        };
+        let path = dir.join(&name);
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("写入图片失败：{}", path.display()))?;
+        Ok(format!("input/images/{name}"))
+    }
+
+    /// 读取会话目录里的可预览资源（图片 / 文本），给 `/tasks/{id}/file/raw` 用。
+    pub fn read_task_asset(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        read_asset_at(&self.resolve_inside(relative)?, max_bytes)
+    }
+
     /// 从 `docs/ACCEPTANCE.md` 解析 AC 清单，供调试或后续界面使用。
     #[allow(dead_code)]
     pub fn acceptance_items(&self) -> Vec<AcceptanceItem> {
@@ -1508,6 +1553,29 @@ fn image_mime(path: &Path) -> Option<&'static str> {
         "avif" => "image/avif",
         _ => return None,
     })
+}
+
+/// 按**文件头魔数**识别图片，返回（扩展名, MIME）。
+///
+/// 粘贴上传只能用这个判断，不能信客户端给的 Content-Type：模型要真实解码图片，
+/// 内容与扩展名对不上会直接报错，而错误写到会话目录里又很难排查。
+/// 只收 PM 视觉模型确定支持的四种；SVG 是文本伪装，一律拒绝。
+pub fn detect_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.starts_with(PNG) {
+        return Some(("png", "image/png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    // RIFF....WEBP
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
 }
 
 /// 二进制判定：前 8KB 出现 NUL 字节就当二进制。
@@ -2380,5 +2448,47 @@ mod tests {
         assert!(canonical_dir("relative/path").is_err());
         assert!(canonical_dir(dir.join("missing").to_string_lossy().as_ref()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 粘贴图片：只按文件头认类型、文件名由服务端生成、连拍两次不会互相覆盖。
+    #[test]
+    fn pasted_image_is_detected_by_magic_bytes_and_named_by_server() {
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02,
+        ];
+        assert_eq!(detect_image(&png), Some(("png", "image/png")));
+        assert_eq!(
+            detect_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            Some(("jpg", "image/jpeg"))
+        );
+        assert_eq!(detect_image(b"GIF89a\x01\x00"), Some(("gif", "image/gif")));
+        assert_eq!(
+            detect_image(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some(("webp", "image/webp"))
+        );
+        // 伪装成图片的文本 / SVG 一律拒绝：模型解码会失败。
+        assert!(detect_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_none());
+        assert!(detect_image(b"").is_none());
+
+        let base = std::env::temp_dir().join(format!("ai-team-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+
+        let first = ws.save_pasted_image(&png).unwrap();
+        let second = ws.save_pasted_image(&png).unwrap();
+        assert!(first.starts_with("input/images/paste-"));
+        assert!(first.ends_with(".png"), "扩展名应由魔数决定：{first}");
+        assert_ne!(first, second, "同一秒内的两张图不能互相覆盖");
+
+        // 相对路径能被会话内的读取接口反查回原文件。
+        let (bytes, mime) = ws.read_task_asset(&first, 1024 * 1024).unwrap();
+        assert_eq!(bytes, png);
+        assert_eq!(mime, "image/png");
+
+        // 越界路径照旧拒绝。
+        assert!(ws.read_task_asset("../state.json", 1024).is_err());
+
+        assert!(ws.save_pasted_image(b"not an image").is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

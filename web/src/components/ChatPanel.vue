@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import type { ActivityEvent, ChatMessage, Task } from '../api'
+import { api, type ActivityEvent, type ChatMessage, type Task } from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
@@ -23,9 +23,13 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  send: [text: string]
+  send: [text: string, images: string[]]
+  /** 本地校验没通过、或图片上传失败：交给上层统一提示。 */
+  notice: [text: string]
   /** 点消息里的附件：交给上层弹预览窗。 */
   openFile: [path: string]
+  /** 点消息里的图片：交给上层用大图预览。 */
+  openImage: [path: string]
   retry: []
   pause: []
   resume: []
@@ -37,6 +41,122 @@ const emit = defineEmits<{
   compact: [target: 'pm' | 'dev']
 }>()
 const draft = ref('')
+
+/**
+ * 待发送的图片：`url` 用于缩略图，`path` 随消息发给后端。
+ *
+ * 粘贴的那一刻就上传落盘，发送只是把路径带上——这样「上传失败」在
+ * 你点发送之前就能看到，不会出现「消息发出去了图却丢了」。
+ */
+interface DraftImage {
+  key: string
+  path: string
+  name: string
+  url: string
+}
+const draftImages = ref<DraftImage[]>([])
+
+/** 一条消息最多带几张图，与后端 `MAX_CHAT_IMAGES` 保持一致。 */
+const MAX_IMAGES = 6
+/** 与后端一致：单张上限 12MB，超了直接提示，不白传一趟。 */
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
+/** 正在上传的张数：上传期间发送按钮禁用，避免消息先跑、图后到。 */
+const uploading = ref(0)
+
+function removeDraftImage(key: string) {
+  draftImages.value = draftImages.value.filter((item) => item.key !== key)
+}
+
+/**
+ * 把选中的图片逐个传给后端落盘，成功后挂到待发送区。
+ *
+ * 失败只提示一条，不打断其余图片：用户还能继续按文字发，不必因为一张图重来。
+ */
+async function uploadImages(files: File[]) {
+  const id = props.task?.id
+  if (!id) return
+  for (const file of files) {
+    uploading.value += 1
+    try {
+      const saved = await api.uploadChatImage(id, file)
+      // 上传期间切了会话：结果属于旧会话，直接丢弃，别串到新会话里。
+      if (props.task?.id !== id) return
+      draftImages.value = [
+        ...draftImages.value,
+        {
+          key: `${saved.path}-${Date.now()}-${draftImages.value.length}`,
+          path: saved.path,
+          name: saved.name,
+          url: saved.url,
+        },
+      ]
+    } catch (error) {
+      emit('notice', (error as Error).message)
+    } finally {
+      uploading.value = Math.max(0, uploading.value - 1)
+    }
+  }
+}
+
+/** 正在拖拽：输入框高亮，提示可以松手。 */
+const dragging = ref(false)
+
+/** 从剪贴板/拖拽事件里挑出图片文件；文本粘贴保持浏览器默认行为。 */
+function imageFilesFrom(event: { clipboardData?: DataTransfer | null; dataTransfer?: DataTransfer | null }): File[] {
+  const bag = event.clipboardData ?? event.dataTransfer
+  if (!bag) return []
+  const files: File[] = []
+  for (const item of Array.from(bag.items ?? [])) {
+    if (item.kind !== 'file') continue
+    if (!item.type.startsWith('image/')) continue
+    const file = item.getAsFile()
+    if (file) files.push(file)
+  }
+  // 某些浏览器/截图工具只给 files 不给 items，兜底再扫一遍。
+  if (!files.length) {
+    for (const file of Array.from(bag.files ?? [])) {
+      if (file.type.startsWith('image/')) files.push(file)
+    }
+  }
+  return files
+}
+
+function onPaste(event: ClipboardEvent) {
+  const files = imageFilesFrom(event)
+  if (!files.length) return
+  // 有图就拦住默认的文本粘贴：否则截图会掉成一段没用的文本。
+  event.preventDefault()
+  handoffImages(files)
+}
+
+function onDrop(event: DragEvent) {
+  // 无论是不是图片都要拦：不拦住的话浏览器会直接打开拖进来的文件，
+  // 把整个页面替换掉。
+  event.preventDefault()
+  dragging.value = false
+  const files = imageFilesFrom(event)
+  if (!files.length) {
+    emit('notice', '只支持拖入图片文件（PNG / JPEG / GIF / WebP）')
+    return
+  }
+  handoffImages(files)
+}
+
+/** 统一入口：数量与体积先在本地拦一道，剩下的交给上传。 */
+function handoffImages(files: File[]) {
+  const room = MAX_IMAGES - draftImages.value.length
+  if (room <= 0) {
+    emit('notice', `一条消息最多带 ${MAX_IMAGES} 张图片`)
+    return
+  }
+  const accepted = files.slice(0, room)
+  const tooBig = accepted.filter((file) => file.size > MAX_IMAGE_BYTES)
+  const ok = accepted.filter((file) => file.size <= MAX_IMAGE_BYTES)
+  if (tooBig.length) emit('notice', '图片太大（单张上限 12MB），已跳过')
+  if (files.length > accepted.length) emit('notice', `一条消息最多带 ${MAX_IMAGES} 张图片`)
+  if (ok.length) void uploadImages(ok)
+}
 const scroller = ref<HTMLElement | null>(null)
 // 输入框永远可用：执行中发的消息进队列，发出去的那条由 PM 只读回答。
 const busy = computed(() => Boolean(props.task?.busy))
@@ -110,19 +230,28 @@ interface ChatRow {
   text: string
   /** 消息附带的可点击文件（相对会话目录）。 */
   files: string[]
+  /** 随消息粘贴的图片（相对会话目录，落在 input/images/ 下）。 */
+  images: string[]
 }
 
 const chatRows = computed<ChatRow[]>(() =>
   props.messages
-    .filter((message) => message.text.trim())
+    .filter((message) => message.text.trim() || (message.images?.length ?? 0) > 0)
     .map((message, index) => ({
       key: `m${index}-${message.at}`,
       role: message.role === 'event' ? 'sys' : message.role,
       time: fmtTime(message.at),
       text: message.text,
       files: message.files ?? [],
+      images: message.images ?? [],
     })),
 )
+
+/** 会话内图片地址：缩略图与大图预览都走这个接口。 */
+function imageUrl(path: string): string {
+  const id = props.task?.id ?? ''
+  return `/api/tasks/${id}/file/raw?path=${encodeURIComponent(path)}`
+}
 
 /** 附件路径：`code:` 前缀表示相对项目目录，其余相对会话目录。 */
 function attachmentPath(file: string): string {
@@ -376,6 +505,9 @@ watch(
     unseen.trace = 0
     savedTop.chat = 0
     savedTop.trace = 0
+    // 待发送的图片属于上一个会话（路径是那边的 input/images/），
+    // 带过去发给新会话会被后端按「非法路径」拒掉，这里直接清空。
+    draftImages.value = []
     scrollToLatest('chat')
   },
 )
@@ -394,10 +526,15 @@ watch(tab, (next) => {
 })
 
 function send() {
+  // 上传还没回来就发，消息会先跑、图后到，PM 收到的就是一条「没有图」的消息。
+  if (uploading.value > 0) return
   const text = draft.value.trim()
-  if (!text || !props.task) return
-  emit('send', text)
+  const images = draftImages.value.map((item) => item.path)
+  // 纯图片消息是合法的：有图就允许发送。
+  if ((!text && !images.length) || !props.task) return
+  emit('send', text, images)
   draft.value = ''
+  draftImages.value = []
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -484,7 +621,20 @@ function onKeydown(event: KeyboardEvent) {
                   <time>{{ row.time }}</time>
                 </div>
                 <div class="bubble" :class="row.role">
-                  <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+                  <div v-if="row.text.trim()" class="text markdown" v-html="renderMarkdown(row.text)"></div>
+                  <!-- 粘贴的图片：缩略图点开看大图，PM 那边是 read 同一份文件 -->
+                  <div v-if="row.images.length" class="msg-images">
+                    <button
+                      v-for="image in row.images"
+                      :key="image"
+                      type="button"
+                      class="msg-image"
+                      :title="`查看原图：${baseName(image)}`"
+                      @click="emit('openImage', image)"
+                    >
+                      <img :src="imageUrl(image)" :alt="baseName(image)" loading="lazy" />
+                    </button>
+                  </div>
                 </div>
                 <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
                 <div v-if="row.files.length" class="msg-files">
@@ -650,7 +800,28 @@ function onKeydown(event: KeyboardEvent) {
         <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8v.5" /></svg>
         {{ queueHint }}
       </p>
-      <div class="composer-box">
+      <div
+        class="composer-box"
+        :class="{ dragging }"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop="onDrop"
+      >
+        <!-- 待发送的图片：粘贴/拖拽后立刻上传落盘，这里只是缩略图与删除入口 -->
+        <div v-if="draftImages.length || uploading" class="draft-images">
+          <div v-for="image in draftImages" :key="image.key" class="draft-image">
+            <img :src="image.url" :alt="image.name" />
+            <button
+              type="button"
+              class="draft-image-x"
+              :title="`移除 ${image.name}`"
+              @click="removeDraftImage(image.key)"
+            >
+              ×
+            </button>
+          </div>
+          <div v-if="uploading" class="draft-image uploading">上传中…</div>
+        </div>
         <textarea
           v-model="draft"
           rows="1"
@@ -660,9 +831,10 @@ function onKeydown(event: KeyboardEvent) {
               ? '先选择或新建会话'
               : busy
                 ? '执行中：消息会排队，PM 以只读方式回答'
-                : '描述你的需求，Enter 发送，Shift+Enter 换行'
+                : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
           "
           @keydown="onKeydown"
+          @paste="onPaste"
         ></textarea>
         <div class="composer-tools">
           <!-- 会话级模型切换：PM 与开发各自一份；执行中禁用 -->
@@ -719,14 +891,16 @@ function onKeydown(event: KeyboardEvent) {
             v-else
             type="button"
             class="send"
-            :disabled="!draft.trim() || !task"
+            :disabled="(!draft.trim() && !draftImages.length) || !task || uploading > 0"
             @click="send"
           >
             <svg viewBox="0 0 24 24" class="i"><path d="M4.5 12l15-7.5-4 15-4-5.5-7-2z" /></svg>
           </button>
         </div>
       </div>
-      <p class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</p>
+      <p class="composer-hint">
+        <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · 截图直接粘贴或拖进输入框
+      </p>
     </div>
   </section>
 </template>

@@ -344,13 +344,16 @@ impl Runner {
     // ---------------- 聊天 ----------------
 
     /// 与 PM 聊一轮：落盘用户消息、调用 PM、落盘回复，返回回复文本。
-    pub async fn chat(&mut self, message: &str) -> Result<String> {
-        self.chat_inner(message, false, true, false).await
+    ///
+    /// `images` 是已落盘的图片相对路径（`input/images/...`），随消息一起存档；
+    /// PM 拿到的不是图片字节而是路径清单，由它自己的 `read` 工具去读。
+    pub async fn chat(&mut self, message: &str, images: &[String]) -> Result<String> {
+        self.chat_inner(message, images, false, true, false).await
     }
 
     /// 执行中的只读聊天：不修改任务状态，也不写工作区文件。
-    pub async fn chat_readonly(&mut self, message: &str) -> Result<String> {
-        self.chat_inner(message, true, true, false).await
+    pub async fn chat_readonly(&mut self, message: &str, images: &[String]) -> Result<String> {
+        self.chat_inner(message, images, true, true, false).await
     }
 
     /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
@@ -359,21 +362,25 @@ impl Runner {
             bail!("当前阶段没有需要重试的 PM 回复");
         }
         let messages = chat::load(&self.ws.chat_path());
-        let Some(message) = chat::last_pending_user(&messages).map(|msg| msg.text.clone()) else {
+        let Some(pending) = chat::last_pending_user(&messages).cloned() else {
             bail!("没有待重试的用户消息");
         };
-        self.chat_inner(&message, false, false, true).await
+        // 图片路径从聊天记录里带回来：重试要重放同一轮（含图），不能丢附件。
+        self.chat_inner(&pending.text, &pending.images, false, false, true)
+            .await
     }
 
     async fn chat_inner(
         &mut self,
         message: &str,
+        images: &[String],
         readonly: bool,
         append_user: bool,
         resumed: bool,
     ) -> Result<String> {
         let message = message.trim();
-        if message.is_empty() {
+        // 只发图不打字是合法的一条消息；文字和图片都空才算空。
+        if message.is_empty() && images.is_empty() {
             bail!("消息内容为空");
         }
         if self.state.status.is_busy() && !readonly {
@@ -382,16 +389,34 @@ impl Runner {
 
         let path = self.ws.chat_path();
         if append_user {
-            chat::append(&path, &ChatMessage::new("user", message))?;
+            chat::append(
+                &path,
+                &ChatMessage::with_images("user", message, images.to_vec()),
+            )?;
             if self.state.title.trim() == crate::state::DEFAULT_TITLE {
+                // 首条消息可能是纯图片：`first_user_text` 跳过空正文，此时用备用标题。
                 let first = chat::first_user_text(&path).unwrap_or_else(|| message.to_string());
-                let title = crate::state::title_from_message(&first);
+                let title = if first.trim().is_empty() {
+                    if images.is_empty() {
+                        crate::state::DEFAULT_TITLE.to_string()
+                    } else {
+                        "图片需求".to_string()
+                    }
+                } else {
+                    crate::state::title_from_message(&first)
+                };
                 if title != crate::state::DEFAULT_TITLE {
                     self.state.set_title(title);
                     self.save()?;
                 }
             }
         }
+
+        // 给模型的消息正文：用户原话 + 附件清单（只给路径，让 PM 自己 read）。
+        let mut probe = ChatMessage::new("user", message);
+        probe.images = images.to_vec();
+        let message_for_model = probe.render_for_model();
+        let message_for_model = message_for_model.as_str();
 
         let messages = chat::load(&path);
         let docs_dir = self.ws.docs_relative();
@@ -444,7 +469,7 @@ impl Runner {
                 ("ACTION_RULE", &action_rule),
                 ("RECENT", &recent),
                 ("HISTORY", &chat::transcript(&messages, 24)),
-                ("MESSAGE", message),
+                ("MESSAGE", message_for_model),
             ],
         );
         if resumed {

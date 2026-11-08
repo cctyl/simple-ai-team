@@ -515,6 +515,20 @@ async function openFile(path: string, popup = true) {
   }
 }
 
+/** 点消息里的粘贴图片：会话内资源走 `/file/raw`，直接交给图片预览弹窗。 */
+function openChatImage(path: string) {
+  if (!currentId.value) return
+  showDiffPreview.value = false
+  previewScope.value = 'task'
+  codePath.value = null
+  selectedPath.value = path
+  fileContent.value = ''
+  truncated.value = false
+  loadingFile.value = false
+  previewImage.value = api.taskAssetUrl(currentId.value, path)
+  showFilePreview.value = true
+}
+
 /** 预览项目目录里的文本文件（二进制由后端拒绝，前端也不会发起）。 */
 async function openCodeFile(path: string) {
   if (!currentId.value) return
@@ -750,19 +764,19 @@ function onAgentsSaved(task: Task) {
 }
 
 /** 执行中发的消息先排队，当前这条回复结束后按顺序自动发出。 */
-const chatQueue = ref<{ taskId: string; text: string }[]>([])
+const chatQueue = ref<{ taskId: string; text: string; images: string[] }[]>([])
 const queuedForCurrent = computed(
   () => chatQueue.value.filter((item) => item.taskId === currentId.value).length,
 )
 
-async function sendMessage(text: string) {
+async function sendMessage(text: string, images: string[] = []) {
   if (!currentId.value) return
   const id = currentId.value
   if (sending.value) {
-    chatQueue.value.push({ taskId: id, text })
+    chatQueue.value.push({ taskId: id, text, images })
     return
   }
-  await dispatchChat(id, text)
+  await dispatchChat(id, text, images)
 }
 
 /**
@@ -786,19 +800,21 @@ async function finishChatIfDone(id: string) {
       pendingTaskId.value = ''
       sending.value = false
       const next = chatQueue.value.shift()
-      if (next) void dispatchChat(next.taskId, next.text)
+      if (next) void dispatchChat(next.taskId, next.text, next.images)
     }
   } catch {
     /* 网络抖动留给下一轮轮询 */
   }
 }
 
-async function dispatchChat(id: string, text: string) {
+async function dispatchChat(id: string, text: string, images: string[] = []) {
   sending.value = true
   pendingTaskId.value = id
+  // 乐观气泡只画正文；图片是真实落盘的文件，等聊天记录回来再一起渲染，
+  // 省得为「发送中的缩略图」再复制一份状态。
   pendingMessage.value = text
   try {
-    await api.sendChat(id, text)
+    await api.sendChat(id, text, images)
     // 请求立即返回，PM 在后台回复；先把用户消息刷出来，结果由 finishChatIfDone 收尾。
     if (currentId.value === id) {
       await loadTask(id)
@@ -1042,7 +1058,9 @@ onUnmounted(() => {
         :compacting-pm="compactingPm"
         :compacting-dev="compactingDev"
         @send="sendMessage"
+        @notice="notify"
         @open-file="openFile"
+        @open-image="openChatImage"
         @retry="retryLastChat"
         @pause="pauseTask"
         @resume="resumeTask"
@@ -1094,7 +1112,6 @@ onUnmounted(() => {
       :project-root="previewScope === 'code' ? currentWorkspacePath : ''"
       @close="showFilePreview = false"
     />
-
     <DiffModal
       v-if="showDiffPreview && diffPath"
       :path="diffPath"

@@ -305,6 +305,7 @@ impl Drop for LockGuard {
     }
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -1264,6 +1265,107 @@ async fn chat_history(
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     message: String,
+    /// 随消息粘贴的图片（相对会话目录的路径，由 `POST /chat/image` 先落盘）。
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+/// 单次消息最多带几张图：再多会让模型一轮看不过来，也容易超上下文。
+const MAX_CHAT_IMAGES: usize = 6;
+/// 单张粘贴图片的最大字节数（截图通常几百 KB，12MB 足够且能挡住误粘贴的大图）。
+const MAX_PASTE_BYTES: usize = 12 * 1024 * 1024;
+
+/// 校验随消息发来的图片路径：必须落在本会话的 `input/images/` 下、真实存在、
+/// 而且文件头确实是图片。返回规整后的相对路径。
+///
+/// 前端只传 `POST /chat/image` 的返回值，这里再做一遍是防手改请求：
+/// 否则任何能调本接口的进程都能让 PM 去 `read` 任意文件。
+fn normalize_chat_images(ws: &TaskWorkspace, images: &[String]) -> Result<Vec<String>, ApiError> {
+    if images.len() > MAX_CHAT_IMAGES {
+        return Err(ApiError::bad_request(format!(
+            "一条消息最多带 {MAX_CHAT_IMAGES} 张图片"
+        )));
+    }
+    let mut out = Vec::with_capacity(images.len());
+    for path in images {
+        let path = path.trim().replace('\\', "/");
+        let has_parent = path.split('/').any(|seg| seg == ".." || seg == ".");
+        if !path.starts_with("input/images/") || has_parent {
+            return Err(ApiError::bad_request(format!("非法的图片路径：{path}")));
+        }
+        let absolute = ws
+            .resolve_inside(&path)
+            .map_err(|err| ApiError::bad_request(format!("图片不存在：{err:#}")))?;
+        let head = std::fs::read(&absolute)
+            .map_err(|err| ApiError::bad_request(format!("读取图片失败：{err:#}")))?;
+        if crate::workspace::detect_image(&head).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "不是可识别的图片（只支持 PNG / JPEG / GIF / WebP）：{path}"
+            )));
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// `POST /api/tasks/{id}/chat/image`：把剪贴板里的图片落盘，返回可预览的地址。
+///
+/// 请求体是**裸二进制**（前端 `fetch` 直接发 Blob），不走 multipart：
+/// 不支持客户端给文件名，扩展名只按文件头决定，路径全部由服务端生成。
+async fn upload_chat_image(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    if body.len() > MAX_PASTE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "图片太大（{} MB，上限 {} MB）",
+            body.len() / (1024 * 1024),
+            MAX_PASTE_BYTES / (1024 * 1024)
+        )));
+    }
+    let path = ws
+        .save_pasted_image(&body)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+    Ok(Json(json!({
+        "path": path,
+        "name": name,
+        "size": body.len(),
+        "url": format!("/api/tasks/{}/file/raw?path={}", id, urlencoding(&path)),
+    })))
+}
+
+/// 图片地址里的相对路径做百分号编码（`/` 保留，其余按需转义）。
+fn urlencoding(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /api/tasks/{id}/file/raw?path=`：会话目录里的图片/资源，给缩略图与预览用。
+async fn read_task_asset(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let (bytes, mime) = ws
+        .read_task_asset(&query.path, MAX_PASTE_BYTES as u64)
+        .map_err(|err| ApiError::not_found(format!("{err:#}")))?;
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn send_chat(
@@ -1275,6 +1377,10 @@ async fn send_chat(
         return Err(ApiError::bad_request("消息太长（上限 8000 字）"));
     }
     let ws = open_ws(&app, &id)?;
+    let images = normalize_chat_images(&ws, &req.images)?;
+    if req.message.trim().is_empty() && images.is_empty() {
+        return Err(ApiError::bad_request("消息内容为空"));
+    }
     let state = load_state(&ws)?;
     // 任何阶段都允许发消息：执行中一律走只读聊天，由 PM 串行锁排队。
     let readonly = state.status.is_busy();
@@ -1315,9 +1421,9 @@ async fn send_chat(
         runner.set_pm_gate(pm_gate);
         runner.set_cancel(chat_rx);
         let reply_result = if readonly {
-            runner.chat_readonly(&message).await
+            runner.chat_readonly(&message, &images).await
         } else {
-            runner.chat(&message).await
+            runner.chat(&message, &images).await
         };
         app_bg.clear_chat(&task_id);
         match &reply_result {
@@ -2607,12 +2713,19 @@ pub async fn serve(
         )
         .route("/tasks/{id}/agents", put(update_task_agents))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
+        .route(
+            "/tasks/{id}/chat/image",
+            // 图片是裸二进制；axum 默认 body 上限只有 2MB，截图很容易超。
+            post(upload_chat_image)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_PASTE_BYTES + 1024)),
+        )
         .route("/tasks/{id}/chat/retry", post(retry_chat))
         .route("/tasks/{id}/compact", post(compact_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))
         .route("/tasks/{id}/file", get(read_file))
+        .route("/tasks/{id}/file/raw", get(read_task_asset))
         .route("/tasks/{id}/open", post(open_task_dir))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
@@ -2827,5 +2940,37 @@ mod tests {
         assert!(dto.settings_db.starts_with(&dir.display().to_string()));
         assert_eq!(dto.pm.cli, "pi");
         assert_eq!(dto.dev.cli, "codebuddy");
+    }
+
+    /// 随消息发的图片路径要过白名单：必须在 `input/images/` 下、真实存在、文件头是图片。
+    #[test]
+    fn chat_images_are_validated_before_reaching_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("ai-team-chatimg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("图片")).unwrap();
+
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let saved = ws.save_pasted_image(&png).unwrap();
+        assert_eq!(
+            normalize_chat_images(&ws, &[saved.clone()]).unwrap(),
+            vec![saved.clone()]
+        );
+
+        // 反斜杠写法的同一路径也要认。
+        let windows_style = saved.replace('/', "\\");
+        assert!(normalize_chat_images(&ws, &[windows_style]).is_ok());
+
+        // 越界路径、非图片目录、不存在的文件、伪装成图片的文本，一律拒绝。
+        assert!(normalize_chat_images(&ws, &["../state.json".to_string()]).is_err());
+        assert!(normalize_chat_images(&ws, &["docs/ACCEPTANCE.md".to_string()]).is_err());
+        assert!(normalize_chat_images(&ws, &["input/images/missing.png".to_string()]).is_err());
+        std::fs::write(ws.images_dir().join("fake.png"), "not an image").unwrap();
+        assert!(normalize_chat_images(&ws, &["input/images/fake.png".to_string()]).is_err());
+
+        // 一次性带太多也拒绝。
+        let many: Vec<String> = (0..=MAX_CHAT_IMAGES).map(|_| saved.clone()).collect();
+        assert!(normalize_chat_images(&ws, &many).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

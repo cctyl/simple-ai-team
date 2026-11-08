@@ -112,6 +112,16 @@ export interface ChatMessage {
   at: string
   /** 随消息附带的可点击文件（相对会话目录），点了直接弹预览。 */
   files?: string[]
+  /** 随消息粘贴的图片（相对会话目录，落在 input/images/ 下）。 */
+  images?: string[]
+}
+
+/** 粘贴上传后的图片：`path` 回传给发消息接口，`url` 直接给 `<img src>`。 */
+export interface UploadedImage {
+  path: string
+  name: string
+  size: number
+  url: string
 }
 
 export interface ActivityEvent {
@@ -257,11 +267,31 @@ export const api = {
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
   chat: (id: string) => request<ChatMessage[]>(`/tasks/${id}/chat`),
+  /**
+   * 粘贴图片：直接把 Blob 作为请求体发过去，后端按文件头判定类型并存到会话目录。
+   *
+   * 不用 `request()`：它会强制 `Content-Type: application/json` 并解析 JSON 响应体，
+   * 这里要发裸二进制。
+   */
+  uploadChatImage: async (id: string, blob: Blob): Promise<UploadedImage> => {
+    const res = await fetch(`/api/tasks/${id}/chat/image`, { method: 'POST', body: blob })
+    if (!res.ok) {
+      let message = `上传图片失败（${res.status}）`
+      try {
+        const body = await res.json()
+        if (body?.error) message = body.error
+      } catch {
+        /* ignore */
+      }
+      throw new Error(message)
+    }
+    return (await res.json()) as UploadedImage
+  },
   /** 聊天改为后台执行：请求立即返回 202，回复经 SSE/轮询收取。 */
-  sendChat: (id: string, message: string) =>
+  sendChat: (id: string, message: string, images: string[] = []) =>
     request<{ started: boolean }>(`/tasks/${id}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, images }),
     }),
   retryChat: (id: string) =>
     request<{ started: boolean }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
@@ -283,6 +313,9 @@ export const api = {
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,
     ),
+  /** 会话目录里的图片/资源字节地址（聊天粘贴的图用它做缩略图与大图预览）。 */
+  taskAssetUrl: (id: string, path: string) =>
+    `/api/tasks/${id}/file/raw?path=${encodeURIComponent(path)}`,
   /** 让 PM 通读项目目录，在项目根生成 AGENTS.md（项目说明书）。 */
   generateContext: (id: string) =>
     request<void>(`/tasks/${id}/context`, { method: 'POST' }),

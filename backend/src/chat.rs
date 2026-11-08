@@ -16,6 +16,11 @@ pub struct ChatMessage {
     /// 老记录没有这个字段，默认空数组。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// 随消息粘贴的图片（相对会话目录，固定落在 `input/images/` 下）。
+    /// 落盘而不是塞进消息正文：PM 用自己的 `read` 工具打开文件读图，
+    /// 聊天记录与消息长度都不会被 base64 撑爆。老记录同样默认空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl ChatMessage {
@@ -25,6 +30,7 @@ impl ChatMessage {
             text: text.to_string(),
             at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             files: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -36,6 +42,52 @@ impl ChatMessage {
             ..Self::new(role, text)
         }
     }
+
+    /// 带图片的用户消息：`images` 是相对会话目录的路径，由服务端落盘时生成。
+    pub fn with_images(role: &str, text: &str, images: Vec<String>) -> Self {
+        Self {
+            images,
+            ..Self::new(role, text)
+        }
+    }
+
+    /// 发给模型的这条消息该长什么样：正文 + 附件清单。
+    ///
+    /// 图片只给路径不给内容——模型必须自己 `read` 才看得见，
+    /// 这份清单就是提示它去看的唯一线索，所以历史回放也要带上。
+    pub fn render_for_model(&self) -> String {
+        let text = self.text.trim();
+        if self.images.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::new();
+        if text.is_empty() {
+            out.push_str("（用户只发了图片，没有文字）\n");
+        } else {
+            out.push_str(text);
+            out.push('\n');
+        }
+        out.push_str(&image_list(&self.images));
+        out
+    }
+}
+
+/// 把图片路径渲染成给模型看的清单。
+///
+/// 路径是任务内相对路径：PM 的 cwd 就是会话目录，`read` 直接能用相对路径。
+///
+/// 这里刻意不点名具体工具：pi 用 `read` 打开图片，codebuddy 用的是 `ViewImage`
+/// （实测），把工具名写死会让另一个 CLI 收到一条指向不存在工具的建议。
+/// 说「用你读图片的工具」即可，两个 CLI 都能正确落到自己的实现上。
+pub fn image_list(images: &[String]) -> String {
+    let mut out = String::from("\n[随消息附带的图片]\n");
+    for (index, path) in images.iter().enumerate() {
+        out.push_str(&format!("{}. {path}\n", index + 1));
+    }
+    out.push_str(
+        "这些是用户刚发的图片文件，路径相对本会话目录。回答前必须先用读图片的工具（如 read / ViewImage）逐张打开确认内容；看不清就说看不清，不要靠文件名或用户描述猜。\n",
+    );
+    out
 }
 
 pub fn load(path: &Path) -> Vec<ChatMessage> {
@@ -110,6 +162,9 @@ pub fn has_any_record(path: &Path) -> bool {
 
 /// 取最近若干轮，拼成给 PM 的上下文。
 /// event/report 只用于页面展示，不进入模型上下文，避免系统动作或长文档重复占用上下文。
+///
+/// 用户消息带图时走 `render_for_model()`：续聊时 PM 仍然知道那几张图在哪个文件里，
+/// 需要回看还能再 `read` 一次，不会因为只看正文而丢掉「图里画的是什么」。
 pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {
     let conversational: Vec<&ChatMessage> = messages
         .iter()
@@ -120,7 +175,12 @@ pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {
         .iter()
         .map(|msg| {
             let who = if msg.role == "user" { "用户" } else { "PM" };
-            format!("{who}：{}", msg.text)
+            let body = if msg.role == "user" {
+                msg.render_for_model()
+            } else {
+                msg.text.clone()
+            };
+            format!("{who}：{body}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -131,7 +191,23 @@ pub fn requirement_dump(messages: &[ChatMessage]) -> String {
     messages
         .iter()
         .filter(|msg| msg.role == "user")
-        .map(|msg| format!("- {}", msg.text))
+        .map(|msg| {
+            let text = msg.text.trim();
+            if msg.images.is_empty() {
+                return format!("- {text}");
+            }
+            let names: Vec<String> = msg
+                .images
+                .iter()
+                .map(|path| path.rsplit('/').next().unwrap_or(path.as_str()).to_string())
+                .collect();
+            let attachments = format!("（附图：{}）", names.join("、"));
+            if text.is_empty() {
+                format!("- {attachments}")
+            } else {
+                format!("- {text}{attachments}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -241,5 +317,58 @@ mod tests {
             ChatMessage::new("event", "文档已生成"),
         ];
         assert!(last_pending_user(&answered).is_none());
+    }
+
+    /// 图片只落路径、不进正文：老记录照样解析，带图消息要能往返，
+    /// 并且历史回放与需求归档都得留下「有图、图在哪」的痕迹。
+    #[test]
+    fn images_round_trip_and_surface_in_context() {
+        let msg = ChatMessage::with_images(
+            "user",
+            "按这个截图改一下布局",
+            vec!["input/images/paste-20261108-203000-01.png".to_string()],
+        );
+        let line = serde_json::to_string(&msg).unwrap();
+        let back: ChatMessage = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.images.len(), 1);
+        assert_eq!(back.text, "按这个截图改一下布局");
+
+        // 老记录没有 images 字段：读得进，写出去也不多一行空数组。
+        let old: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","text":"旧消息","at":"2026-10-01 10:00:00"}"#)
+                .unwrap();
+        assert!(old.images.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("images"));
+
+        let rendered = back.render_for_model();
+        assert!(rendered.contains("按这个截图改一下布局"));
+        assert!(rendered.contains("input/images/paste-20261108-203000-01.png"));
+        assert!(
+            rendered.contains("ViewImage"),
+            "提示词要覆盖两个 CLI 的读图工具名"
+        );
+        assert!(rendered.contains("read"));
+
+        // 续聊上下文里也要能看见图片路径，否则 PM 不知道还有图可回看。
+        let transcript = transcript(&[msg.clone(), ChatMessage::new("pm", "收到")], 10);
+        assert!(transcript.contains("paste-20261108-203000-01.png"));
+
+        // 需求归档用文件名即可，不要把整条相对路径抄进去。
+        assert_eq!(
+            requirement_dump(&[msg.clone()]),
+            "- 按这个截图改一下布局（附图：paste-20261108-203000-01.png）"
+        );
+
+        // 只发图不打字：正文留一句说明，别让历史出现空消息。
+        let silent = ChatMessage::with_images(
+            "user",
+            "",
+            vec!["input/images/paste-20261108-203000-02.jpg".to_string()],
+        );
+        assert!(silent.render_for_model().contains("只发了图片"));
+        assert_eq!(
+            requirement_dump(&[silent]),
+            "- （附图：paste-20261108-203000-02.jpg）"
+        );
     }
 }

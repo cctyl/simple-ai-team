@@ -2140,6 +2140,51 @@ body.panel-resizing {
   outline-offset: 1px;
 }
 
+/* 消息里粘贴的图片：缩略图一排，点开看原图 */
+
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.msg-images:first-child {
+  margin-top: 0;
+}
+
+.msg-image {
+  padding: 0;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--card);
+  overflow: hidden;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.msg-image:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.msg-image:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.msg-image img {
+  display: block;
+  /* 截图常常又宽又长：限制最大边长，避免把气泡撑爆 */
+  max-width: 240px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: repeating-conic-gradient(var(--bg-soft) 0% 25%, var(--bg) 0% 50%) 50% / 12px 12px;
+}
+
 /* PM 待回答的问题清单 */
 
 .change-questions {
@@ -2253,6 +2298,8 @@ body.panel-resizing {
 .composer-box {
   display: flex;
   align-items: flex-end;
+  /* 有缩略图条时把它挤到输入行上方 */
+  flex-wrap: wrap;
   gap: 8px;
   padding: 7px 7px 7px 12px;
   border: 1px solid var(--border-2);
@@ -2273,6 +2320,68 @@ body.panel-resizing {
 .composer-box.locked {
   border-style: dashed;
   background: var(--bg);
+}
+
+/* 粘贴截图后待发送的缩略图条：上传完才出现，发送或删除后消失 */
+
+.composer-box.dragging {
+  border-style: dashed;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.draft-images {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0 4px;
+}
+
+.draft-image {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--border-2);
+  border-radius: 7px;
+  background: var(--card);
+  overflow: hidden;
+}
+
+.draft-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.draft-image.uploading {
+  display: grid;
+  place-items: center;
+  width: auto;
+  padding: 0 10px;
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.draft-image-x {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.draft-image-x:hover {
+  background: rgba(0, 0, 0, 0.75);
 }
 
 .composer textarea {
