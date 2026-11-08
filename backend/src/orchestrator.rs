@@ -24,6 +24,37 @@ use tokio::sync::watch;
 /// 手动暂停后的恢复提示：告诉同一个会话"刚才被中断"，不要从空目录重来。
 const RESUME_NOTE: &str = "\n\n# 恢复说明\n\n上一轮本阶段被用户手动暂停，进程被终止。之前的会话记录和磁盘文件仍然保留，可能已经有部分完成内容。\n现在继续执行当前阶段：先检查现有代码、文档和报告，确认哪些已完成、哪些未完成，从断点继续。不要重复已完成工作，也不要假设工作区是空的。\n";
 
+/// 会话实际使用的 agent 配置。
+///
+/// CLI 类型以建立会话时的绑定为准（`None` 表示还没绑定，用设置里的值），
+/// 模型以会话级覆盖为准，都没有时回落到设置面板的默认值。
+///
+/// 抽成自由函数是因为「手动压缩」也要按同一套规则拿到命令与模型，不能各写一遍。
+pub fn session_agent_cfg(
+    loaded: &LoadedConfig,
+    cli: Option<CliKind>,
+    model: Option<&String>,
+    role: Role,
+) -> AgentConfig {
+    let base = match role {
+        Role::Pm => &loaded.config.pm,
+        Role::Dev => &loaded.config.dev,
+    };
+    let mut cfg = base.clone();
+    let fallback = role.default_cli();
+    let cli = cli.unwrap_or_else(|| base.cli_kind(fallback));
+    // 绑定的 CLI 与配置里的命令不是同一个程序时丢掉命令，让自动探测接管，
+    // 否则会把 pi 的参数喂给 codebuddy（反之亦然）。
+    if cfg.cli_kind(fallback) != cli {
+        cfg.command = None;
+    }
+    cfg.cli = Some(cli);
+    if let Some(model) = model {
+        cfg.model = Some(model.clone()).filter(|m| !m.trim().is_empty());
+    }
+    cfg
+}
+
 /// 可单步驱动的调度器。Web 服务每次操作打开一个 Runner，执行完即落盘。
 pub struct Runner {
     cfg: LoadedConfig,
@@ -197,31 +228,11 @@ impl Runner {
     /// 会话实际使用的 agent 配置：CLI 类型以建立会话时的绑定为准，
     /// 模型以会话级覆盖为准，都没有时回落到设置面板的默认值。
     fn agent_cfg(&self, role: Role) -> AgentConfig {
-        let base = match role {
-            Role::Pm => &self.cfg.config.pm,
-            Role::Dev => &self.cfg.config.dev,
+        let (bound, model) = match role {
+            Role::Pm => (self.state.pm_cli, self.state.pm_model.as_ref()),
+            Role::Dev => (self.state.dev_cli, self.state.dev_model.as_ref()),
         };
-        let mut cfg = base.clone();
-        let fallback = role.default_cli();
-        let bound = match role {
-            Role::Pm => self.state.pm_cli,
-            Role::Dev => self.state.dev_cli,
-        };
-        let cli = bound.unwrap_or_else(|| base.cli_kind(fallback));
-        // 绑定的 CLI 与配置里的命令不是同一个程序时丢掉命令，让自动探测接管，
-        // 否则会把 pi 的参数喂给 codebuddy（反之亦然）。
-        if cfg.cli_kind(fallback) != cli {
-            cfg.command = None;
-        }
-        cfg.cli = Some(cli);
-        let model = match role {
-            Role::Pm => &self.state.pm_model,
-            Role::Dev => &self.state.dev_model,
-        };
-        if let Some(model) = model {
-            cfg.model = Some(model.clone()).filter(|m| !m.trim().is_empty());
-        }
-        cfg
+        session_agent_cfg(&self.cfg, bound, model, role)
     }
 
     fn pm_cli(&self) -> CliKind {

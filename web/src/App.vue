@@ -234,6 +234,95 @@ function notify(text: string) {
   toastTimer = window.setTimeout(() => (toast.value = ''), 4000)
 }
 
+/* ---------- 手动压缩会话上下文 ---------- */
+
+/**
+ * 压缩状态按会话记：`taskId → { pm, dev }`。
+ *
+ * 之前用两个全局布尔，切走会话就清空，回来时后台还在压却显示空闲（点了会撞 409），
+ * 完成提示也收不到。现在本地只做「乐观登记」的兜底，真正的状态由后端快照
+ * （`task.compactingPm / compactingDev`）决定，刷新页面也能恢复。
+ */
+type CompactTarget = 'pm' | 'dev'
+
+const pendingCompact = ref<Record<string, Partial<Record<CompactTarget, boolean>>>>({})
+/** 每个 task+角色一个兜底定时器：SSE 与快照都失效时别让按钮永远转圈。 */
+const compactTimers = new Map<string, number>()
+
+/** 后端回执文案的前缀：`PM 上下文已压缩：…` / `开发上下文压缩失败：…`。 */
+const COMPACT_PREFIX: Record<CompactTarget, string> = {
+  pm: 'PM 上下文',
+  dev: '开发上下文',
+}
+
+function timerKey(id: string, target: CompactTarget): string {
+  return `${id}|${target}`
+}
+
+function setPendingCompact(id: string, target: CompactTarget, on: boolean) {
+  const entry = { ...(pendingCompact.value[id] ?? {}) }
+  if (on) entry[target] = true
+  else delete entry[target]
+  pendingCompact.value = { ...pendingCompact.value, [id]: entry }
+
+  const key = timerKey(id, target)
+  window.clearTimeout(compactTimers.get(key))
+  compactTimers.delete(key)
+  if (on) {
+    compactTimers.set(
+      key,
+      window.setTimeout(() => setPendingCompact(id, target, false), 15 * 60 * 1000),
+    )
+  }
+}
+
+/** 当前会话的压缩态：本地乐观值 ∪ 后端快照。 */
+const compactFlags = computed(() => {
+  const id = currentId.value ?? ''
+  const local = id ? pendingCompact.value[id] : undefined
+  return {
+    pm: Boolean(local?.pm) || Boolean(current.value?.compactingPm),
+    dev: Boolean(local?.dev) || Boolean(current.value?.compactingDev),
+  }
+})
+const compactingPm = computed(() => compactFlags.value.pm)
+const compactingDev = computed(() => compactFlags.value.dev)
+
+async function compactSession(target: CompactTarget) {
+  const id = currentId.value
+  if (!id) return
+  if (target === 'pm' ? compactingPm.value : compactingDev.value) return
+  setPendingCompact(id, target, true)
+  try {
+    await api.compactTask(id, target)
+    notify(
+      target === 'pm'
+        ? '已开始压缩 PM 上下文，完成后提示结果'
+        : '已开始压缩开发上下文，完成后提示结果',
+    )
+  } catch (error) {
+    setPendingCompact(id, target, false)
+    notify((error as Error).message)
+  }
+}
+
+/** 快照说已经压完了就把本地的乐观值撤掉（哪怕当时不在这个会话上）。 */
+function syncCompactState(task: Task) {
+  if (task.compactingPm === false) setPendingCompact(task.id, 'pm', false)
+  if (task.compactingDev === false) setPendingCompact(task.id, 'dev', false)
+}
+
+/** 压缩结束的 info 事件收尾：只清对应会话的转圈，并原样提示结果。 */
+function finishCompactIfDone(text: string, taskId: string): boolean {
+  for (const target of ['pm', 'dev'] as const) {
+    if (!text.startsWith(COMPACT_PREFIX[target])) continue
+    setPendingCompact(taskId, target, false)
+    notify(text)
+    return true
+  }
+  return false
+}
+
 /** 点击顶栏的会话 ID 复制，方便用命令行 `show <id>` 查这条会话。 */
 async function copySessionId() {
   const id = current.value?.id
@@ -279,6 +368,14 @@ function openStream(id: string) {
         events.value.push(event)
       }
       if (events.value.length > 400) events.value.splice(0, events.value.length - 400)
+      // 手动压缩的收尾回执：结束转圈、弹结果，并刷新一次快照。
+      // 必须刷新：`task.compactingPm` 是上一份快照里的 true，不取新的会一直转圈。
+      if (event.kind === 'info' && finishCompactIfDone(event.text, id)) {
+        scheduleRefresh()
+        // 结果同时是一条对话事件，重拉对话才能立刻看到那一行。
+        void loadChat(id)
+        return
+      }
       // 后台聊天收尾：结束「PM 正在思考」，刷新对话。
       if (event.kind === 'chat') void finishChatIfDone(id)
       else if (event.kind !== 'action') scheduleRefresh()
@@ -291,7 +388,11 @@ function openStream(id: string) {
 function scheduleRefresh() {
   window.clearTimeout(refreshTimer)
   refreshTimer = window.setTimeout(() => {
-    if (currentId.value) void loadTask(currentId.value)
+    const id = currentId.value
+    if (!id) return
+    void loadTask(id)
+    // 轨迹也要重拉：收尾只推一条事件，列表不会自己长出来。
+    void loadActivity(id)
   }, 400)
 }
 
@@ -313,7 +414,10 @@ async function loadTasks() {
     // 不需要用户重新点一次会话，也不会继续拿旧对象显示「还没开始聊天」。
     if (currentId.value) {
       const fresh = list.find((item) => item.id === currentId.value)
-      if (fresh) current.value = fresh
+      if (fresh) {
+        current.value = fresh
+        syncCompactState(fresh)
+      }
     }
   } catch (error) {
     notify((error as Error).message)
@@ -336,6 +440,7 @@ async function loadTask(id: string) {
     if (currentId.value !== id) return
     const previousStatus = current.value?.status
     current.value = task
+    syncCompactState(task)
     const index = tasks.value.findIndex((item) => item.id === id)
     if (index >= 0) tasks.value[index] = task
     if (previousStatus !== task.status) {
@@ -630,6 +735,7 @@ function onTaskRefreshed(task: Task) {
   const index = tasks.value.findIndex((item) => item.id === task.id)
   if (index >= 0) tasks.value[index] = task
   if (currentId.value === task.id) current.value = task
+  syncCompactState(task)
 }
 
 /** 会话里换了模型 / agent：后端是唯一事实源，把最新快照写回列表与当前会话。 */
@@ -637,6 +743,7 @@ function onAgentsSaved(task: Task) {
   const index = tasks.value.findIndex((item) => item.id === task.id)
   if (index >= 0) tasks.value[index] = task
   if (currentId.value === task.id) current.value = task
+  syncCompactState(task)
   notify(
     `已更新本会话：PM ${task.pmModel || '默认模型'} / 开发 ${task.devModel || '默认模型'}`,
   )
@@ -932,11 +1039,14 @@ onUnmounted(() => {
         :sending="sendingHere"
         :queued="queuedForCurrent"
         :project-root="currentWorkspacePath"
+        :compacting-pm="compactingPm"
+        :compacting-dev="compactingDev"
         @send="sendMessage"
         @open-file="openFile"
         @retry="retryLastChat"
         @pause="pauseTask"
         @resume="resumeTask"
+        @compact="compactSession"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"
       >

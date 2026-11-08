@@ -1,12 +1,13 @@
 //! Web 服务：REST API + SSE 实时事件 + 静态页面托管。
 
+use crate::agent::{AgentKind, compact};
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::opener;
-use crate::orchestrator::Runner;
+use crate::orchestrator::{self, Runner};
 use crate::state::{Artifacts, StageStatus, TaskState, Transition};
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
-use crate::timeline::{EventBus, TimelineEvent};
+use crate::timeline::{EventBus, Reporter, TimelineEvent};
 use crate::workspace::{self, FileEntry, TaskWorkspace};
 use anyhow::{Context, Result};
 use axum::{
@@ -25,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tower_http::{
     cors::{Any, CorsLayer},
@@ -41,6 +43,11 @@ pub struct AppState {
     bus: Arc<EventBus>,
     locks: Locks,
     chat_locks: Locks,
+    /// 正在手动压缩的角色（taskId → pm/dev）。
+    ///
+    /// 压缩是旁路操作，不改变状态机，所以 `status` 体现不出来；但界面必须能恢复
+    /// 「压缩中」——切到别的会话再切回来、或者刷新页面，都不能装作没事发生。
+    compacting: Mutex<HashMap<String, CompactFlags>>,
     /// 后台长任务的取消通道：唯一允许被暂停的对象。
     jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// 正在回复的聊天的取消通道；不能覆盖 jobs，否则会误杀开发。
@@ -156,6 +163,42 @@ impl AppState {
         });
     }
 
+    /// 标记某个角色的压缩状态；两个角色都不在压时把整条记录删掉。
+    fn set_compacting(&self, id: &str, dev: bool, on: bool) {
+        let Ok(mut map) = self.compacting.lock() else {
+            return;
+        };
+        let flags = map.entry(id.to_string()).or_default();
+        if dev {
+            flags.dev = on;
+        } else {
+            flags.pm = on;
+        }
+        if !flags.is_on() {
+            map.remove(id);
+        }
+    }
+
+    fn compacting(&self, id: &str) -> CompactFlags {
+        self.compacting
+            .lock()
+            .map(|map| map.get(id).copied().unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    /// 旁路操作（手动压缩）的结果提示：走 info 事件，前端据此结束「压缩中」并弹提示。
+    ///
+    /// 只在 reporter 建不起来（日志目录不可写）时兜底用；正常路径写时间线。
+    fn publish_notice(&self, id: &str, text: String) {
+        self.bus.publish(TimelineEvent {
+            task_id: id.to_string(),
+            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            kind: "info".to_string(),
+            agent: None,
+            text,
+        });
+    }
+
     /// 暂停：优先停后台长任务；没有长任务时才停正在回复的聊天。
     fn signal_pause(&self, id: &str) -> bool {
         if let Some(tx) = self.jobs.lock().expect("任务信号锁不应中毒").remove(id) {
@@ -217,6 +260,19 @@ impl AppState {
     /// 扫描范围：已登记工作区 + 旧布局根目录。
     fn scopes(&self) -> Vec<workspace::WorkspaceScope> {
         workspace::workspace_scopes(&self.store, &self.root)
+    }
+}
+
+/// 哪些角色正在手动压缩。按角色分开记：压 PM 时开发按钮不该跟着转。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompactFlags {
+    pm: bool,
+    dev: bool,
+}
+
+impl CompactFlags {
+    fn is_on(self) -> bool {
+        self.pm || self.dev
     }
 }
 
@@ -323,6 +379,9 @@ struct TaskDto {
     has_chat: bool,
     /// 是否正在后台回复聊天（刷新页面后前端据此恢复「PM 正在思考」）。
     chat_running: bool,
+    /// 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。
+    compacting_pm: bool,
+    compacting_dev: bool,
 }
 
 /// 一行状态用的运行态信息。
@@ -388,6 +447,7 @@ fn task_dto(
     ws: &TaskWorkspace,
     chat_running: bool,
     cfg: &LoadedConfig,
+    compacting: CompactFlags,
 ) -> TaskDto {
     // 聊天记录只读一遍：标题兜底和「是否已开始聊天」都靠它。
     let first_user = crate::chat::first_user_text(&ws.chat_path());
@@ -454,6 +514,8 @@ fn task_dto(
         history: state.history.clone(),
         has_chat: ws.chat_path().is_file(),
         chat_running,
+        compacting_pm: compacting.pm,
+        compacting_dev: compacting.dev,
     }
 }
 
@@ -500,6 +562,7 @@ async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto
                 &ws,
                 app.chat_running(&ws.task_id),
                 &app.cfg(),
+                app.compacting(&ws.task_id),
             ));
         }
     }
@@ -906,6 +969,7 @@ async fn create_task(
                 &ws,
                 app.chat_running(&task_id),
                 &app.cfg(),
+                app.compacting(&task_id),
             )));
         }
     }
@@ -951,6 +1015,7 @@ async fn create_task(
             &candidate,
             app.chat_running(&candidate.task_id),
             &cfg,
+            app.compacting(&candidate.task_id),
         )));
     }
 
@@ -975,6 +1040,7 @@ async fn create_task(
         &ws,
         app.chat_running(&ws.task_id),
         &app.cfg(),
+        app.compacting(&ws.task_id),
     )))
 }
 
@@ -991,6 +1057,7 @@ async fn delete_task(
             &ws,
             app.chat_running(&id),
             &app.cfg(),
+            app.compacting(&id),
         )));
     }
     if state.status.is_busy() || app.is_executing(&id) {
@@ -1018,6 +1085,7 @@ async fn delete_task(
         &ws,
         app.chat_running(&id),
         &app.cfg(),
+        app.compacting(&id),
     )))
 }
 
@@ -1032,6 +1100,7 @@ async fn get_task(
         &ws,
         app.chat_running(&id),
         &app.cfg(),
+        app.compacting(&id),
     )))
 }
 
@@ -1060,6 +1129,7 @@ async fn rename_task(
         &ws,
         app.chat_running(&id),
         &app.cfg(),
+        app.compacting(&id),
     )))
 }
 
@@ -1174,7 +1244,13 @@ async fn update_task_agents(
 
     state.updated_at = crate::state::timestamp();
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
-    Ok(Json(task_dto(&state, &ws, app.chat_running(&id), &cfg)))
+    Ok(Json(task_dto(
+        &state,
+        &ws,
+        app.chat_running(&id),
+        &cfg,
+        app.compacting(&id),
+    )))
 }
 
 async fn chat_history(
@@ -1423,6 +1499,159 @@ async fn retry_chat(
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+}
+
+/// PM 会话是否真的聊过。
+///
+/// 只看 `chat.jsonl` 是否存在不够：新建会话就会写一条系统事件，文件立刻就有了，
+/// 而 pi 的 `--session-id` 是「没有就建」，对空会话压缩会留下一个空会话文件。
+fn pm_has_conversation(ws: &TaskWorkspace) -> bool {
+    chat::load(&ws.chat_path())
+        .iter()
+        .any(|message| matches!(message.role.as_str(), "user" | "pm"))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactRequest {
+    /// `pm`（默认）| `dev`
+    #[serde(default)]
+    target: Option<String>,
+    /// 可选：告诉摘要重点保留什么（`/compact <指令>` / `customInstructions`）。
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+/// 手动压缩会话上下文：202 立即返回，结果经 SSE 的 `info` 事件回到界面。
+///
+/// 两条 CLI 路径在 `agent::compact` 里分派；这里只负责校验、加锁、给对 cwd。
+async fn compact_task(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<CompactRequest>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let state = load_state(&ws)?;
+    if state.status.is_busy() {
+        return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
+    }
+
+    let dev = req.target.as_deref() == Some("dev");
+    let role = if dev { Role::Dev } else { Role::Pm };
+    let cfg = app.cfg();
+    let bound_cli = if dev { state.dev_cli } else { state.pm_cli };
+    let agent_cfg = orchestrator::session_agent_cfg(
+        &cfg,
+        bound_cli,
+        if dev {
+            state.dev_model.as_ref()
+        } else {
+            state.pm_model.as_ref()
+        },
+        role,
+    );
+    let cli = agent_cfg.cli_kind(role.default_cli());
+
+    // 会话必须真的存在。pi 的 `--session-id` 是「有则开、无则建」，对空会话压缩
+    // 会留下一个空会话文件；codebuddy 的占位 PM ID 拿去 `--resume` 只会报错。
+    let session_id = if dev {
+        state
+            .dev_session_id
+            .clone()
+            .filter(|session| !session.trim().is_empty())
+    } else if !pm_has_conversation(&ws) {
+        None
+    } else if cli == CliKind::Codebuddy && !state.pm_session_established() {
+        None
+    } else {
+        Some(state.pm_session_id.clone())
+    };
+    let Some(session_id) = session_id else {
+        return Err(ApiError::bad_request(if dev {
+            "开发会话还没建立，暂不能压缩"
+        } else {
+            "PM 会话还没开始，暂不能压缩"
+        }));
+    };
+
+    // 双锁：压缩会先 abort 正在跑的 run，两个进程同时写同一个会话文件还会损坏数据。
+    //
+    // 复审/开发刚结束时，状态先落盘、锁要等后台任务收尾才释放，用户这时点压缩会
+    // 撞上一个「界面已显示空闲、却回 409」的窗口。这里等 3 秒，别让人以为点坏了。
+    let mut locked: Option<(LockGuard, LockGuard)> = None;
+    for attempt in 0..3u32 {
+        if let Some(task_guard) = app.locks.try_acquire(&id) {
+            if let Some(chat_guard) = app.chat_locks.try_acquire(&id) {
+                locked = Some((task_guard, chat_guard));
+                break;
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    let Some((task_guard, chat_guard)) = locked else {
+        return Err(ApiError::conflict("任务正在执行，请稍候"));
+    };
+
+    // cwd 必须与角色一致：两家的会话都按工作目录分组存放，错了就会压缩到另一个会话。
+    let cwd = if dev { ws.code_dir() } else { ws.root.clone() };
+    let logs_dir = ws.logs_dir();
+    let bus = app.bus.clone();
+    let app_bg = app.clone();
+    let task_id = id.clone();
+    let kind = if dev { AgentKind::Dev } else { AgentKind::Pm };
+    let stage = if dev { "compact-dev" } else { "compact-pm" };
+    let who = if dev { "开发上下文" } else { "PM 上下文" };
+    let instructions = req.instructions.clone();
+    let timeout = Duration::from_secs(
+        agent_cfg.timeout_minutes(role.default_timeout_minutes()) * 60,
+    );
+
+    // 先登记「压缩中」再返回 202：前端什么时候来取快照都能看到真实状态。
+    app.set_compacting(&id, dev, true);
+
+    tokio::spawn(async move {
+        let _task_guard = task_guard;
+        let _chat_guard = chat_guard;
+        let reporter = Reporter::with_bus(&logs_dir, &task_id, bus);
+        let result = match &reporter {
+            Ok(reporter) => {
+                compact::run(
+                    cli,
+                    kind,
+                    &agent_cfg,
+                    &cwd,
+                    &session_id,
+                    instructions.as_deref(),
+                    timeout,
+                    &logs_dir,
+                    reporter,
+                    stage,
+                )
+                .await
+            }
+            Err(err) => Err(anyhow::anyhow!("{err:#}")),
+        };
+
+        app_bg.set_compacting(&task_id, dev, false);
+        let text = match &result {
+            Ok(report) => format!("{who}已压缩：{}", report.detail),
+            Err(err) => format!("{who}压缩失败：{err:#}"),
+        };
+        // 对话流里也要留一条事件行：toast 只有 4 秒，用户回看时得有个落点。
+        if let Ok(ws) = open_ws(&app_bg, &task_id) {
+            if let Err(err) = chat::append(&ws.chat_path(), &ChatMessage::new("event", &text)) {
+                eprintln!("[压缩] 写入对话事件失败：{err:#}");
+            }
+        }
+        // 结果写进时间线：压缩期间切走或刷新页面，回来还能在轨迹里看到结论。
+        match &reporter {
+            Ok(reporter) => reporter.info(&text),
+            Err(_) => app_bg.publish_notice(&task_id, text),
+        }
+    });
+
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn task_events(
@@ -2353,6 +2582,7 @@ pub async fn serve(
         bus: EventBus::new(),
         locks: Locks::default(),
         chat_locks: Locks::default(),
+        compacting: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()),
         chats: Mutex::new(HashMap::new()),
         intents: Mutex::new(HashMap::new()),
@@ -2378,6 +2608,7 @@ pub async fn serve(
         .route("/tasks/{id}/agents", put(update_task_agents))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
         .route("/tasks/{id}/chat/retry", post(retry_chat))
+        .route("/tasks/{id}/compact", post(compact_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/files", get(list_files))

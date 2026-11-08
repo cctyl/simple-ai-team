@@ -2313,6 +2313,73 @@ body.panel-resizing {
   background: #15803d;
 }
 
+/* 手动压缩：工具行里的这个只压 PM（这一行就是和 PM 的对话） */
+.composer-compact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--muted-fg);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.composer-compact:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+.composer-compact:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.composer-compact.busy {
+  opacity: 1;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: progress;
+}
+
+.compact-spin {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: compact-spin 0.7s linear infinite;
+}
+
+@keyframes compact-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 窄屏：只留图标，避免把输入框挤没 */
+@media (max-width: 900px) {
+  .composer-compact {
+    width: 32px;
+    padding: 0;
+  }
+
+  .composer-compact .compact-label {
+    display: none;
+  }
+}
+
 .composer-hint {
   margin: 6px 2px 0;
   font-size: 10px;

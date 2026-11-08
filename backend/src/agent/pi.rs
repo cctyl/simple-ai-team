@@ -34,6 +34,31 @@ pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan
     Ok(AgentCommandPlan { resolved, args })
 }
 
+/// `pi --mode rpc --session-id <id> [--model <m>]`：只用于发 `compact` 命令。
+///
+/// 与 `plan()` 的区别只在 `--mode`：占位/续聊语义完全一样（`--session-id`
+/// 有则开、无则建），所以会话不存在时会留下一个空会话，调用方要先拦截。
+pub fn rpc_plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandPlan> {
+    let resolved = command::resolve(cfg, cfg.cli_kind(CliKind::Pi))?;
+    let mut args: Vec<String> = vec!["--mode".to_string(), "rpc".to_string()];
+    let id = session_id.trim();
+    if !id.is_empty() {
+        args.push("--session-id".to_string());
+        args.push(id.to_string());
+    }
+    if let Some(model) = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    args.extend(cfg.extra_args.iter().cloned());
+    Ok(AgentCommandPlan { resolved, args })
+}
+
 pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
     acc.event_count += 1;
     let mut actions = Vec::new();

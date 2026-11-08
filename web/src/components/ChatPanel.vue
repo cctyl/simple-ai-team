@@ -17,6 +17,9 @@ const props = defineProps<{
   queued?: number
   /** 当前项目目录；相对路径的附件用它拼成带项目路径的地址。 */
   projectRoot?: string | null
+  /** 正在压缩哪个角色的会话（PM / 开发各自独立，压缩期间禁用入口）。 */
+  compactingPm?: boolean
+  compactingDev?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -30,6 +33,8 @@ const emit = defineEmits<{
   agentsSaved: [task: Task]
   /** 面板打开时取到的最新快照（静默刷新，不提示）。 */
   taskRefreshed: [task: Task]
+  /** 手动压缩某个角色的会话上下文；工具行只发 pm，dev 由模型弹层发起。 */
+  compact: [target: 'pm' | 'dev']
 }>()
 const draft = ref('')
 const scroller = ref<HTMLElement | null>(null)
@@ -52,6 +57,37 @@ const canRetry = computed(() => {
     ['chatting'].includes(props.task?.status ?? '')
   )
 })
+/* ---------- 手动压缩（工具行只压 PM） ---------- */
+
+/**
+ * 真的聊过才有可压缩的上下文。
+ *
+ * 不能用 `task.hasChat`：那是「chat.jsonl 存在」，而新建会话就会写一条系统事件，
+ * 文件立刻就有了。这里改看消息里有没有 user / pm。
+ */
+const pmReady = computed(() =>
+  props.messages.some((message) => message.role === 'user' || message.role === 'pm'),
+)
+const canCompactPm = computed(() => pmReady.value)
+const compactPmBusy = computed(() => Boolean(props.compactingPm))
+const compactPmDisabled = computed(
+  () =>
+    !props.task ||
+    !canCompactPm.value ||
+    busy.value ||
+    props.sending ||
+    Boolean(props.task?.chatRunning) ||
+    compactPmBusy.value,
+)
+const compactPmTitle = computed(() => {
+  if (!props.task) return '先选择或新建会话'
+  if (!canCompactPm.value) return '还没和 PM 聊过，没有可压缩的上下文'
+  if (compactPmBusy.value) return '正在压缩 PM 会话，等它完成'
+  if (busy.value || props.sending || props.task.chatRunning)
+    return '执行中不能压缩，等这一轮结束'
+  return '压缩与 PM 的对话上下文（开发会话在左侧「模型」弹层里压缩）'
+})
+
 const queueHint = computed(() => {
   const queued = props.queued ?? 0
   if (queued > 0) return `已排队 ${queued} 条，当前回复结束后自动发送`
@@ -530,9 +566,28 @@ function onKeydown(event: KeyboardEvent) {
           <SessionAgents
             :task="task"
             :busy="busy || sending || Boolean(task?.chatRunning)"
+            :pm-ready="pmReady"
+            :compacting-pm="compactingPm"
+            :compacting-dev="compactingDev"
             @saved="emit('agentsSaved', $event)"
             @refreshed="emit('taskRefreshed', $event)"
+            @compact="emit('compact', $event)"
           />
+          <!-- 这一行就是与 PM 的对话，所以这里只压 PM；开发会话的入口在模型弹层里 -->
+          <button
+            type="button"
+            class="composer-compact"
+            :class="{ busy: compactPmBusy }"
+            :disabled="compactPmDisabled"
+            :title="compactPmTitle"
+            @click="emit('compact', 'pm')"
+          >
+            <span v-if="compactPmBusy" class="compact-spin"></span>
+            <svg v-else viewBox="0 0 24 24" class="i">
+              <path d="M4 12h6M14 12h6M10 8l-3 4 3 4M14 8l3 4-3 4" />
+            </svg>
+            <span class="compact-label">{{ compactPmBusy ? '压缩中…' : '压缩' }}</span>
+          </button>
           <!-- 一个按钮三种状态：执行中=暂停，暂停中=继续，空闲=发送；发送始终可按 Enter -->
           <button
             v-if="canPause"

@@ -44,6 +44,37 @@ pub fn plan(cfg: &AgentConfig, session: &Session<'_>) -> Result<AgentCommandPlan
     Ok(AgentCommandPlan { resolved, args })
 }
 
+/// `codebuddy -p --output-format stream-json [--resume <id>] [--model <m>]`，
+/// 命令文本 `/compact [指令]` 由调用方经 stdin 传入（已实测被识别为压缩）。
+///
+/// 与 `plan()` 的差异：不加 `-y` / `--permission-mode`（压缩不调工具，最小权限），
+/// 也不做 `--continue` 兜底——压缩必须精确命中会话，压错对象比失败更糟。
+/// 同理不能加 `--resume-create-missing`：会话不存在时应当报错。
+pub fn compact_plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandPlan> {
+    let resolved = command::resolve(cfg, cfg.cli_kind(CliKind::Codebuddy))?;
+    let mut args: Vec<String> = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+    ];
+    let id = session_id.trim();
+    if !id.is_empty() {
+        args.push("--resume".to_string());
+        args.push(id.to_string());
+    }
+    if let Some(model) = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    args.extend(cfg.extra_args.iter().cloned());
+    Ok(AgentCommandPlan { resolved, args })
+}
+
 pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
     acc.event_count += 1;
     let mut actions = Vec::new();

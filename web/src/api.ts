@@ -101,6 +101,9 @@ export interface Task {
   hasChat: boolean
   /** PM 正在后台回复聊天（刷新页面后据此恢复「PM 正在思考」）。 */
   chatRunning?: boolean
+  /** 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。 */
+  compactingPm?: boolean
+  compactingDev?: boolean
 }
 
 export interface ChatMessage {
@@ -262,6 +265,15 @@ export const api = {
     }),
   retryChat: (id: string) =>
     request<{ started: boolean }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
+  /**
+   * 手动压缩某个角色的会话上下文（pi / codebuddy 均支持）。
+   * 202 立即返回，结果通过 SSE 的 `info` 事件回来。
+   */
+  compactTask: (id: string, target: 'pm' | 'dev' = 'pm', instructions?: string) =>
+    request<void>(`/tasks/${id}/compact`, {
+      method: 'POST',
+      body: JSON.stringify({ target, instructions }),
+    }),
   activity: (id: string, limit = 300) =>
     request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),

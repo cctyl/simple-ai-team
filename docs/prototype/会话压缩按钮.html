@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>会话压缩按钮 · 交互原型（B+C 合并）</title>
+    <style>
+      :root {
+        --bg: #f5f6f8;
+        --bg-soft: #fafbfc;
+        --card: #ffffff;
+        --fg: #111827;
+        --muted-fg: #4a5568;
+        --dim: #8b94a6;
+        --faint: #b6bdc9;
+        --border: #e7eaf0;
+        --border-2: #d8dde6;
+        --accent: #2563eb;
+        --accent-hover: #1d4fd7;
+        --accent-soft: #edf3ff;
+        --accent-line: #c9daff;
+        --pm: #6366f1;
+        --pm-soft: #eeedfd;
+        --dev: #0e9f6e;
+        --dev-soft: #e3f5ee;
+        --ok: #0e9f6e;
+        --warn: #b45309;
+        --warn-soft: #fdf3e3;
+        --danger: #dc2626;
+        --danger-soft: #fdebeb;
+        --font: 'Space Grotesk', 'Inter', system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+        --mono: 'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 28px 20px 70px;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--font);
+        font-size: 13.5px;
+        line-height: 1.6;
+      }
+
+      .wrap {
+        max-width: 840px;
+        margin: 0 auto;
+      }
+
+      .page-head h1 {
+        margin: 0 0 6px;
+        font-size: 20px;
+        letter-spacing: -0.01em;
+      }
+
+      .page-head p {
+        margin: 0 0 4px;
+        color: var(--muted-fg);
+        font-size: 12.5px;
+      }
+
+      .page-head code,
+      .spec code {
+        padding: 1px 4px;
+        border-radius: 4px;
+        background: var(--bg-soft);
+        border: 1px solid var(--border);
+        font-family: var(--mono);
+        font-size: 11px;
+      }
+
+      .board {
+        margin-top: 18px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: var(--card);
+        box-shadow: 0 10px 26px -18px rgba(17, 24, 39, 0.35);
+        overflow: hidden;
+      }
+
+      .board-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 13px 18px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-soft);
+      }
+
+      .board-head .tag {
+        flex: none;
+        display: inline-grid;
+        place-items: center;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 6px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 11.5px;
+        font-weight: 700;
+      }
+
+      .board-head h2 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      .board-head .note {
+        margin-left: auto;
+        font-size: 11.5px;
+        color: var(--dim);
+      }
+
+      .stage {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        min-height: 690px;
+        padding: 20px;
+        background: var(--bg-soft);
+      }
+
+      /* 说明那块灰色区域是历史消息区，面板贴底为了演示向上弹出的弹层 */
+      .stage-hint {
+        position: absolute;
+        top: 14px;
+        left: 20px;
+        font-size: 11px;
+        color: var(--faint);
+      }
+
+      /* ---------------- 面板本体 ---------------- */
+      .panel {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--card);
+        padding: 14px;
+      }
+
+      .msgs {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .msg {
+        display: flex;
+        gap: 8px;
+        font-size: 12.5px;
+        color: var(--muted-fg);
+      }
+
+      .msg .who {
+        flex: none;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 5px;
+        font-size: 10px;
+        font-weight: 600;
+        line-height: 18px;
+      }
+
+      .msg.pm .who {
+        background: #dbeafe;
+        color: #1d4ed8;
+      }
+
+      .msg.me {
+        justify-content: flex-end;
+      }
+
+      .msg.me .who {
+        order: 2;
+        background: var(--pm-soft);
+        color: var(--pm);
+      }
+
+      .msg .bubble {
+        max-width: 78%;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: var(--bg-soft);
+        border: 1px solid var(--border);
+      }
+
+      .msg.me .bubble {
+        background: var(--accent-soft);
+        border-color: var(--accent-line);
+        color: #1e3a8a;
+      }
+
+      /* ---------------- composer ---------------- */
+      .composer {
+        position: relative;
+        border: 1px solid var(--border-2);
+        border-radius: 10px;
+        padding: 10px;
+      }
+
+      .fake-input {
+        min-height: 34px;
+        color: var(--faint);
+        font-size: 13px;
+        padding: 4px 2px 8px;
+      }
+
+      .composer-tools {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .spacer {
+        flex: 1;
+        min-width: 0;
+      }
+
+      /* 真实的 SessionAgents 触发器 */
+      .agents-trigger {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        padding: 4px 8px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--card);
+        color: var(--muted-fg);
+        font-size: 11px;
+        line-height: 1.2;
+        cursor: pointer;
+      }
+
+      .agents-trigger:hover,
+      .agents-trigger.open {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--fg);
+      }
+
+      .agents-rows {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        min-width: 0;
+      }
+
+      .agents-row {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+
+      .agents-row .model {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 220px;
+      }
+
+      .role-dot {
+        flex: none;
+        display: inline-grid;
+        place-items: center;
+        height: 15px;
+        min-width: 20px;
+        padding: 0 4px;
+        border-radius: 4px;
+        font-size: 9.5px;
+        font-weight: 600;
+      }
+
+      .role-dot.pm {
+        background: #dbeafe;
+        color: #1d4ed8;
+      }
+
+      .role-dot.dev {
+        background: #dcfce7;
+        color: #15803d;
+      }
+
+      .chev {
+        flex: none;
+        width: 12px;
+        height: 12px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        opacity: 0.7;
+      }
+
+      .send {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        cursor: pointer;
+      }
+
+      .send svg {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .send:disabled {
+        background: var(--border-2);
+        cursor: not-allowed;
+      }
+
+      .composer-hint {
+        margin: 6px 2px 0;
+        font-size: 10px;
+        color: var(--faint);
+      }
+
+      /* ---------------- 压缩按钮（工具行 / 弹层 共用外观） ---------------- */
+      .compact-btn {
+        position: relative;
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 32px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--card);
+        color: var(--muted-fg);
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+      }
+
+      .compact-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--fg);
+      }
+
+      .compact-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .compact-btn .ico {
+        width: 13px;
+        height: 13px;
+        flex: none;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.9;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .compact-btn[data-tip]::after {
+        content: attr(data-tip);
+        position: absolute;
+        left: 50%;
+        bottom: calc(100% + 8px);
+        transform: translateX(-50%) translateY(2px);
+        width: max-content;
+        max-width: 220px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: #111827;
+        color: #fff;
+        font-size: 11px;
+        line-height: 1.4;
+        text-align: center;
+        white-space: normal;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.12s ease, transform 0.12s ease;
+        z-index: 40;
+      }
+
+      .compact-btn[data-tip]:hover::after {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      .compact-btn.is-busy {
+        border-color: var(--accent-line);
+        background: var(--accent-soft);
+        color: var(--accent);
+        cursor: progress;
+        opacity: 1;
+      }
+
+      .spin {
+        width: 13px;
+        height: 13px;
+        flex: none;
+        border: 2px solid currentColor;
+        border-right-color: transparent;
+        border-radius: 50%;
+        animation: spin 0.7s linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      /* ---------------- 模型弹层 ---------------- */
+      .popover {
+        position: absolute;
+        left: 8px;
+        bottom: calc(100% + 8px);
+        width: 348px;
+        max-width: calc(100% - 16px);
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--card);
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+        display: none;
+        flex-direction: column;
+        gap: 10px;
+        z-index: 30;
+        animation: pop-in 0.12s ease;
+      }
+
+      .popover.open {
+        display: flex;
+      }
+
+      @keyframes pop-in {
+        from {
+          opacity: 0;
+          transform: translateY(4px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      .agents-head b {
+        font-size: 12.5px;
+      }
+
+      .agents-sub {
+        display: block;
+        font-size: 10.5px;
+        color: var(--faint);
+      }
+
+      .agents-tip {
+        margin: 0;
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: var(--warn-soft);
+        color: var(--warn);
+        font-size: 10.5px;
+        line-height: 1.5;
+      }
+
+      .agent-block {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .agent-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10.5px;
+        color: var(--muted-fg);
+      }
+
+      .agent-head .role-name {
+        color: var(--fg);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+
+      .mini-compact {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 8px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--card);
+        color: var(--muted-fg);
+        font-size: 10.5px;
+        cursor: pointer;
+      }
+
+      .mini-compact:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--fg);
+      }
+
+      .mini-compact:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .mini-compact.is-busy {
+        border-color: var(--accent-line);
+        background: var(--accent-soft);
+        color: var(--accent);
+        opacity: 1;
+        cursor: progress;
+      }
+
+      .mini-compact .spin {
+        width: 10px;
+        height: 10px;
+        border-width: 1.6px;
+      }
+
+      .mini-compact .ico {
+        width: 10px;
+        height: 10px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+      }
+
+      .cli-switch {
+        display: flex;
+        gap: 4px;
+        padding: 2px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--bg-soft);
+      }
+
+      .cli-opt {
+        flex: 1;
+        padding: 4px 0;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--muted-fg);
+        font-size: 11px;
+      }
+
+      .cli-opt.on {
+        background: var(--card);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+        color: var(--fg);
+      }
+
+      .fake-input-sm {
+        padding: 5px 8px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        color: var(--faint);
+        font-size: 11px;
+      }
+
+      .agents-foot {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+      }
+
+      .agents-btn {
+        padding: 5px 12px;
+        border-radius: 6px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+
+      .agents-btn.ghost {
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--muted-fg);
+      }
+
+      .agents-btn.primary {
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: #fff;
+      }
+
+      /* ---------------- 提示条 ---------------- */
+      .toast {
+        position: absolute;
+        left: 50%;
+        bottom: 16px;
+        transform: translateX(-50%) translateY(8px);
+        max-width: 90%;
+        padding: 8px 14px;
+        border-radius: 8px;
+        font-size: 12px;
+        color: #fff;
+        background: #111827;
+        box-shadow: 0 8px 22px rgba(15, 23, 42, 0.25);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.18s ease, transform 0.18s ease;
+        z-index: 50;
+      }
+
+      .toast.show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      .toast.ok {
+        background: #0f7a55;
+      }
+
+      .toast.err {
+        background: #b91c1c;
+      }
+
+      /* ---------------- 控制条 ---------------- */
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        padding: 12px 18px;
+        border-top: 1px solid var(--border);
+        background: var(--card);
+        font-size: 11.5px;
+        color: var(--dim);
+      }
+
+      .controls label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+      }
+
+      .controls input {
+        accent-color: var(--accent);
+      }
+
+      /* ---------------- 说明 ---------------- */
+      .spec {
+        margin-top: 22px;
+        padding: 18px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--card);
+      }
+
+      .spec h2 {
+        margin: 0 0 12px;
+        font-size: 14px;
+      }
+
+      .spec h3 {
+        margin: 18px 0 8px;
+        font-size: 12px;
+        color: var(--dim);
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+
+      .spec h3:first-of-type {
+        margin-top: 0;
+      }
+
+      .spec ul {
+        margin: 0;
+        padding-left: 18px;
+        color: var(--muted-fg);
+        font-size: 12.5px;
+      }
+
+      .spec li {
+        margin: 4px 0;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+
+      th,
+      td {
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+        vertical-align: top;
+      }
+
+      th {
+        color: var(--dim);
+        font-weight: 600;
+        font-size: 11px;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        background: var(--bg-soft);
+      }
+
+      td:first-child {
+        width: 130px;
+        color: var(--fg);
+        font-weight: 600;
+      }
+
+      /* ---------------- 窄屏 ---------------- */
+      @media (max-width: 700px) {
+        .compact-btn {
+          width: 32px;
+          padding: 0;
+          justify-content: center;
+        }
+
+        .compact-btn .label {
+          display: none;
+        }
+
+        .agents-row .model {
+          max-width: 130px;
+        }
+      }
+    </style>
+  </head>
+
+  <body>
+    <div class="wrap">
+      <header class="page-head">
+        <h1>会话压缩入口 · 最终交互原型</h1>
+        <p>
+          聊天工具行里的「压缩」<b>只压 PM</b>（这一行本来就是和 PM 的对话）；<b>开发会话的压缩</b>放进「本会话的模型」弹层，两个角色各一个按钮。
+        </p>
+        <p>点击下面的按钮和弹层可以走完整流程：压缩中 → 成功/失败提示。</p>
+      </header>
+
+      <section class="board">
+        <div class="board-head">
+          <span class="tag">最终方案</span>
+          <h2>工具行 1 个（PM）+ 弹层 2 个（PM / 开发）</h2>
+          <span class="note">PM 两处共用同一状态</span>
+        </div>
+
+        <div class="stage">
+          <p class="stage-hint">↑ 历史消息区（面板贴底，才能演示向上弹出的模型弹层）</p>
+          <div class="panel">
+            <div class="msgs">
+              <div class="msg pm">
+                <span class="who">PM</span>
+                <span class="bubble">需求文档和验收标准已生成，确认后我就派开发开始写代码。</span>
+              </div>
+              <div class="msg me">
+                <span class="who">我</span>
+                <span class="bubble">先把登录页做了，验收标准按刚才那版走。</span>
+              </div>
+            </div>
+
+            <div class="composer">
+              <!-- 模型弹层：C 方案的两个压缩按钮 -->
+              <div class="popover" id="popover">
+                <header class="agents-head">
+                  <b>本会话的模型</b>
+                  <span class="agents-sub">只影响这个会话，设置里的值是新建会话的默认值</span>
+                </header>
+
+                <p class="agents-tip">会话已经跑过：agent 已锁定（换 CLI 会读不到原来的对话），模型仍可随时更换。</p>
+
+                <section class="agent-block">
+                  <div class="agent-head">
+                    <span class="role-dot pm">PM</span>
+                    <span class="role-name">项目经理</span>
+                    <button
+                      class="mini-compact"
+                      type="button"
+                      data-compact="pm"
+                      data-tip="压缩与 PM 的对话上下文"
+                    >
+                      <svg class="ico" viewBox="0 0 24 24"><path d="M9 4v16M15 4v16M4 9h16M4 15h16" /></svg>
+                      <span>压缩</span>
+                    </button>
+                  </div>
+                  <div class="cli-switch">
+                    <button class="cli-opt on" type="button">Pi</button>
+                    <button class="cli-opt" type="button">CodeBuddy</button>
+                  </div>
+                  <div class="fake-input-sm">shangtang/sensenova-6.8-flash-lite</div>
+                </section>
+
+                <section class="agent-block">
+                  <div class="agent-head">
+                    <span class="role-dot dev">开发</span>
+                    <span class="role-name">开发</span>
+                    <button class="mini-compact" type="button" data-compact="dev" data-tip="压缩开发会话的上下文">
+                      <svg class="ico" viewBox="0 0 24 24"><path d="M9 4v16M15 4v16M4 9h16M4 15h16" /></svg>
+                      <span>压缩</span>
+                    </button>
+                  </div>
+                  <div class="cli-switch">
+                    <button class="cli-opt" type="button">Pi</button>
+                    <button class="cli-opt on" type="button">CodeBuddy</button>
+                  </div>
+                  <div class="fake-input-sm">claude-sonnet-4-5</div>
+                </section>
+
+                <footer class="agents-foot">
+                  <button class="agents-btn ghost" type="button" data-close>取消</button>
+                  <button class="agents-btn primary" type="button">应用</button>
+                </footer>
+              </div>
+
+              <div class="fake-input">描述你的需求，Enter 发送，Shift+Enter 换行</div>
+
+              <div class="composer-tools">
+                <button class="agents-trigger" type="button" id="agentsTrigger">
+                  <span class="agents-rows">
+                    <span class="agents-row">
+                      <span class="role-dot pm">PM</span>
+                      <span class="model">shangtang/sensenova-6.8-flash-lite</span>
+                    </span>
+                    <span class="agents-row">
+                      <span class="role-dot dev">开</span>
+                      <span class="model">claude-sonnet-4-5</span>
+                    </span>
+                  </span>
+                  <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" /></svg>
+                </button>
+
+                <span class="spacer"></span>
+
+                <!-- 工具行：只压 PM -->
+                <button
+                  class="compact-btn"
+                  type="button"
+                  id="pmTop"
+                  data-compact="pm"
+                  data-tip="压缩与 PM 的对话上下文（开发会话在「模型」弹层里压缩）"
+                >
+                  <svg class="ico" viewBox="0 0 24 24"><path d="M9 4v16M15 4v16M4 9h16M4 15h16" /></svg>
+                  <span class="label">压缩</span>
+                </button>
+
+                <button class="send" type="button" title="发送">
+                  <svg viewBox="0 0 24 24"><path d="M4.5 12l15-7.5-4 15-4-5.5-7-2z" /></svg>
+                </button>
+              </div>
+            </div>
+
+            <p class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</p>
+          </div>
+
+          <div class="toast" id="toast"></div>
+        </div>
+
+        <div class="controls">
+          <label><input type="checkbox" id="busyAgent" /> 模拟 agent 正在执行（压缩全部禁用）</label>
+          <label><input type="checkbox" id="devExists" checked /> 开发会话已建立（取消勾选 = 还没派过活，弹层里那个按钮会灰掉）</label>
+        </div>
+      </section>
+
+      <!-- ---------------- 说明 ---------------- -->
+      <section class="spec">
+        <h2>为什么这样分工</h2>
+        <ul>
+          <li>聊天区就是<b>你和 PM 的对话</b>，工具行出现的「压缩」自然指这一条会话，不需要再选角色。</li>
+          <li>开发会话是 PM 派活时另起的，和当前输入框没有视觉关联，把它的压缩塞进工具行会让人误解成「压这个对话」。</li>
+          <li>模型弹层本来就在管「本会话用哪个 CLI / 模型」，压缩同属会话属性，放这里语义一致。</li>
+        </ul>
+
+        <h3>三个入口</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>位置</th>
+              <th>压缩谁</th>
+              <th>出现条件</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>工具行 · 压缩</td>
+              <td>PM</td>
+              <td>固定显示；PM 会话还没建立时置灰</td>
+            </tr>
+            <tr>
+              <td>弹层 · PM 行</td>
+              <td>PM</td>
+              <td>与工具行按钮是同一状态，任一处点击两边一起转圈</td>
+            </tr>
+            <tr>
+              <td>弹层 · 开发行</td>
+              <td>开发</td>
+              <td>已派过活才可用；未建立时置灰并说明原因</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>禁用与状态</h3>
+        <ul>
+          <li><code>busy</code> / <code>sending</code> / <code>chatRunning</code> 时三个入口全部禁用，tooltip 提示「执行中不能压缩，等这一轮结束」。</li>
+          <li>压缩中：按钮原地变「压缩中…」+ 转圈并禁用，弹层不关闭；PM 的两个按钮同步显示忙碌。</li>
+          <li>完成：页面内提示条 —— 成功 <code>PM 上下文已压缩：150000 → 约 32000 tokens</code>（3 秒淡出），失败红色常驻。</li>
+          <li>弹层里压缩成功后不自动关闭，方便接着压缩另一个角色。</li>
+        </ul>
+
+        <h3>后端对应</h3>
+        <ul>
+          <li>三个入口都调同一个接口：<code>POST /api/tasks/{id}/compact</code>，体 <code>{ "target": "pm" | "dev" }</code>。</li>
+          <li>工具行按钮固定 <code>target: "pm"</code>；弹层按行区分 <code>pm</code> / <code>dev</code>。</li>
+          <li>pi 走短命 RPC <code>{"type":"compact"}</code>；codebuddy 走 <code>-p "/compact"</code>，复用现有 <code>agent::run</code>。</li>
+        </ul>
+
+        <h3>落地改动点</h3>
+        <ul>
+          <li><code>ChatPanel.vue</code>：<code>.composer-tools</code> 里加 1 个压缩按钮（<code>target="pm"</code>），事件 <code>compact('pm')</code>。</li>
+          <li><code>SessionAgents.vue</code>：两个角色标题行各加一个 mini 按钮，触发 <code>compact('pm' | 'dev')</code>，并把 <code>compacting</code> 状态透传下去做禁用与转圈。</li>
+          <li><code>App.vue</code>：<code>compacting</code>、<code>toast</code> 状态，调 <code>api.compactTask</code> 后刷新 task。</li>
+          <li>窄屏（≤700px）：工具行按钮收成 32px 纯图标，tooltip 仍可区分。</li>
+        </ul>
+      </section>
+    </div>
+
+    <script>
+      const state = {
+        pm: false,
+        dev: false,
+        devExists: true,
+        busyAgent: false,
+        popOpen: false,
+      }
+
+      const popover = document.getElementById('popover')
+      const trigger = document.getElementById('agentsTrigger')
+      const toast = document.getElementById('toast')
+      const busyAgentToggle = document.getElementById('busyAgent')
+      const devExistsToggle = document.getElementById('devExists')
+
+      const ICON = '<svg class="ico" viewBox="0 0 24 24"><path d="M9 4v16M15 4v16M4 9h16M4 15h16" /></svg>'
+      const MINI_ICON = ICON.replace('class="ico"', 'class="ico"')
+
+      /** 取某个目标的全部按钮（工具行 1 个 + 弹层 2 个，PM 有两个） */
+      function buttonsFor(target) {
+        return [...document.querySelectorAll(`[data-compact="${target}"]`)]
+      }
+
+      function render() {
+        buttonsFor('pm').forEach((btn) => {
+          const disabled = state.pm || state.busyAgent
+          btn.disabled = disabled
+          btn.classList.toggle('is-busy', state.pm)
+          btn.innerHTML = state.pm
+            ? '<span class="spin"></span><span' + (btn.classList.contains('mini-compact') ? '' : ' class="label"') + '>压缩中…</span>'
+            : (btn.classList.contains('mini-compact') ? MINI_ICON : ICON) +
+              (btn.classList.contains('mini-compact') ? '<span>压缩</span>' : '<span class="label">压缩</span>')
+          btn.title = state.busyAgent ? '执行中不能压缩，等这一轮结束' : ''
+          btn.dataset.tip = state.busyAgent
+            ? '执行中不能压缩，等这一轮结束'
+            : '压缩与 PM 的对话上下文'
+        })
+
+        buttonsFor('dev').forEach((btn) => {
+          const disabled = state.dev || state.busyAgent || !state.devExists
+          btn.disabled = disabled
+          btn.classList.toggle('is-busy', state.dev)
+          btn.innerHTML = state.dev
+            ? '<span class="spin"></span><span>压缩中…</span>'
+            : MINI_ICON + '<span>压缩</span>'
+          btn.title = !state.devExists
+            ? '开发会话还没建立（PM 还没派过活）'
+            : state.busyAgent
+              ? '执行中不能压缩，等这一轮结束'
+              : '压缩开发会话的上下文'
+          btn.dataset.tip = btn.title
+        })
+
+        popover.classList.toggle('open', state.popOpen)
+        trigger.classList.toggle('open', state.popOpen)
+      }
+
+      function showToast(text, ok) {
+        toast.textContent = text
+        toast.className = 'toast show ' + (ok ? 'ok' : 'err')
+        clearTimeout(toast._timer)
+        toast._timer = setTimeout(() => {
+          toast.className = 'toast'
+        }, ok ? 3200 : 6000)
+      }
+
+      function compact(target) {
+        if (state[target] || state.busyAgent) return
+        if (target === 'dev' && !state.devExists) return
+
+        state[target] = true
+        render()
+
+        setTimeout(() => {
+          state[target] = false
+          render()
+          if (target === 'pm') {
+            showToast('PM 上下文已压缩：150000 → 约 32000 tokens', true)
+          } else {
+            showToast('开发上下文已压缩：62000 → 约 14000 tokens', true)
+          }
+        }, 1800)
+      }
+
+      document.querySelectorAll('[data-compact]').forEach((btn) => {
+        btn.addEventListener('click', (event) => {
+          event.stopPropagation()
+          compact(btn.dataset.compact)
+        })
+      })
+
+      trigger.addEventListener('click', (event) => {
+        event.stopPropagation()
+        state.popOpen = !state.popOpen
+        render()
+      })
+
+      document.querySelector('[data-close]').addEventListener('click', (event) => {
+        event.stopPropagation()
+        state.popOpen = false
+        render()
+      })
+
+      document.addEventListener('click', (event) => {
+        if (!state.popOpen) return
+        if (popover.contains(event.target) || trigger.contains(event.target)) return
+        state.popOpen = false
+        render()
+      })
+
+      busyAgentToggle.addEventListener('change', () => {
+        state.busyAgent = busyAgentToggle.checked
+        render()
+      })
+
+      devExistsToggle.addEventListener('change', () => {
+        state.devExists = devExistsToggle.checked
+        render()
+      })
+
+      render()
+    </script>
+  </body>
+</html>

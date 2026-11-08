@@ -10,12 +10,19 @@ const props = defineProps<{
   task: Task | null
   /** 执行中 / 回复中：正在跑的进程改不了模型，等这轮结束再来。 */
   busy?: boolean
+  /** PM 会话是否真的聊过（没聊过就没有可压缩的上下文）。 */
+  pmReady?: boolean
+  /** 正在压缩哪个角色的会话（PM 与开发各自独立）。 */
+  compactingPm?: boolean
+  compactingDev?: boolean
 }>()
 
 const emit = defineEmits<{
   saved: [task: Task]
   /** 打开面板时取到的最新快照，交给上层静默刷新。 */
   refreshed: [task: Task]
+  /** 手动压缩某个角色的会话上下文。 */
+  compact: [target: 'pm' | 'dev']
 }>()
 
 const CLIS: Array<{ value: CliKind; label: string }> = [
@@ -69,6 +76,29 @@ function shortModel(model?: string | null): string {
 
 const pmLabel = computed(() => shortModel(props.task?.pmModel))
 const devLabel = computed(() => shortModel(props.task?.devModel))
+
+/* ---------- 手动压缩：两个角色各一个入口 ---------- */
+
+const compactPmBusy = computed(() => Boolean(props.compactingPm))
+const compactDevBusy = computed(() => Boolean(props.compactingDev))
+const compactPmDisabled = computed(
+  () => disabled.value || compactPmBusy.value || props.pmReady === false,
+)
+const compactDevDisabled = computed(
+  () => disabled.value || compactDevBusy.value || !props.task?.devSessionId,
+)
+const compactPmTitle = computed(() => {
+  if (compactPmBusy.value) return '正在压缩 PM 会话，等它完成'
+  if (disabled.value) return '执行中不能压缩，等这一轮结束'
+  if (props.pmReady === false) return '还没和 PM 聊过，没有可压缩的上下文'
+  return '压缩与 PM 的对话上下文'
+})
+const compactDevTitle = computed(() => {
+  if (compactDevBusy.value) return '正在压缩开发会话，等它完成'
+  if (disabled.value) return '执行中不能压缩，等这一轮结束'
+  if (!props.task?.devSessionId) return '开发会话还没建立（PM 还没派过活）'
+  return '压缩开发会话的上下文'
+})
 
 function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt?: string }>> {
   try {
@@ -307,6 +337,17 @@ onBeforeUnmount(() => {
           <div class="agent-head">
             <span class="role-dot pm">PM</span>
             <span class="agent-role">项目经理（与你对话、写文档、做检查）</span>
+            <button
+              type="button"
+              class="mini-compact"
+              :class="{ busy: compactPmBusy }"
+              :disabled="compactPmDisabled"
+              :title="compactPmTitle"
+              @click.stop="emit('compact', 'pm')"
+            >
+              <span v-if="compactPmBusy" class="spin"></span>
+              {{ compactPmBusy ? '压缩中…' : '压缩' }}
+            </button>
           </div>
           <div class="cli-switch" :class="{ locked }">
             <button
@@ -334,6 +375,17 @@ onBeforeUnmount(() => {
           <div class="agent-head">
             <span class="role-dot dev">开发</span>
             <span class="agent-role">开发（在项目目录里写代码）</span>
+            <button
+              type="button"
+              class="mini-compact"
+              :class="{ busy: compactDevBusy }"
+              :disabled="compactDevDisabled"
+              :title="compactDevTitle"
+              @click.stop="emit('compact', 'dev')"
+            >
+              <span v-if="compactDevBusy" class="spin"></span>
+              {{ compactDevBusy ? '压缩中…' : '压缩' }}
+            </button>
           </div>
           <div class="cli-switch" :class="{ locked }">
             <button
@@ -538,6 +590,59 @@ onBeforeUnmount(() => {
 .agent-role {
   font-size: 10.5px;
   color: var(--muted-fg);
+}
+
+/* 手动压缩：每个角色一个入口，PM 与工具行那个按钮共享同一份状态 */
+.mini-compact {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--muted-fg);
+  font-size: 10.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.mini-compact:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+.mini-compact:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mini-compact.busy {
+  opacity: 1;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: progress;
+}
+
+.spin {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border: 1.6px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .cli-switch {

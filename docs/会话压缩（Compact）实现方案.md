@@ -433,13 +433,17 @@ async fn compact_task(
     let bound_cli = if dev { state.dev_cli } else { state.pm_cli };
     let cli = bound_cli.unwrap_or(if dev { CliKind::Codebuddy } else { CliKind::Pi });
 
-    // 两家都支持，不再按 CLI 拒绝；只校验会话是否已建立
+    // 两家都支持，不再按 CLI 拒绝；只校验会话确实存在。
+    // pi 的 --session-id 有则开、无则建，对空会话压缩会留下一个空会话文件；
+    // codebuddy 的占位 PM ID 拿去 --resume 只会报错。
     let session_id = if dev {
         state.dev_session_id.clone().filter(|s| !s.trim().is_empty())
+    } else if !ws.chat_path().is_file() {
+        None
+    } else if cli == CliKind::Codebuddy && !state.pm_session_established() {
+        None
     } else {
-        let established = cli == CliKind::Pi
-            || state.pm_session_established();     // codebuddy 占位 ID 不能 --resume
-        established.then(|| state.pm_session_id.clone())
+        Some(state.pm_session_id.clone())
     };
     let Some(session_id) = session_id else {
         return Err(ApiError::bad_request(if dev {
@@ -500,8 +504,10 @@ async fn compact_task(
 
 配套：
 
-1. `AppState::publish_notice(&self, id: &str, text: String)`——照抄 `publish_chat_event`（`server.rs:146-154`），`kind` 用 `"info"`、`agent` 为 `None`。
-2. `mod.rs` 里私有的 `kill_tree` 提到 `pub(crate)`，供 `rpc.rs` 超时复用。
+1. `AppState::publish_notice(&self, id: &str, text: String)`——照抄 `publish_chat_event`（`server.rs:146-154`），`kind` 用 `"info"`、`agent` 为 `None`。正常路径不走它：结果用 `Reporter::info` 写进 `timeline.md`，压缩期间切走/刷新后回来仍能在轨迹里看到；只有 reporter 建不起来（日志目录不可写）时才用它兜底。
+2. `AppState::set_compacting / compacting`：`taskId → {pm, dev}` 的旁路状态，经 `TaskDto.compactingPm / compactingDev` 暴露给前端，用于刷新/切会话后恢复「压缩中」。受理时置位（202 之前）、结束时清除。
+3. 双锁取不到时不要立刻 409：复审/开发刚结束存在「状态已落盘、锁还没释放」的窗口，用 3 次 × 1 秒的短暂重试兜住。
+4. `mod.rs` 里私有的 `kill_tree` 提到 `pub(crate)`，供 `rpc.rs` 超时复用。
 
 ### 5.6 错误语义表
 
@@ -530,34 +536,40 @@ compactTask: (id: string, target: 'pm' | 'dev' = 'pm', instructions?: string) =>
   }),
 ```
 
-### 6.2 按钮与状态
+### 6.2 三个入口（工具行 1 个 + 弹层 2 个）
 
-位置：`ChatPanel.vue` 的 `.composer-tools` 里、`SessionAgents` 左侧。`ChatPanel` 新增 `compacting: boolean` prop 与 `compact` 事件。
+聊天区就是「你和 PM 的对话」，所以**工具行里的压缩只压 PM**；开发会话是 PM 派活时另起的，和输入框没有视觉关联，入口放进「本会话的模型」弹层，两个角色各一个。
+
+| 位置 | 压缩谁 | 出现/禁用条件 |
+|---|---|---|
+| 工具行 `.composer-tools`（`SessionAgents` 右侧、发送按钮左侧） | PM | 固定显示；`hasChat` 为假时置灰（还没聊过 = 没有会话） |
+| 弹层 · PM 行 | PM | 与工具行按钮共享状态，任一处点击两边一起转圈 |
+| 弹层 · 开发行 | 开发 | `devSessionId` 为空（还没派过活）时置灰并说明原因 |
 
 ```ts
-const canCompact = computed(() =>
-  props.task?.status !== 'chatting' || props.task?.hasChat,
-)
-const compactDisabled = computed(() =>
-  busy.value || props.sending || Boolean(props.task?.chatRunning) || props.compacting,
+// ChatPanel.vue：工具行只发 pm
+const canCompactPm = computed(() => Boolean(props.task?.hasChat))
+const compactPmDisabled = computed(
+  () => !props.task || !canCompactPm.value || busy.value || props.sending
+    || Boolean(props.task?.chatRunning) || Boolean(props.compactingPm),
 )
 ```
 
-- 不再按 `pmCli` 隐藏按钮——两家都支持；
-- 图标：两段向内收的箭头，与现有 `is-pause` / `is-resume` 的 SVG 风格一致；
-- 点击 `emit('compact')`，由 `App.vue` 统一发请求（保持「App.vue 是唯一状态持有者」）；
-- `compacting` 由 `App.vue` 的 ref 控制：202 后置 true，收到 `info` 类 SSE 事件或 `loadTask` 轮询变化后置 false；
-- 压缩期间禁用输入框与发送按钮，避免用户撞 409；
-- `dev` 目标先不做 UI，接口已预留。
+- 图标：两段向内收的箭头，与现有 `is-pause` / `is-resume` 的 SVG 风格一致；≤900px 收成 32px 纯图标。
+- 点击 `emit('compact', 'pm' | 'dev')`，由 `App.vue` 统一发请求（保持「App.vue 是唯一状态持有者」）。
+- **压缩状态按会话记**：`App.vue` 用 `pendingCompact: Record<taskId, {pm, dev}>` 做乐观登记，真实状态来自快照的 `task.compactingPm / task.compactingDev`（后端 `AppState.compacting` 维护）。切走会话不清状态，切回、刷新页面都能恢复「压缩中」；另有 15 分钟兜底定时器，避免 SSE 与快照都失效时按钮永远转圈。
+- 压缩结束的 `info` 事件到达后要顺手 `scheduleRefresh()`：否则上一份快照里的 `compactingPm: true` 会把转圈卡住。
+- 压缩期间不锁输入框（与 409 无关：后端用双锁判空窗期，用户照常聊天不会打断压缩，最多提示「PM 正在回复，请稍候」）。
 
 ### 6.3 提示文案
 
-| 时点 | 文案 |
+| 时点 | 文案（`publish_notice` 原文，前端原样弹） |
 |---|---|
-| 点击后 | 已开始压缩当前会话，完成后会在这里提示 |
-| pi 成功 | 上下文已压缩：150000 → 约 32000 tokens |
-| codebuddy 成功 | 上下文已压缩：摘要 4210 字 |
-| 失败 | 上下文压缩失败：<原文> |
+| 点击后 | 已开始压缩 PM 上下文，完成后提示结果 |
+| pi 成功 | PM 上下文已压缩：150000 → 约 32000 tokens |
+| codebuddy 成功 | 开发上下文已压缩：摘要 4210 字 |
+| pi 空会话 | PM 上下文压缩失败：当前上下文太少，没有可压缩的内容 |
+| 失败 | PM 上下文压缩失败：<原文> |
 
 ---
 

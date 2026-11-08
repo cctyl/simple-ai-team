@@ -2,7 +2,9 @@
 
 pub mod codebuddy;
 pub mod command;
+pub mod compact;
 pub mod pi;
+pub mod rpc;
 
 use crate::config::CliKind;
 use crate::protocol::one_line;
@@ -416,7 +418,7 @@ async fn parse_stdout(
 }
 
 #[cfg(windows)]
-async fn kill_tree(pid: u32) {
+pub(crate) async fn kill_tree(pid: u32) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = tokio::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -428,7 +430,7 @@ async fn kill_tree(pid: u32) {
 }
 
 #[cfg(not(windows))]
-async fn kill_tree(pid: u32) {
+pub(crate) async fn kill_tree(pid: u32) {
     let _ = tokio::process::Command::new("kill")
         .args(["-9", &pid.to_string()])
         .stdout(Stdio::null())
