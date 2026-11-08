@@ -1322,12 +1322,61 @@ body.panel-resizing {
   overflow: hidden;
 }
 
+/* 滚动区外壳：给「回到最新」浮层做定位参照（按钮要压在滚动区右下角） */
+.stream-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .stream {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 0 22px 16px;
   scroll-behavior: smooth;
+}
+
+/* 回到最新：上翻离开底部时浮在右下角，点一下回到最新一条（对话与轨迹共用） */
+.to-bottom {
+  position: absolute;
+  right: 20px;
+  bottom: 14px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px 5px 8px;
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  background: var(--card);
+  box-shadow: var(--shadow-2);
+  color: var(--muted-fg);
+  font-size: 11px;
+  line-height: 1.4;
+  animation: fade-in 0.14s ease;
+}
+
+.to-bottom:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.to-bottom .i {
+  width: 13px;
+  height: 13px;
+}
+
+/* 未读条数：上翻期间新到达的条数 */
+.to-bottom .n {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 15px;
 }
 
 /* 对话 / 轨迹 页签 */

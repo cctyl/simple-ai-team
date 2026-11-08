@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import type { ActivityEvent, ChatMessage, Task } from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
@@ -277,34 +277,121 @@ const showPending = computed(() => {
   return (lastUser?.text ?? '').trim() !== pending
 })
 
-function scrollToBottom() {
+/* ---------- 滚动跟随：只有你停在底部时才跟着新数据走 ---------- */
+
+type StreamTab = 'chat' | 'trace'
+
+/** 距底部多少像素内算「停在底部」，留点余量吸收亚像素误差。 */
+const BOTTOM_GAP = 24
+
+/**
+ * 两个页签共用一个滚动容器，但各记各的状态：
+ * 在轨迹里上翻、切去对话再切回来，两边的阅读位置都还在原处。
+ */
+const pinned = reactive<Record<StreamTab, boolean>>({ chat: true, trace: true })
+/** 上翻期间新到达的条数，显示在「回到最新」按钮上。 */
+const unseen = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0 })
+/** 离开页签时记下的位置，切回来仍在原处。 */
+const savedTop = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0 })
+
+const currentPinned = computed(() => pinned[tab.value])
+const currentUnseen = computed(() => unseen[tab.value])
+
+/** 切页签时恢复位置会触发一次 scroll，别让它把自己的记录覆盖掉。 */
+let restoreGuardUntil = 0
+
+function nearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_GAP
+}
+
+/**
+ * 跳到最后一条。
+ *
+ * 新数据刚到的时候 DOM 还没更新，必须等下一拍再量 scrollHeight。
+ * 用 instant 而不是 CSS 的 smooth：数据是连续到达的，动画追不上，
+ * 而且滚动途中算出的「不在底部」会让跟随状态来回抖。
+ * 只在 `kind` 正是当前页签时才动 DOM —— 容器只有一个，动错了会串台。
+ */
+function scrollToLatest(kind: StreamTab = tab.value) {
   nextTick(() => {
     const el = scroller.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    pinned[kind] = true
+    unseen[kind] = 0
+    if (tab.value === kind) el.scrollTo({ top: el.scrollHeight, behavior: 'instant' })
   })
 }
 
+/**
+ * 来新数据了：停在底部就跟到最后，正在往上翻就只记未读、不动你的位置。
+ *
+ * 另一个页签在接数据时不碰 DOM，只在它已经上翻时累计未读。
+ */
+function follow(kind: StreamTab, added: number) {
+  if (tab.value !== kind) {
+    if (!pinned[kind]) unseen[kind] += added
+    return
+  }
+  if (pinned[kind]) scrollToLatest(kind)
+  else unseen[kind] += added
+}
+
+function onStreamScroll() {
+  const el = scroller.value
+  if (!el || performance.now() < restoreGuardUntil) return
+  const kind = tab.value
+  const atBottom = nearBottom(el)
+  pinned[kind] = atBottom
+  if (atBottom) unseen[kind] = 0
+  else savedTop[kind] = el.scrollTop
+}
+
+// 对话：新消息只在停在底部时跟随，上翻看历史时不打断。
 watch(
   () => props.messages.length,
-  () => scrollToBottom(),
+  (length, previous) => follow('chat', Math.max(0, length - (previous ?? 0))),
 )
+// 轨迹：同上，按到达顺序追加。
 watch(
   () => props.events.length,
-  () => scrollToBottom(),
+  (length, previous) => follow('trace', Math.max(0, length - (previous ?? 0))),
 )
+// 自己刚发出的消息：属于你主动触发的，直接跟到最后（发出去却看不见才怪）。
 watch(
   () => props.pendingMessage,
-  () => scrollToBottom(),
+  (value) => {
+    if (!value || tab.value !== 'chat') return
+    scrollToLatest('chat')
+  },
 )
 watch(
   () => props.task?.id,
   () => {
     tab.value = 'chat'
     traceDetail.value = null
-    scrollToBottom()
+    // 换会话等于换了两条流：两边都重新从「停在底部」开始。
+    pinned.chat = true
+    pinned.trace = true
+    unseen.chat = 0
+    unseen.trace = 0
+    savedTop.chat = 0
+    savedTop.trace = 0
+    scrollToLatest('chat')
   },
 )
-watch(tab, () => scrollToBottom())
+watch(tab, (next) => {
+  // 停在底部就跳到最新；上翻过则恢复离开时的位置。
+  if (pinned[next]) {
+    scrollToLatest(next)
+    return
+  }
+  nextTick(() => {
+    const el = scroller.value
+    if (!el) return
+    el.scrollTo({ top: savedTop[next], behavior: 'instant' })
+    restoreGuardUntil = performance.now() + 200
+  })
+})
 
 function send() {
   const text = draft.value.trim()
@@ -334,185 +421,201 @@ function onKeydown(event: KeyboardEvent) {
       <span v-if="task?.busy" class="live-chip"><i></i>执行中</span>
     </div>
 
-    <div ref="scroller" class="stream">
-      <!-- 实时状态：单行原地刷新，不堆叠 -->
-      <div v-if="liveRow && tab === 'chat'" class="live-line">
-        <span class="live-spinner"></span>
-        <span class="live-label">正在执行</span>
-        <span class="live-text" :title="liveRow.text">{{ liveRow.text }}</span>
-        <span class="live-time">{{ liveElapsed }}</span>
-      </div>
-
-      <div v-if="!task" class="placeholder">
-        <h2>选择一个会话，或新建一个</h2>
-        <p>左边是会话，中间是对话与轨迹，右边看遥测和文件。</p>
-      </div>
-
-      <!-- 轨迹：agent 的 read / write / bash 等动作，按到达顺序 -->
-      <template v-else-if="tab === 'trace'">
-        <div v-if="!traceRows.length" class="placeholder">
-          <h2>还没有轨迹</h2>
-          <p>Agent 执行时的 read、write、bash 等动作会实时出现在这里。</p>
-        </div>
-        <div
-          v-for="row in traceRows"
-          :key="row.key"
-          class="trace-row"
-          :class="[row.kind, { fail: row.text.includes('失败') }]"
-          role="button"
-          tabindex="0"
-          :title="`${row.time} · 点击查看这条轨迹的完整内容`"
-          @click="openTrace(row)"
-          @keydown.enter.prevent="openTrace(row)"
-          @keydown.space.prevent="openTrace(row)"
-        >
-          <span class="trace-time">{{ row.time }}</span>
-          <span class="trace-agent" :class="row.agent">{{ agentLabel(row.agent) }}</span>
-          <span class="trace-text">{{ row.text }}</span>
-        </div>
-      </template>
-
-      <!-- 对话：PM/你的消息与事件 -->
-      <template v-else>
-        <div v-if="!chatRows.length" class="placeholder">
-          <h2>和项目经理聊聊你的需求</h2>
-          <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
-          <p class="hint">聊清楚后直接说「开始做吧」，需要改代码时 PM 会交给开发。</p>
+    <div class="stream-wrap">
+      <div ref="scroller" class="stream" @scroll.passive="onStreamScroll">
+        <!-- 实时状态：单行原地刷新，不堆叠 -->
+        <div v-if="liveRow && tab === 'chat'" class="live-line">
+          <span class="live-spinner"></span>
+          <span class="live-label">正在执行</span>
+          <span class="live-text" :title="liveRow.text">{{ liveRow.text }}</span>
+          <span class="live-time">{{ liveElapsed }}</span>
         </div>
 
-        <template v-for="row in chatRows" :key="row.key">
-          <!-- 对话 -->
+        <div v-if="!task" class="placeholder">
+          <h2>选择一个会话，或新建一个</h2>
+          <p>左边是会话，中间是对话与轨迹，右边看遥测和文件。</p>
+        </div>
+
+        <!-- 轨迹：agent 的 read / write / bash 等动作，按到达顺序 -->
+        <template v-else-if="tab === 'trace'">
+          <div v-if="!traceRows.length" class="placeholder">
+            <h2>还没有轨迹</h2>
+            <p>Agent 执行时的 read、write、bash 等动作会实时出现在这里。</p>
+          </div>
           <div
-            v-if="row.role === 'user' || row.role === 'pm'"
-            class="row"
-            :class="`r-${row.role}`"
+            v-for="row in traceRows"
+            :key="row.key"
+            class="trace-row"
+            :class="[row.kind, { fail: row.text.includes('失败') }]"
+            role="button"
+            tabindex="0"
+            :title="`${row.time} · 点击查看这条轨迹的完整内容`"
+            @click="openTrace(row)"
+            @keydown.enter.prevent="openTrace(row)"
+            @keydown.space.prevent="openTrace(row)"
           >
-            <span class="gut">{{ row.time }}</span>
-            <span class="spine"><span class="avatar" :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</span></span>
-            <div class="cont">
-              <div class="row-head">
-                <b :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</b>
-                <span class="tag">{{ row.role === 'user' ? 'user' : 'assistant' }}</span>
-                <time>{{ row.time }}</time>
-              </div>
-              <div class="bubble" :class="row.role">
-                <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
-              </div>
-              <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
-              <div v-if="row.files.length" class="msg-files">
-                <template v-for="file in row.files" :key="file">
-                  <a
-                    v-if="isProjectFile(file)"
-                    class="msg-file"
-                    :href="previewUrl(file)"
-                    target="_blank"
-                    rel="noreferrer"
-                    :title="previewUrl(file)"
-                  >
-                    <FileIcon :path="attachmentPath(file)" />
-                    <span>{{ baseName(file) }}</span>
-                  </a>
-                  <button
-                    v-else
-                    type="button"
-                    class="msg-file"
-                    :title="`预览 ${file}`"
-                    @click="emit('openFile', file)"
-                  >
-                    <FileIcon :path="file" />
-                    <span>{{ baseName(file) }}</span>
-                  </button>
-                </template>
-              </div>
-            </div>
-          </div>
-
-          <!-- 复审报告 -->
-          <div v-else-if="row.role === 'report'" class="row r-report">
-            <span class="gut">{{ row.time }}</span>
-            <span class="spine"><span class="avatar report">
-              <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
-            </span></span>
-            <div class="cont">
-              <div class="row-head">
-                <b class="report">PM · 审查报告</b>
-                <span class="tag">review</span>
-                <time>{{ row.time }}</time>
-              </div>
-              <div class="report-card">
-                <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 事件 -->
-          <div v-else class="row r-evt">
-            <span class="gut">{{ row.time }}</span>
-            <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
-            <div class="cont">
-              <div class="evt-line">
-                <span class="evt-kind">事件</span>
-                <span class="evt-text">{{ row.text }}</span>
-                <time>{{ row.time }}</time>
-              </div>
-              <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
-              <div v-if="row.files.length" class="msg-files">
-                <template v-for="file in row.files" :key="file">
-                  <a
-                    v-if="isProjectFile(file)"
-                    class="msg-file"
-                    :href="previewUrl(file)"
-                    target="_blank"
-                    rel="noreferrer"
-                    :title="previewUrl(file)"
-                  >
-                    <FileIcon :path="attachmentPath(file)" />
-                    <span>{{ baseName(file) }}</span>
-                  </a>
-                  <button
-                    v-else
-                    type="button"
-                    class="msg-file"
-                    :title="`预览 ${file}`"
-                    @click="emit('openFile', file)"
-                  >
-                    <FileIcon :path="file" />
-                    <span>{{ baseName(file) }}</span>
-                  </button>
-                </template>
-              </div>
-            </div>
+            <span class="trace-time">{{ row.time }}</span>
+            <span class="trace-agent" :class="row.agent">{{ agentLabel(row.agent) }}</span>
+            <span class="trace-text">{{ row.text }}</span>
           </div>
         </template>
 
-      <!-- 发送中的消息 -->
-        <div v-if="showPending" class="row r-user">
-        <span class="gut">now</span>
-        <span class="spine"><span class="avatar user">你</span></span>
-        <div class="cont">
-          <div class="row-head"><b class="user">你</b><span class="tag">user</span><time>发送中</time></div>
-          <div class="bubble user">
-            <div class="text markdown" v-html="renderMarkdown(pendingMessage ?? '')"></div>
+        <!-- 对话：PM/你的消息与事件 -->
+        <template v-else>
+          <div v-if="!chatRows.length" class="placeholder">
+            <h2>和项目经理聊聊你的需求</h2>
+            <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
+            <p class="hint">聊清楚后直接说「开始做吧」，需要改代码时 PM 会交给开发。</p>
+          </div>
+
+          <template v-for="row in chatRows" :key="row.key">
+            <!-- 对话 -->
+            <div
+              v-if="row.role === 'user' || row.role === 'pm'"
+              class="row"
+              :class="`r-${row.role}`"
+            >
+              <span class="gut">{{ row.time }}</span>
+              <span class="spine"><span class="avatar" :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</span></span>
+              <div class="cont">
+                <div class="row-head">
+                  <b :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</b>
+                  <span class="tag">{{ row.role === 'user' ? 'user' : 'assistant' }}</span>
+                  <time>{{ row.time }}</time>
+                </div>
+                <div class="bubble" :class="row.role">
+                  <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+                </div>
+                <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
+                <div v-if="row.files.length" class="msg-files">
+                  <template v-for="file in row.files" :key="file">
+                    <a
+                      v-if="isProjectFile(file)"
+                      class="msg-file"
+                      :href="previewUrl(file)"
+                      target="_blank"
+                      rel="noreferrer"
+                      :title="previewUrl(file)"
+                    >
+                      <FileIcon :path="attachmentPath(file)" />
+                      <span>{{ baseName(file) }}</span>
+                    </a>
+                    <button
+                      v-else
+                      type="button"
+                      class="msg-file"
+                      :title="`预览 ${file}`"
+                      @click="emit('openFile', file)"
+                    >
+                      <FileIcon :path="file" />
+                      <span>{{ baseName(file) }}</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
+            </div>
+
+            <!-- 复审报告 -->
+            <div v-else-if="row.role === 'report'" class="row r-report">
+              <span class="gut">{{ row.time }}</span>
+              <span class="spine"><span class="avatar report">
+                <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
+              </span></span>
+              <div class="cont">
+                <div class="row-head">
+                  <b class="report">PM · 审查报告</b>
+                  <span class="tag">review</span>
+                  <time>{{ row.time }}</time>
+                </div>
+                <div class="report-card">
+                  <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 事件 -->
+            <div v-else class="row r-evt">
+              <span class="gut">{{ row.time }}</span>
+              <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
+              <div class="cont">
+                <div class="evt-line">
+                  <span class="evt-kind">事件</span>
+                  <span class="evt-text">{{ row.text }}</span>
+                  <time>{{ row.time }}</time>
+                </div>
+                <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
+                <div v-if="row.files.length" class="msg-files">
+                  <template v-for="file in row.files" :key="file">
+                    <a
+                      v-if="isProjectFile(file)"
+                      class="msg-file"
+                      :href="previewUrl(file)"
+                      target="_blank"
+                      rel="noreferrer"
+                      :title="previewUrl(file)"
+                    >
+                      <FileIcon :path="attachmentPath(file)" />
+                      <span>{{ baseName(file) }}</span>
+                    </a>
+                    <button
+                      v-else
+                      type="button"
+                      class="msg-file"
+                      :title="`预览 ${file}`"
+                      @click="emit('openFile', file)"
+                    >
+                      <FileIcon :path="file" />
+                      <span>{{ baseName(file) }}</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </template>
+
+        <!-- 发送中的消息 -->
+          <div v-if="showPending" class="row r-user">
+          <span class="gut">now</span>
+          <span class="spine"><span class="avatar user">你</span></span>
+          <div class="cont">
+            <div class="row-head"><b class="user">你</b><span class="tag">user</span><time>发送中</time></div>
+            <div class="bubble user">
+              <div class="text markdown" v-html="renderMarkdown(pendingMessage ?? '')"></div>
+            </div>
           </div>
         </div>
+
+        <!-- PM 思考中 -->
+          <div v-if="sending || task?.chatRunning" class="row r-pm">
+          <span class="gut">now</span>
+          <span class="spine"><span class="avatar pm typing"><span></span><span></span><span></span></span></span>
+          <div class="cont">
+            <div class="tool-line muted">PM 正在思考…</div>
+          </div>
+        </div>
+
+          <div v-if="canRetry" class="retry-row">
+            <span>PM 没有回复这条消息，可能已被中断。</span>
+            <button type="button" class="btn ghost small" @click="emit('retry')">
+              重试 PM 回复
+            </button>
+          </div>
+        </template>
       </div>
 
-      <!-- PM 思考中 -->
-        <div v-if="sending || task?.chatRunning" class="row r-pm">
-        <span class="gut">now</span>
-        <span class="spine"><span class="avatar pm typing"><span></span><span></span><span></span></span></span>
-        <div class="cont">
-          <div class="tool-line muted">PM 正在思考…</div>
-        </div>
-      </div>
-
-        <div v-if="canRetry" class="retry-row">
-          <span>PM 没有回复这条消息，可能已被中断。</span>
-          <button type="button" class="btn ghost small" @click="emit('retry')">
-            重试 PM 回复
-          </button>
-        </div>
-      </template>
+      <!-- 回到最新：往上翻离开底部时出现，对话与轨迹共用 -->
+      <button
+        v-if="task && !currentPinned"
+        type="button"
+        class="to-bottom"
+        @click="scrollToLatest()"
+      >
+        <svg viewBox="0 0 24 24" class="i"><path d="M12 5v13M6 12l6 6 6-6" /></svg>
+        <span>回到最新</span>
+        <span v-if="currentUnseen" class="n">
+          {{ currentUnseen > 99 ? '99+' : currentUnseen }}
+        </span>
+      </button>
     </div>
 
     <!-- 轨迹详情：行内只有一行，完整命令 / 路径在这里看，可复制 -->
