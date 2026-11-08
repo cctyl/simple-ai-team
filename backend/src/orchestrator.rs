@@ -293,8 +293,9 @@ impl Runner {
                     Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
                     _ => match self.state.dev_session_id.clone() {
                         Some(id) if !id.trim().is_empty() => id,
+                        // 兜底 ID 随会话代数变化：PM 切过新会话后不会生成旧 ID。
                         _ => {
-                            let id = format!("{}-dev", self.state.task_id);
+                            let id = self.state.fallback_dev_session_id();
                             self.state.set_dev_session(Some(id.clone()));
                             self.reporter.info(&format!("开发 pi 会话 ID：{id}"));
                             id
@@ -866,10 +867,22 @@ impl Runner {
     /// 会出现"PM 说已交给开发，实际在写文档"的自相矛盾。
     ///
     /// 用户原话只作背景留档，开发实际执行的是 PM 写的派工单 `assign/ASSIGN.md`。
-    pub async fn run_assigned(&mut self, brief: &str, reason: &str) -> Result<()> {
+    pub async fn run_assigned(&mut self, brief: &str, reason: &str, new_session: bool) -> Result<()> {
         let brief = brief.trim();
         if brief.is_empty() {
             bail!("派工单为空，无法派发开发");
+        }
+        // PM 要求切新会话：先清掉旧会话 ID 再写任务书，保证本轮派工一定在新会话执行。
+        // 已是空会话（首派或刚切过）时为幂等空操作。
+        if new_session {
+            let old = self.state.dev_session_id.clone();
+            if let Some(old) = old.filter(|id| !id.trim().is_empty()) {
+                self.state.start_new_dev_session();
+                self.save()?;
+                self.reporter.info(&format!(
+                    "开发已切换新会话（旧会话 {old} 不再续用），本次任务书在全新上下文执行。"
+                ));
+            }
         }
         // 用户原话只作追溯，不作为开发指令。
         self.sync_requirement_from_chat()?;
@@ -1553,6 +1566,18 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
   -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
   -d '{"goal":"目标：把首页提交按钮改成红色。\n范围：只改 index.html 里 .btn-submit 的颜色，桌面端与手机端都要生效。\n不做：不动按钮尺寸、位置和文案。\n验收：首页按钮显示为红色，宽高与改动前一致。","reason":"用户要求改按钮颜色，属小改动，不需要文档"}'
 ```
+
+`new_session: true` 让开发丢弃旧 CLI 会话、从全新对话执行本次任务书（旧会话不删除，只是不再续用）；默认不传。什么时候该传，见下方 `# 规则` 里「开发会话的切与不切」。
+
+需要切新会话时，`new_session` 必须是和 `goal`、`reason` 并列的 JSON 布尔字段：
+
+```bash
+curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
+  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
+  -d '{"goal":"（任务书，同上四段式）","reason":"新需求与已交付功能无关，切新会话","new_session":true}'
+```
+
+把它写进 `reason` 的文字里是无效的——服务器只认 JSON 字段。
 
 ## 3. 整理文档（写完就停，不自动开发）
 

@@ -192,6 +192,12 @@ pub struct TaskState {
     pub pm_session_id: String,
     #[serde(default)]
     pub dev_session_id: Option<String>,
+    /// 开发会话的代数：PM 切新会话时递增，使 pi 生成全新的确定性会话 ID。
+    ///
+    /// pi 的兜底 ID 是按任务 ID 确定性生成的；只清空 `dev_session_id` 会让 pi
+    /// 重新生成同一个 ID、resume 回旧对话。旧 state.json 没有这个字段，默认 0。
+    #[serde(default)]
+    pub dev_session_seq: u32,
     /// 会话建立时绑定的 PM / 开发 CLI 类型。
     ///
     /// CLI 的会话记录存在各自的程序里（pi 的会话 ID 在 pi 里，codebuddy 的在 codebuddy 里），
@@ -249,6 +255,7 @@ impl TaskState {
             status: StageStatus::Chatting,
             pm_session_id,
             dev_session_id: None,
+            dev_session_seq: 0,
             pm_cli: None,
             dev_cli: None,
             pm_model: None,
@@ -354,6 +361,25 @@ impl TaskState {
         self.updated_at = timestamp();
     }
 
+    /// PM 要求切换新开发会话：清空当前会话 ID 并递增代数。
+    ///
+    /// codebuddy 清空后自然走 `Session::New`；pi 则由 `fallback_dev_session_id()`
+    /// 用新代数生成一个从未用过的 ID，保证不会 resume 回旧对话。
+    pub fn start_new_dev_session(&mut self) {
+        self.dev_session_id = None;
+        self.dev_session_seq = self.dev_session_seq.saturating_add(1);
+        self.updated_at = timestamp();
+    }
+
+    /// pi 的兜底开发会话 ID：首代 `{task_id}-dev`，之后 `{task_id}-dev-{seq}`。
+    pub fn fallback_dev_session_id(&self) -> String {
+        if self.dev_session_seq == 0 {
+            format!("{}-dev", self.task_id)
+        } else {
+            format!("{}-dev-{}", self.task_id, self.dev_session_seq)
+        }
+    }
+
     /// PM 会话是否已真实建立。
     ///
     /// pi 固定 ID 模式下 `pm_session_id` 始终是 `<task-id>-pm`，`--session-id`
@@ -452,6 +478,9 @@ mod tests {
         let state = TaskState::load(&path).unwrap();
         assert_eq!(state.status, StageStatus::Delivered);
         assert_eq!(state.dev_session_id.as_deref(), Some("task-old-dev"));
+        // 旧文件没有 devSessionSeq 字段，默认 0，兜底 ID 与历史行为一致。
+        assert_eq!(state.dev_session_seq, 0);
+        assert_eq!(state.fallback_dev_session_id(), "task-old-dev");
         assert!(state.job.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -507,5 +536,43 @@ mod tests {
         state.transition(StageStatus::DevRunning, "开发");
         state.pause("用户暂停");
         assert_eq!(state.paused_from(), Some(StageStatus::DevRunning));
+    }
+
+    /// 切新会话：清空会话 ID、代数递增；pi 兜底 ID 随代数变化，不与旧会话撞 ID。
+    #[test]
+    fn start_new_dev_session_advances_seq_and_fallback_id() {
+        let mut state = TaskState::new("task-seq", "切换", 5);
+        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev");
+
+        state.set_dev_session(Some("task-seq-dev".to_string()));
+        state.start_new_dev_session();
+        assert!(state.dev_session_id.is_none(), "切换后旧会话 ID 应被清空");
+        assert_eq!(state.dev_session_seq, 1);
+        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev-1");
+
+        // 再切一次继续递增，历史代数不复用。
+        state.start_new_dev_session();
+        assert_eq!(state.dev_session_seq, 2);
+        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev-2");
+    }
+
+    /// 切新会话要落盘：重新加载后代数与会话状态保持。
+    #[test]
+    fn dev_session_switch_is_persisted() {
+        let dir = std::env::temp_dir().join(format!("ai-team-seq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        let mut state = TaskState::new("task-seq-save", "切换落盘", 5);
+        state.set_dev_session(Some("task-seq-save-dev".to_string()));
+        state.start_new_dev_session();
+        state.save(&path).unwrap();
+
+        let loaded = TaskState::load(&path).unwrap();
+        assert_eq!(loaded.dev_session_seq, 1);
+        assert!(loaded.dev_session_id.is_none());
+        assert_eq!(loaded.fallback_dev_session_id(), "task-seq-save-dev-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

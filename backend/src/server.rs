@@ -74,6 +74,9 @@ struct Intent {
     goal: String,
     /// PM 自述的派发理由，写进任务书末尾。
     reason: String,
+    /// `/control/dev` 独有：PM 判断需要干净上下文（用户明说切新会话，或新需求与
+    /// 已交付功能完全无关）时为 true，框架派发前让开发丢弃旧 CLI 会话。
+    new_session: bool,
 }
 
 impl AppState {
@@ -191,7 +194,7 @@ impl AppState {
     }
 
     /// 登记 PM 的意图；重复登记以最新一次为准。
-    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str, reason: &str) {
+    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str, reason: &str, new_session: bool) {
         if let Ok(mut intents) = self.intents.lock() {
             intents.insert(
                 id.to_string(),
@@ -200,6 +203,7 @@ impl AppState {
                     fresh,
                     goal: goal.to_string(),
                     reason: reason.to_string(),
+                    new_session,
                 },
             );
         }
@@ -1267,7 +1271,9 @@ async fn send_chat(
                                 }
                                 IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
                                 IntentKind::Dev => {
-                                    runner.run_assigned(&intent.goal, &intent.reason).await
+                                    runner
+                                        .run_assigned(&intent.goal, &intent.reason, intent.new_session)
+                                        .await
                                 }
                             };
                             if let Err(err) = result {
@@ -1694,6 +1700,10 @@ struct ControlDev {
     reason: String,
     #[serde(default)]
     fresh: bool,
+    /// true = 让开发丢弃旧 CLI 会话，从全新会话执行本次任务书。
+    /// PM 在用户明确要求切新会话、或判断新需求与已交付功能完全无关时传。
+    #[serde(default)]
+    new_session: bool,
 }
 
 /// 派工单最少字数：写不到这个长度基本等于没写清目标/范围/验收。
@@ -1788,6 +1798,7 @@ fn register_intent(
     fresh: bool,
     goal: &str,
     reason: &str,
+    new_session: bool,
 ) -> Result<(), ApiError> {
     let ws = open_ws(app, id)?;
     check_control_token(&ws, headers)?;
@@ -1810,7 +1821,7 @@ fn register_intent(
         )));
     }
     let goal = normalize_goal(kind, goal).map_err(ApiError::bad_request)?;
-    app.set_intent(id, kind, fresh, goal, reason);
+    app.set_intent(id, kind, fresh, goal, reason, new_session);
     Ok(())
 }
 
@@ -1848,6 +1859,7 @@ async fn control_dev(
         req.fresh,
         &req.goal,
         &req.reason,
+        req.new_session,
     )?;
     Ok((
         StatusCode::ACCEPTED,
@@ -1870,6 +1882,7 @@ async fn control_plan(
         req.fresh,
         &req.goal,
         &req.reason,
+        false,
     )?;
     Ok((
         StatusCode::ACCEPTED,
@@ -1892,6 +1905,7 @@ async fn control_prototype(
         false,
         &req.goal,
         &req.reason,
+        false,
     )?;
     Ok((
         StatusCode::ACCEPTED,
