@@ -400,7 +400,9 @@ impl Runner {
 
     /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
     pub async fn retry_last_chat(&mut self) -> Result<String> {
-        if self.state.status != StageStatus::Chatting {
+        // 交付后的续聊同样要能补一次回复：讨论与交付都不是「半截子执行阶段」，
+        // 只有它们会被 `paused_from().resume_by_chat()` 唤醒后落到这里。
+        if !self.state.status.resume_by_chat() {
             bail!("当前阶段没有需要重试的 PM 回复");
         }
         let messages = chat::load(&self.ws.chat_path());
@@ -427,6 +429,20 @@ impl Runner {
         }
         if self.state.status.is_busy() && !readonly {
             bail!("当前任务正在执行，暂不能聊天");
+        }
+        // 暂停后用户直接说话＝继续：先把状态拨回暂停前的讨论/交付阶段，再回答。
+        // 不拨的话 PM 一边干活、界面一边显示「已暂停」，`/control/*` 也会因为
+        // 「暂停中不能派发」把 PM 顶回来（历史事故：PM 只好去猜 `/pause` 是不是开关，
+        // 结果把自己的进程树杀了）。
+        //
+        // 只有 `resume_by_chat()` 那两档会被唤醒；被开发/检查打断的暂停走
+        // `chat_readonly`，根本进不到这里。
+        let wake_from = (!readonly && self.state.status == StageStatus::Paused)
+            .then(|| self.state.paused_from())
+            .flatten()
+            .filter(|from| from.resume_by_chat());
+        if let Some(from) = wake_from {
+            self.set_status(from, "用户继续对话")?;
         }
 
         // 聊天前后比对文档内容：PM 被允许在讨论阶段自己改 `docs/` 下的文件
@@ -492,7 +508,7 @@ impl Runner {
                     self.state.status.label()
                 ),
                 format!(
-                    "# 控制接口\n\n暂停正在执行的任务：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/pause \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n只有返回 202 才能说「已暂停」；返回 409 时把 `error` 里的中文原因转述给用户。\n"
+                    "# 控制接口\n\n暂停正在执行的任务：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/pause \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n从暂停处继续（任务已暂停时用）：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/resume \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n只有返回 202 才能说「已暂停 / 已继续」；返回 409 时把 `error` 里的中文原因转述给用户。任务已经是暂停态时 `/pause` 会返回 409「已经处于暂停状态」，那不是故障，用户要的是继续就调 `/resume`。\n"
                 ),
             )
         } else {
@@ -1387,14 +1403,13 @@ impl Runner {
             }
             StageStatus::Chatting | StageStatus::Delivered => {
                 self.set_status(from, "从暂停继续")?;
-                match self.retry_last_chat().await {
-                    Ok(_) => Ok(()),
-                    Err(err) if err.to_string().contains("没有待重试的用户消息") => {
-                        self.reporter.info("没有待重试的用户消息，已回到原阶段");
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
+                // 没有待回复的消息是正常情况（不是失败）：用户点「继续」只是想
+                // 回到原阶段接着聊，不该把整条路径当成错误吞掉或吞成 Err。
+                if chat::last_pending_user(&chat::load(&self.ws.chat_path())).is_none() {
+                    self.reporter.info("没有待重试的用户消息，已回到原阶段");
+                    return Ok(());
                 }
+                self.retry_last_chat().await.map(|_| ())
             }
         }
     }
@@ -1619,7 +1634,14 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
             }
         }
         StageStatus::DevFixing => Some(format!("检查未通过，开发开始修复：{reason}")),
-        StageStatus::Delivered => Some("检查通过，已自动交付。".to_string()),
+        StageStatus::Delivered => {
+            if from == StageStatus::Reviewing {
+                Some("检查通过，已自动交付。".to_string())
+            } else {
+                // 从暂停回来（`用户继续对话`）不该再宣称一次「已交付」。
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1742,13 +1764,17 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
 
 {{BACKGROUND_RULE}}
 
-## 6. 查询进度 / 暂停 / 提交
+## 6. 查询进度 / 继续 / 暂停 / 提交
 
 ```bash
 curl -s {{BASE}}/status -H "X-AiTeam-Token: {{TOKEN}}"
+curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/resume -H "X-AiTeam-Token: {{TOKEN}}"
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/pause -H "X-AiTeam-Token: {{TOKEN}}"
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{TOKEN}}"
 ```
+
+- `/status` 返回 `state`（idle/running/queued/paused/delivered）、`stage`、`agent`、`chatRunning`；判断「有没有人在跑」要看 `agent` 与 `chatRunning`，不要只看 `state`；
+- **任务处于暂停时，用户说「继续 / 接着做 / 我刚才说错了」，调 `/resume`**，它会把任务恢复到暂停前的阶段并继续执行。不要拿 `/pause` 试开关：暂停态下调 `/pause` 一律 409，它不会「反向解锁」；
 
 # 返回值语义（必须遵守）
 
@@ -1756,6 +1782,7 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{T
 - **202 `/dev`**：只能说「已排入开发队列，马上开始」，不能说「已完成」；
 - **202 `/plan`**：只能说「已开始整理需求文档，写完会自动通知你」；只有框架事件「三份文档已生成」出现后，才能说文档已生成；
 - **202 `/prototype`**：只能说「已开始画原型图，画完会自动通知你」；只有框架事件「原型已生成」出现后，才能说原型已生成；
+- **202 `/resume`**：只代表「已从暂停处继续」，还没做完；进度以 `/status` 与后续框架事件为准。
 - **任何「已生成 / 已完成 / 已交付」都必须有证据**：要么是磁盘上真实存在的文件，要么是框架写入的事件；202 不是证据，你的推测更不是；
 - **400**：派工单太短或不合格，按 `error` 提示把「目标 / 范围 / 不做 / 验收」写全后重发，不要照抄用户原话；
 - **409**：把 `error` 里的中文原因原样转述（例如「正在运行中，请先停止开发」），不得声称已派发；
@@ -1786,6 +1813,16 @@ mod tests {
         assert!(stage_event_text(StageStatus::DevRunning, StageStatus::Reviewing, "").is_some());
         assert!(stage_event_text(StageStatus::Reviewing, StageStatus::Delivered, "").is_some());
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
+    }
+
+    /// 从暂停回来不是交付：`paused(delivered) --用户继续对话--> delivered`
+    /// 再喊一次「已自动交付」会让人以为又交付了一遍。
+    #[test]
+    fn resume_from_pause_does_not_announce_delivery() {
+        assert!(
+            stage_event_text(StageStatus::Paused, StageStatus::Delivered, "用户继续对话").is_none()
+        );
+        assert!(stage_event_text(StageStatus::Paused, StageStatus::Chatting, "").is_none());
     }
 
     /// 长跑进程规则必须给出可抄的托管接口，且占位符全部替换干净。

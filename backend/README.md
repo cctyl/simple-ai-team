@@ -53,6 +53,7 @@ npm run dev        # 8788，/api 代理到 8787
 2. 和 PM 聊需求。PM 只读回答、可以改文档，不改源码。
    聊天由后台执行：`POST /chat`（含重试、暂停后继续聊天）立即返回 202，
    回复经 SSE 的 `chat` 事件与轮询收取；**刷新页面不会中断 PM 回复**。
+   讨论/交付阶段的暂停会被下一句聊天自动唤醒；被开发等执行阶段打断的暂停只读回答，需显式继续。
 3. PM 判断：
    - 文档/README/CHANGELOG/文案类 → 自己动手；
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
@@ -70,8 +71,8 @@ npm run dev        # 8788，/api 代理到 8787
 | POST | `/dev` | 派发开发，`goal` 是任务书正文；运行中 409，`goal` 不足 20 字 400 |
 | POST | `/plan` | 只写三份文档，写完停下等审核；`goal` 作为本次范围写进提示词 |
 | POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
-| POST | `/pause` | 停掉当前任务 |
-| POST | `/resume` | 从暂停处继续 |
+| POST | `/pause` | 停掉当前任务；任务已暂停时返回 409（不会「反向解锁」） |
+| POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
 | POST | `/commit` | 受控 git 提交 |
 | GET | `/exec` | 列出框架托管的后台进程（`running` + 日志路径） |
 | POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd` 可选；同名在跑 409 |
@@ -170,3 +171,13 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 检查没有 `CHECK` 结论、打回超限 → 进入 `Paused` 并记录原因。
 
 暂停后可聊天、看日志、手动继续；右侧面板有唯一的「暂停 / 继续」按钮。
+
+「继续」有两条路，按暂停前停在哪一档决定（`StageStatus::resume_by_chat()`）：
+
+- 停在 `Chatting` / `Delivered`：用户直接在聊天里说下一句就是继续——`send_chat` 认这个，
+  把状态拨回暂停前的阶段再回答，不会出现「PM 在干活、界面还显示已暂停」；
+- 停在 `DevRunning` / `Reviewing` / `DocsGenerating` 等执行阶段：那是半截子活儿，
+  对话只走 `chat_readonly`，必须点继续（或让 PM 调 `/control/resume`）重跑该阶段。
+
+**展示态必须以 `chatRunning` 为准**：聊天回复不登记 `job`、也不置 `busy`，只靠
+`/control/status` 的 `chatRunning` 与 `TaskDto.chatRunning` 暴露。

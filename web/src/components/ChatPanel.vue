@@ -174,7 +174,8 @@ const canRetry = computed(() => {
     !props.sending &&
     !props.task?.chatRunning &&
     !props.task?.busy &&
-    ['chatting'].includes(props.task?.status ?? '')
+    // 讨论和交付两档都能补一次回复（后端 `resume_by_chat()` 的同一口径）。
+    ['chatting', 'delivered'].includes(props.task?.status ?? '')
   )
 })
 /* ---------- 手动压缩（工具行只压 PM） ---------- */

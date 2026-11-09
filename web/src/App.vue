@@ -1166,7 +1166,10 @@ async function pauseTask() {
 async function resumeTask() {
   if (!currentId.value) return
   const id = currentId.value
-  const chatResume = (current.value?.pausedFrom ?? '') === 'chatting'
+  // 后端把「讨论/交付阶段的暂停」当聊天继续处理（`StageStatus::resume_by_chat`），
+  // 返回的是 202 + 后台回复，不是同步重跑阶段，前端要按聊天挂 pending。
+  const pausedFrom = current.value?.pausedFrom ?? ''
+  const chatResume = pausedFrom === 'chatting' || pausedFrom === 'delivered'
   if (chatResume) {
     // 聊天继续也在后台跑，挂起 pending 交给 finishChatIfDone 收尾。
     sending.value = true

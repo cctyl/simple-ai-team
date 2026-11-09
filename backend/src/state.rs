@@ -61,6 +61,15 @@ impl StageStatus {
         )
     }
 
+    /// 暂停前处在这个阶段时，用户再发一句话就等于「继续」。
+    ///
+    /// 只有讨论与交付两档算：它们身后没有真实的执行阶段，用户接着说需求本来就
+    /// 是流程的下一步。被开发、检查、出文档打断的暂停则相反——那是半截子活儿，
+    /// 必须显式点继续重跑原阶段，不能靠一句聊天悄悄续上。
+    pub fn resume_by_chat(self) -> bool {
+        matches!(self, StageStatus::Chatting | StageStatus::Delivered)
+    }
+
     /// 当前谁在干活。
     pub fn actor(self) -> &'static str {
         match self {
@@ -536,6 +545,44 @@ mod tests {
         state.transition(StageStatus::DevRunning, "开发");
         state.pause("用户暂停");
         assert_eq!(state.paused_from(), Some(StageStatus::DevRunning));
+    }
+
+    /// 只有讨论 / 交付两档的暂停能被一句话唤醒；执行阶段必须显式继续。
+    #[test]
+    fn resume_by_chat_only_covers_discussion_and_delivery() {
+        for stage in [StageStatus::Chatting, StageStatus::Delivered] {
+            assert!(stage.resume_by_chat(), "{} 应可被聊天唤醒", stage.label());
+        }
+        for stage in [
+            StageStatus::DocsGenerating,
+            StageStatus::Prototyping,
+            StageStatus::ContextGenerating,
+            StageStatus::DevRunning,
+            StageStatus::Reviewing,
+            StageStatus::DevFixing,
+            StageStatus::Paused,
+        ] {
+            assert!(
+                !stage.resume_by_chat(),
+                "{} 不该被一句聊天续上",
+                stage.label()
+            );
+        }
+    }
+
+    /// 唤醒判定依据的是暂停前的阶段，而不是 Paused 本身。
+    #[test]
+    fn resume_by_chat_reads_paused_from() {
+        let mut chat = TaskState::new("task-wake", "唤醒", 5);
+        chat.pause("用户暂停");
+        assert_eq!(chat.paused_from(), Some(StageStatus::Chatting));
+        assert!(chat.paused_from().is_some_and(|from| from.resume_by_chat()));
+
+        let mut dev = TaskState::new("task-wake-dev", "唤醒", 5);
+        dev.transition(StageStatus::DevRunning, "开发");
+        dev.pause("用户暂停");
+        assert_eq!(dev.paused_from(), Some(StageStatus::DevRunning));
+        assert!(!dev.paused_from().is_some_and(|from| from.resume_by_chat()));
     }
 
     /// 切新会话：清空会话 ID、代数递增；pi 兜底 ID 随代数变化，不与旧会话撞 ID。

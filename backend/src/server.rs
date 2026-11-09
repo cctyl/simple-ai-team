@@ -1388,6 +1388,20 @@ async fn read_task_asset(
     Ok(response)
 }
 
+/// 这条聊天消息该不该走只读路径。
+///
+/// - 执行中（`is_busy`）一律只读，由 PM 串行锁排队；
+/// - 暂停态看暂停前停在哪：讨论/交付阶段的暂停，用户再说一句本身就是「继续」，
+///   交给 `chat_inner` 把状态拨回去（否则界面一直停在「已暂停」，而 PM 却在干活）；
+/// - 被开发/检查/出文档打断的暂停是半截子活儿，只读回答，必须显式继续重跑。
+fn chat_is_readonly(status: StageStatus, paused_from: Option<StageStatus>) -> bool {
+    if status.is_busy() {
+        return true;
+    }
+    status == StageStatus::Paused
+        && !paused_from.is_some_and(|from| from.resume_by_chat())
+}
+
 async fn send_chat(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1402,8 +1416,13 @@ async fn send_chat(
         return Err(ApiError::bad_request("消息内容为空"));
     }
     let state = load_state(&ws)?;
-    // 任何阶段都允许发消息：执行中一律走只读聊天，由 PM 串行锁排队。
-    let readonly = state.status.is_busy();
+    // 任何阶段都允许发消息，但走哪条路不一样（见 `chat_is_readonly`）：
+    // 执行中只读排队；讨论/交付阶段的暂停，用户再说一句本身就是「继续」；
+    // 被开发/检查/出文档打断的暂停是半截子活儿，只读回答，必须显式继续重跑。
+    let paused_from = state
+        .paused_from()
+        .filter(|_| state.status == StageStatus::Paused);
+    let readonly = chat_is_readonly(state.status, paused_from);
     let chat_guard = app
         .chat_locks
         .try_acquire(&id)
@@ -1510,8 +1529,9 @@ async fn resume_task(
     let cfg = app.cfg();
     let bus = app.bus.clone();
 
-    // 讨论阶段的暂停继续同样放后台：刷新页面不再中断 PM 回复。
-    if state.paused_from() == Some(StageStatus::Chatting) {
+    // 讨论/交付阶段的暂停继续同样放后台：刷新页面不再中断 PM 回复。
+    // 判定和 `chat_inner` 的「一句话唤醒」用同一条规则，两处不能各写一套。
+    if state.paused_from().is_some_and(|from| from.resume_by_chat()) {
         let chat_rx = app.register_chat(&id);
         let pm_gate = app.pm_gate(&id);
         let control_url = app.control_url.clone();
@@ -2085,6 +2105,8 @@ struct ControlStatus {
     elapsed_sec: i64,
     reject_count: u32,
     last_error: Option<String>,
+    /// PM 是否正在回复一轮聊天。聊天不登记 job、也不置 busy，只看 `state` 会把它漏掉。
+    chat_running: bool,
 }
 
 /// 读取控制令牌。请求头名不区分大小写：`X-AiTeam-Token` 规范化后是
@@ -2140,18 +2162,23 @@ async fn control_status(
     } else {
         "idle"
     };
+    // 聊天回复不登记 job、也不改 status：只看状态会得出「没人在跑」，
+    // PM 据此判断就会误报进度（曾因此去猜 /pause 是开关）。
+    let chat_running = app.chat_running(&id);
+    let agent = match (&job, chat_running) {
+        (Some(job), _) => job.agent.clone(),
+        (None, true) => "pm".to_string(),
+        (None, false) => "—".to_string(),
+    };
     Ok(Json(ControlStatus {
         state: state_text.to_string(),
         stage: status_key(state.status),
-        // 空闲时不要报「你 + PM」这种会让人误以为有人正在跑的文案。
-        agent: job
-            .as_ref()
-            .map(|job| job.agent.clone())
-            .unwrap_or_else(|| "—".to_string()),
+        agent,
         started_at: job.as_ref().map(|job| job.started_at.clone()),
         elapsed_sec: job.as_ref().map(|job| job.elapsed_sec).unwrap_or(0),
         reject_count: state.reject_count,
         last_error: state.last_error.clone(),
+        chat_running,
     }))
 }
 
@@ -2178,7 +2205,11 @@ fn register_intent(
         return Err(ApiError::conflict("正在运行中，请先停止开发"));
     }
     if state.status == StageStatus::Paused {
-        return Err(ApiError::conflict("当前任务已暂停，请先继续或结束本轮"));
+        // 文案要给可执行动作：控制接口里真有 `/resume`，别让 PM 自己去猜
+        //（历史事故：它以为 `/pause` 是开关，一调就把自己的进程树杀了）。
+        return Err(ApiError::conflict(
+            "当前任务已暂停：先调 POST /control/resume 恢复，再派发",
+        ));
     }
     if !matches!(state.status, StageStatus::Chatting | StageStatus::Delivered) {
         return Err(ApiError::conflict(format!(
@@ -2280,6 +2311,11 @@ async fn control_prototype(
 }
 
 /// `POST /control/pause`：立即停掉正在跑的后台任务或聊天回复。
+///
+/// 已经是暂停状态时直接拒绝：`signal_pause` 只看「有没有人在跑」，不看状态，
+/// 所以暂停态下再调一次会照样返回 202 并杀掉正在回复的聊天——PM 曾经把
+/// `/pause` 当开关来试探，结果把自己那一轮掐死在半路上。用户侧的暂停按钮走
+/// `pause_task`，不受这里限制。
 async fn control_pause(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2287,6 +2323,10 @@ async fn control_pause(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
+    let state = load_state(&ws)?;
+    if state.status == StageStatus::Paused {
+        return Err(ApiError::conflict("任务已经处于暂停状态，无需再次暂停"));
+    }
     if !app.signal_pause(&id) {
         return Err(ApiError::conflict("当前没有正在执行的任务"));
     }
@@ -2843,6 +2883,55 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    /// 执行中走只读；暂停态按暂停前的阶段决定能不能被一句话唤醒。
+    ///
+    /// 这条锁的是历史事故的入口：暂停后被当成「可写聊天」，PM 一边干活、
+    /// 界面一边显示已暂停，`/control/*` 又因为「暂停中」把 PM 顶回来。
+    #[test]
+    fn chat_is_readonly_follows_pause_origin() {
+        // 执行中：一律只读。
+        for busy in [
+            StageStatus::DocsGenerating,
+            StageStatus::Prototyping,
+            StageStatus::ContextGenerating,
+            StageStatus::DevRunning,
+            StageStatus::Reviewing,
+            StageStatus::DevFixing,
+        ] {
+            assert!(chat_is_readonly(busy, None), "{} 应只读", busy.label());
+        }
+
+        // 讨论/交付的暂停：可写，会被唤醒。
+        for awake in [StageStatus::Chatting, StageStatus::Delivered] {
+            assert!(
+                !chat_is_readonly(StageStatus::Paused, Some(awake)),
+                "停在前 {} 时应可被聊天唤醒",
+                awake.label()
+            );
+        }
+
+        // 执行阶段的暂停：只读，必须显式继续。
+        for half in [
+            StageStatus::DevRunning,
+            StageStatus::Reviewing,
+            StageStatus::DocsGenerating,
+            StageStatus::DevFixing,
+        ] {
+            assert!(
+                chat_is_readonly(StageStatus::Paused, Some(half)),
+                "停在前 {} 时应只读",
+                half.label()
+            );
+        }
+
+        // 没有 pausedFrom 的暂停（老会话）按只读处理，别默认可写。
+        assert!(chat_is_readonly(StageStatus::Paused, None));
+
+        // 非暂停、非执行（交付态）不是只读。
+        assert!(!chat_is_readonly(StageStatus::Delivered, None));
+        assert!(!chat_is_readonly(StageStatus::Chatting, None));
+    }
 
     /// 回归：`X-AiTeam-Token` 规范化后是 `x-aiteam-token`，别写成 `x-ai-team-token`。
     #[test]
