@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   api,
+  isOfflineError,
   type ActivityEvent,
   type ChatMessage,
   type FileEntry,
@@ -158,6 +159,52 @@ function onWindowResize() {
 }
 
 let source: EventSource | null = null
+/** SSE 重连定时器与退避计数：断线后由自己退避重试，不指望 EventSource 的默认行为。 */
+let streamTimer: number | undefined
+let streamRetries = 0
+/** 心跳探活定时器：后台重启时它是唯一能先于 SSE 发现「后端回来了」的手段。 */
+let heartbeatTimer: number | undefined
+
+/* ---------- 后端连接状态 ---------- */
+//
+// 这层状态存在的唯一理由：后端重启时前端必须自己知道、自己恢复。
+//
+// 坑在 EventSource：浏览器只在「连接中途掉线」时按 SSE 规范自动重试；而 Vite 代理在
+// 后端没起来时回的是 502 text/plain（见 vite 的 proxy error 分支），按规范这属于
+// 「fail the connection」，EventSource 会直接 CLOSED 且永不重试。生产环境同源托管时，
+// 后端一停就是 fetch 直接 ECONNREFUSED，同样没人重连。所以重连必须由这里自己做。
+
+/** connecting=首次连接中，open=正常，reconnecting=断了在重试，offline=连续失败（仍在重试）。 */
+type LinkState = 'connecting' | 'open' | 'reconnecting' | 'offline'
+const linkState = ref<LinkState>('connecting')
+/** 断线重试次数，界面上告诉用户「正在重连（第 n 次）」。 */
+const linkRetries = ref(0)
+/** 连续探活失败次数：少数几次是重启中途，连续失败才值得常驻红色提示。 */
+let probeFails = 0
+/** 上一次探活拿到的后端实例标识；变了就说明后端重启过。 */
+let lastInstance: number | undefined
+/** 重连成功后补数据的重入保护。 */
+let recovering = false
+
+const linkTone = computed(() => {
+  if (linkState.value === 'open') return 'online'
+  if (linkState.value === 'connecting') return 'connecting'
+  return 'offline'
+})
+
+const linkText = computed(() => {
+  switch (linkState.value) {
+    case 'open':
+      return ''
+    case 'connecting':
+      return '正在连接后端…'
+    case 'reconnecting':
+      return `与后端的连接已断开，正在重连（第 ${linkRetries.value} 次）…`
+    default:
+      return '后端未连接：确认已运行 restart-backend.bat，恢复后会自动重连'
+  }
+})
+
 let pollTimer: number | undefined
 let refreshTimer: number | undefined
 let toastTimer: number | undefined
@@ -234,6 +281,31 @@ function notify(text: string) {
   toastTimer = window.setTimeout(() => (toast.value = ''), 4000)
 }
 
+/** 断线提示的节流时间：轮询每 2.5 秒就会失败一次，不能每条都弹。 */
+let offlineToastAt = 0
+
+/**
+ * 操作失败统一出口。
+ *
+ * 关键区别：后端没连上不是「功能坏了」，而是整条链路暂时断了。这时把顶栏状态
+ * 打回「未连接」并推动重连，提示语也说清楚「恢复后自动刷新」，否则用户只会看到
+ * 一条 4000 毫秒就消失的 502，然后把后面所有按钮都当成 bug。
+ */
+function notifyError(error: unknown) {
+  if (isOfflineError(error)) {
+    setLinkState('offline')
+    if (shouldReconnect() && !streamTimer) scheduleReconnect()
+    // 轮询会反复撞墙，同一句提示 10 秒内只说一次。
+    const now = Date.now()
+    if (now - offlineToastAt > 10_000) {
+      offlineToastAt = now
+      notify('后端未连接，正在重连；恢复后会自动刷新')
+    }
+    return
+  }
+  notify(error instanceof Error ? error.message : '操作失败')
+}
+
 /* ---------- 手动压缩会话上下文 ---------- */
 
 /**
@@ -302,7 +374,7 @@ async function compactSession(target: CompactTarget) {
     )
   } catch (error) {
     setPendingCompact(id, target, false)
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -343,9 +415,20 @@ async function copySessionId() {
   }
 }
 
+function clearStreamTimers() {
+  window.clearTimeout(streamTimer)
+  streamTimer = undefined
+  window.clearInterval(heartbeatTimer)
+  heartbeatTimer = undefined
+}
+
 function closeStream() {
+  clearStreamTimers()
   source?.close()
   source = null
+  // 主动关闭（切会话、删会话）不保留重连意图；后续需要时再 openStream。
+  streamRetries = 0
+  linkRetries.value = 0
 }
 
 // 事件去重键：timeline.md（activity 接口）和 SSE 回放（bus.recent）是同一批事件的
@@ -356,10 +439,72 @@ function eventKey(event: ActivityEvent): string {
 
 const eventKeys = new Set<string>()
 
+/**
+ * 连接状态的唯一出口：状态变了才写 ref，避免每次心跳都触发一次重渲染。
+ */
+function setLinkState(next: LinkState) {
+  if (linkState.value !== next) linkState.value = next
+}
+
+/** 断线后是否要自动重连：用户主动断开（没有当前会话）就停手。 */
+function shouldReconnect(): boolean {
+  return Boolean(currentId.value)
+}
+
+/**
+ * 重连成功后补齐「断线期间漏掉的一切」。
+ *
+ * 只靠 SSE 的回放不够：那 300 条是进程内总线，后端重启后总线是空的，
+ * 而断线期间发生的状态迁移（例如重启把 busy 转成 paused）只会写进 state.json。
+ * 所以恢复时必须整体重拉列表 + 当前会话 + 对话 + 轨迹。
+ */
+async function recoverAfterReconnect() {
+  if (recovering) return
+  recovering = true
+  const id = currentId.value
+  try {
+    await loadTasks()
+    await loadWorkspaces()
+    if (id) {
+      await Promise.all([loadTask(id), loadChat(id), loadActivity(id), loadFiles(id)])
+    }
+    notify('已重新连接后端，数据已刷新')
+  } catch (error) {
+    // 刚抬起后端时列表接口可能仍在初始化，交给下一轮心跳重试。
+    if (!isOfflineError(error)) notify(error instanceof Error ? error.message : '刷新失败')
+  } finally {
+    recovering = false
+  }
+}
+
+/**
+ * 建一条 SSE 连接，并为它配好保活、断线检测与退避重连。
+ *
+ * `openStream` 会被「切会话」和「重连」两条路径复用，所以这里不碰 events 数据，
+ * 只负责连接本身与连接状态的维护。
+ */
 function openStream(id: string) {
-  closeStream()
-  source = new EventSource(`/api/tasks/${id}/events`)
-  source.onmessage = (message) => {
+  source?.close()
+  window.clearTimeout(streamTimer)
+  streamTimer = undefined
+  setLinkState(streamRetries === 0 ? 'connecting' : 'reconnecting')
+
+  const stream = new EventSource(`/api/tasks/${id}/events`)
+  source = stream
+
+  stream.onopen = () => {
+    if (source !== stream) return
+    const recovered = streamRetries > 0
+    streamRetries = 0
+    linkRetries.value = 0
+    setLinkState('open')
+    // 断线过就不是「打开即可」，得把断线期间错过的东西补回来。
+    if (recovered) void recoverAfterReconnect()
+  }
+
+  stream.onmessage = (message) => {
+    if (source !== stream) return
+    if (linkState.value !== 'open') setLinkState('open')
     try {
       const event = JSON.parse(message.data) as ActivityEvent
       const key = eventKey(event)
@@ -383,6 +528,124 @@ function openStream(id: string) {
       /* ignore malformed event */
     }
   }
+
+  // 关键：不依赖 EventSource 的自动重试。
+  // 后端重启时 Vite 代理回 502 text/plain，按 SSE 规范这是「fail the connection」，
+  // 浏览器会直接 CLOSED 且不再重试；生产同源时更是直接 ECONNREFUSED。
+  //
+  // 额外注意：后端重启后代理会把这条 GET 变成 502 响应并结束流，浏览器在
+  // readyState 已是 CLOSED 时也照样会派发一次 error。所以这里统一处理两者。
+  stream.onerror = () => {
+    if (source !== stream) return
+    stream.close()
+    source = null
+    if (!shouldReconnect()) return
+    scheduleReconnect()
+  }
+}
+
+/** 指数退避：1s、2s、4s 封顶 5s。后端重启通常几秒内就能接回来。 */
+function scheduleReconnect() {
+  window.clearTimeout(streamTimer)
+  streamRetries += 1
+  linkRetries.value = streamRetries
+  // 探活已经判红了就别退回黄色，避免状态在两个标签之间来回跳。
+  if (linkState.value !== 'offline') setLinkState('reconnecting')
+  const delay = Math.min(5_000, 1000 * 2 ** Math.min(streamRetries - 1, 3))
+  streamTimer = window.setTimeout(() => {
+    streamTimer = undefined
+    const id = currentId.value
+    if (!id || !shouldReconnect()) {
+      // 没有选中会话时没有可连的流，状态交给心跳维持。
+      return
+    }
+    openStream(id)
+  }, delay)
+}
+
+/**
+ * 心跳：每 5 秒探一次 `/api/health`。
+ *
+ * 作用是发现「静默断线」（半开 TCP、代理挂住时 EventSource 不会报错），
+ * 以及在后端回来后主动把 SSE 重建起来——代理已经吐过 502，那条 EventSource
+ * 永远不会自己活了。间隔取 5 秒：本地探活只有几毫秒，代价可忽略，
+ * 而重启后能被 SSE 退避或心跳任一路径尽快接回来。
+ */
+function startHeartbeat() {
+  window.clearInterval(heartbeatTimer)
+  heartbeatTimer = window.setInterval(() => {
+    // 页面在后台时不探：浏览器会节流定时器，切回来时 onVisibilityChange 会补一次。
+    if (document.hidden) return
+    void probeBackend()
+  }, 5_000)
+}
+
+async function probeBackend() {
+  let instance: number | undefined
+  try {
+    const health = await api.health()
+    instance = health.instance
+  } catch (error) {
+    if (!isOfflineError(error)) return
+    // 前两次失败只当「重启中」：restart-backend.bat 要先 taskkill 再 build，
+    // 这段时间界面标红反而吓人。连续 3 次（约 30 秒）才认定后端真的没起来。
+    probeFails += 1
+    setLinkState(probeFails >= 3 ? 'offline' : 'reconnecting')
+    linkRetries.value = Math.max(linkRetries.value, probeFails)
+    if (shouldReconnect() && !streamTimer) scheduleReconnect()
+    return
+  }
+  probeFails = 0
+
+  // 后端重启过：总线是新的，旧流（即使 readyState 还是 OPEN 的半开连接）也收不到
+  // 之后的事件，必须丢掉重连。判定不能只看 readyState。
+  const restarted = lastInstance !== undefined && instance !== undefined && instance !== lastInstance
+  lastInstance = instance
+
+  const wasDisconnected = linkState.value !== 'open' || restarted
+  if (restarted || !source) {
+    if (currentId.value) {
+      // 心跳证明后端已恢复，立刻重建流，不再等退避计时器到点。
+      window.clearTimeout(streamTimer)
+      streamTimer = undefined
+      // 让这次重连被认定为「恢复」，onopen 里才会整体重拉。
+      streamRetries = Math.max(streamRetries, 1)
+      openStream(currentId.value)
+    }
+  } else if (wasDisconnected) {
+    setLinkState('open')
+    if (currentId.value) void recoverAfterReconnect()
+    else await recoverSessionList()
+  }
+  if (pendingTaskId.value) void finishChatIfDone(pendingTaskId.value)
+}
+
+/**
+ * 后端恢复时一条会话都没有：把列表拉回来。
+ *
+ * 打开页面时后端正好没起来的话，左侧会是空的，用户会以为「会话全没了」。
+ * 这里补一次，拉到了就自动选中一条，和正常打开时的行为对齐。
+ */
+async function recoverSessionList(): Promise<void> {
+  if (tasks.value.length) return
+  try {
+    await Promise.all([loadTasks(), loadWorkspaces()])
+  } catch {
+    return
+  }
+  const savedId = readLastTaskId()
+  const saved = savedId ? tasks.value.find((task) => task.id === savedId) : undefined
+  const next = saved ?? tasks.value.find((task) => task.status !== 'delivered') ?? tasks.value[0]
+  if (next) {
+    notify('已重新连接后端，会话列表已恢复')
+    await selectTask(next.id)
+  }
+}
+
+/** 切回前台：立刻探一次，别等下一个心跳周期。 */
+function onVisibilityChange() {
+  if (document.hidden) return
+  void probeBackend()
 }
 
 function scheduleRefresh() {
@@ -420,7 +683,7 @@ async function loadTasks() {
       }
     }
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   } finally {
     loadingTasks.value = false
   }
@@ -430,7 +693,7 @@ async function loadWorkspaces() {
   try {
     workspaces.value = await api.listWorkspaces()
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -453,7 +716,7 @@ async function loadTask(id: string) {
       pollTimer = undefined
     }
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -465,7 +728,10 @@ async function loadActivity(id: string) {
     events.value = list
     eventKeys.clear()
     for (const item of list) eventKeys.add(eventKey(item))
-  } catch {
+  } catch (error) {
+    // 后端断开时不能把已有轨迹清空：用户会以为「记录全丢了」。
+    // 只有后端明确说这条会话读不到，才认为真的没有轨迹。
+    if (isOfflineError(error)) return
     if (currentId.value === id) {
       events.value = []
       eventKeys.clear()
@@ -478,7 +744,9 @@ async function loadChat(id: string) {
     const list = await api.chat(id)
     if (currentId.value !== id) return
     messages.value = list
-  } catch {
+  } catch (error) {
+    // 同上：断线期间保留最后一次拿到的对话，重连后由 recoverAfterReconnect 覆盖。
+    if (isOfflineError(error)) return
     if (currentId.value === id) messages.value = []
   }
 }
@@ -488,7 +756,8 @@ async function loadFiles(id: string) {
     const list = await api.files(id)
     if (currentId.value !== id) return
     files.value = list
-  } catch {
+  } catch (error) {
+    if (isOfflineError(error)) return
     if (currentId.value === id) files.value = []
   }
 }
@@ -636,7 +905,7 @@ async function createTask(workspaceId: string) {
     await loadWorkspaces()
     await selectTask(task.id)
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   } finally {
     creating.value = false
     creatingIn.value = null
@@ -673,7 +942,7 @@ async function deleteTask(id: string) {
     await loadWorkspaces()
     notify('会话已从列表删除，文件仍保留在 .ai-team 下')
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -711,7 +980,7 @@ async function removeWorkspace(id: string) {
     await loadTasks()
     notify('工作区已移除，重新打开该目录即可找回历史会话')
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -740,7 +1009,7 @@ async function renameTask(id: string, title: string) {
     if (index >= 0) tasks.value[index] = task
     if (currentId.value === id) current.value = task
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -821,7 +1090,7 @@ async function dispatchChat(id: string, text: string, images: string[] = []) {
       await loadChat(id)
     }
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
     pendingMessage.value = ''
     pendingTaskId.value = ''
     sending.value = false
@@ -840,7 +1109,7 @@ async function retryLastChat() {
     await api.retryChat(id)
     await loadTask(id)
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
     pendingMessage.value = ''
     pendingTaskId.value = ''
     sending.value = false
@@ -862,7 +1131,7 @@ async function generateContext() {
     notify('PM 已开始通读项目，完成后在「项目」页签查看 AGENTS.md')
     await loadTask(currentId.value)
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   } finally {
     generatingContext.value = false
   }
@@ -875,7 +1144,7 @@ async function pauseTask() {
     notify('已请求暂停，执行中的 agent 会安全终止')
     await loadTask(currentId.value)
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
   }
 }
 
@@ -894,7 +1163,7 @@ async function resumeTask() {
     await loadTask(id)
     await loadChat(id)
   } catch (error) {
-    notify((error as Error).message)
+    notifyError(error)
     if (chatResume) {
       pendingMessage.value = ''
       pendingTaskId.value = ''
@@ -918,6 +1187,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('resize', onWindowResize)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   await Promise.all([loadTasks(), loadWorkspaces()])
   // 优先恢复上次打开的会话；它被删掉/隐藏了，才按「最近的未交付会话」重挑。
   const savedId = readLastTaskId()
@@ -925,6 +1195,9 @@ onMounted(async () => {
   const first =
     saved ?? tasks.value.find((task) => task.status !== 'delivered') ?? tasks.value[0]
   if (first) await selectTask(first.id)
+  else setLinkState('open')
+  // 没有任何会话时 SSE 无从建起，但心跳照样要跑：后端起来后要能自己连回去。
+  startHeartbeat()
 })
 
 onUnmounted(() => {
@@ -932,6 +1205,7 @@ onUnmounted(() => {
   window.clearInterval(pollTimer)
   window.clearTimeout(refreshTimer)
   window.removeEventListener('resize', onWindowResize)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pointermove', onPanelResize)
   window.removeEventListener('pointerup', stopPanelResize)
   window.removeEventListener('pointercancel', stopPanelResize)
@@ -992,7 +1266,16 @@ onUnmounted(() => {
           </p>
         </div>
         <div class="top-actions">
-          <span v-if="current?.busy" class="live-chip"><i></i>执行中</span>
+          <!-- 连接状态必须常驻可见：后端重启时界面不能装作一切正常。 -->
+          <span
+            v-if="linkState !== 'open'"
+            class="link-chip"
+            :class="linkTone"
+            :title="linkText"
+          >
+            <i></i>{{ linkText }}
+          </span>
+          <span v-if="current?.busy && linkState === 'open'" class="live-chip"><i></i>执行中</span>
           <span v-if="toast" class="toast">{{ toast }}</span>
           <button
             v-if="current"

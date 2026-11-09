@@ -881,6 +881,40 @@ body.panel-resizing {
   animation: fade-in 0.2s ease;
 }
 
+/* 后端连接状态：断线/重连时常驻顶栏，避免用户把「没数据」当成功能坏了。 */
+.link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  animation: fade-in 0.2s ease;
+}
+
+.link-chip i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.link-chip.connecting {
+  background: var(--warn-soft);
+  border: 1px solid #f0dcb8;
+  color: var(--warn);
+}
+
+.link-chip.offline {
+  background: var(--danger-soft);
+  border: 1px solid #f6c9c9;
+  color: var(--danger);
+}
+
 .panel-toggle {
   display: none;
 }

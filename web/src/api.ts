@@ -210,20 +210,55 @@ export interface GitChanges {
   files: GitChange[]
 }
 
+/**
+ * 统一的请求错误：`status` 是 HTTP 状态码，`0` 表示压根没连上（fetch 直接抛错）。
+ *
+ * 前端据此区分「业务报错」与「后端没起来 / 正在重启」——后者要自动重连，
+ * 不能只弹一个 toast 就当没事发生。
+ */
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+/** 后端不可用的判定：网络层直接失败，或代理/网关回了 5xx。 */
+export function isOfflineError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 0 || error.status >= 502)
+}
+
+/** 把错误响应翻译成中文提示；Vite 代理在后端没起来时回的是 502 空 body。 */
+async function errorMessage(res: Response, action = '请求'): Promise<string> {
+  let message =
+    res.status >= 502
+      ? `后端未就绪（${res.status}），可能正在重启`
+      : `${action}失败（${res.status}）`
+  try {
+    const body = await res.json()
+    if (body?.error) message = body.error
+  } catch {
+    /* 非 JSON 错误体（例如代理的 502 空响应） */
+  }
+  return message
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  })
+  let res: Response
+  try {
+    res = await fetch(`/api${path}`, {
+      headers: { 'Content-Type': 'application/json' },
+      ...init,
+    })
+  } catch {
+    // fetch 只在网络层失败时抛错：后端被停掉、正在重启，或端口不通。
+    throw new ApiError('后端未连接：无法访问 /api', 0)
+  }
   if (!res.ok) {
-    let message = `请求失败（${res.status}）`
-    try {
-      const body = await res.json()
-      if (body?.error) message = body.error
-    } catch {
-      /* ignore */
-    }
-    throw new Error(message)
+    throw new ApiError(await errorMessage(res), res.status)
   }
   if (res.status === 202 || res.status === 204) {
     return undefined as T
@@ -232,6 +267,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  /**
+   * 轻量探活。`instance` 是后端进程的启动标识：前后两次不同就说明后端重启过，
+   * 前端据此知道「总线里的回放不可信，必须整体重拉」。
+   */
+  health: () => request<{ ok: boolean; instance?: number }>('/health'),
   getConfig: () => request<AppConfig>('/config'),
   saveConfig: (config: { pm: AgentSettings; dev: AgentSettings }) =>
     request<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(config) }),
@@ -274,16 +314,14 @@ export const api = {
    * 这里要发裸二进制。
    */
   uploadChatImage: async (id: string, blob: Blob): Promise<UploadedImage> => {
-    const res = await fetch(`/api/tasks/${id}/chat/image`, { method: 'POST', body: blob })
+    let res: Response
+    try {
+      res = await fetch(`/api/tasks/${id}/chat/image`, { method: 'POST', body: blob })
+    } catch {
+      throw new ApiError('后端未连接：无法上传图片', 0)
+    }
     if (!res.ok) {
-      let message = `上传图片失败（${res.status}）`
-      try {
-        const body = await res.json()
-        if (body?.error) message = body.error
-      } catch {
-        /* ignore */
-      }
-      throw new Error(message)
+      throw new ApiError(await errorMessage(res, '上传图片'), res.status)
     }
     return (await res.json()) as UploadedImage
   },

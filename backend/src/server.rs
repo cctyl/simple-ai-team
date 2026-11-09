@@ -62,6 +62,8 @@ pub struct AppState {
     create_gate: tokio::sync::Mutex<()>,
     /// 客户端幂等键 → 已建任务 ID，短时间内重复提交直接复用。
     created: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// 本次进程启动的标识（毫秒时间戳）：`/health` 回给前端，用来识别「后端重启过」。
+    instance: u64,
 }
 
 /// PM 通过控制接口登记的意图：直接开发，或先整理文档等用户审核。
@@ -541,8 +543,10 @@ fn ensure_status(state: &TaskState, allowed: &[StageStatus]) -> Result<(), ApiEr
     }
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "ok": true }))
+async fn health(State(app): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    // `instance` 是本次进程启动的时间戳兼标识：前端心跳拿它比对，一旦变了就知道
+    // 后端重启过，断线期间的总线回放不可信，必须整体重拉数据。
+    Json(json!({ "ok": true, "instance": app.instance }))
 }
 
 async fn list_tasks(State(app): State<Arc<AppState>>) -> Result<Json<Vec<TaskDto>>, ApiError> {
@@ -1770,6 +1774,14 @@ async fn task_events(
     let task_id = id.clone();
 
     let stream = async_stream::stream! {
+        // 立刻发一帧注释，把响应头「顶」出去。
+        //
+        // 必要性：开发态前端走 Vite 的 /api 代理，http-proxy 会等后端真正吐出第一段
+        // body 才转发响应头。没有这帧的话，空闲会话要等 KeepAlive 的 15 秒注释才
+        // 看到响应头，浏览器 EventSource 的 onopen 也就跟着晚 15 秒——前端会把
+        // 「连上了」误判成「还在连」，重连逻辑和状态提示全部失真。
+        // 空注释 `:` 按 SSE 规范会被浏览器忽略，不影响事件解析。
+        yield Ok::<Event, Infallible>(Event::default().comment("open"));
         for event in recent {
             if let Ok(data) = Event::default().json_data(event) {
                 yield Ok::<Event, Infallible>(data);
@@ -2696,6 +2708,10 @@ pub async fn serve(
         control_url: format!("http://127.0.0.1:{port}"),
         create_gate: tokio::sync::Mutex::new(()),
         created: Mutex::new(HashMap::new()),
+        instance: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
     });
 
     let api = Router::new()
