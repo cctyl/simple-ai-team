@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 pub struct TimelineEvent {
     pub task_id: String,
     pub at: String,
-    /// stage / info / warn / error / action
+    /// stage / info / warn / error / action / chat / sync
     pub kind: String,
     pub agent: Option<String>,
     pub text: String,
@@ -227,6 +227,29 @@ impl Reporter {
         );
         self.emit("action", Some(agent), detail);
     }
+
+    /// 对话文件（`chat.jsonl`）刚被追加了一条消息。
+    ///
+    /// 只推事件总线，**不写 timeline.md**：聊天记录本身不是「行为流水」，
+    /// 混进去会让轨迹面板凭空多出一堆重复行。
+    ///
+    /// 存在的理由：`chat::append` 是纯文件写入，写完没有任何副作用。后台阶段
+    /// （交付汇报、检查报告、系统事件）追加消息时状态往往已经不再变化，前端
+    /// 既等不到状态迁移、也没有 `chatRunning` 可轮询，那条消息就会一直躺在
+    /// 磁盘上不显示，直到用户下次发消息才被顺带读出来。这里补的就是这条
+    /// 「写对话必广播」的通道。
+    pub fn chat_changed(&self) {
+        let (Some(bus), Some(task_id)) = (&self.bus, &self.task_id) else {
+            return;
+        };
+        bus.publish(TimelineEvent {
+            task_id: task_id.clone(),
+            at: Local::now().format("%H:%M:%S").to_string(),
+            kind: "sync".to_string(),
+            agent: None,
+            text: "对话已更新".to_string(),
+        });
+    }
 }
 
 /// 读取文件尾部若干行，用于展示时间线。
@@ -237,4 +260,48 @@ pub fn tail_lines(path: &Path, count: usize) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(count);
     lines[start..].iter().map(|line| line.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ai-team-timeline-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 回归：后台阶段（交付汇报）追加聊天记录后必须广播一条 `sync`，
+    /// 否则前端没有任何理由重读 chat.jsonl，消息会被压住直到用户下次发言。
+    ///
+    /// 同时钉住两个约束：`sync` 不写 timeline.md（否则轨迹面板凭空多一行），
+    /// 且没有总线时静默返回（doctor 等场景不该 panic）。
+    #[test]
+    fn chat_changed_broadcasts_sync_without_touching_timeline() {
+        let dir = temp_dir("sync");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let reporter = Reporter::with_bus(&dir, "task-1", bus.clone()).unwrap();
+
+        reporter.chat_changed();
+
+        let event = rx.try_recv().expect("必须收到一条事件");
+        assert_eq!(event.kind, "sync");
+        assert_eq!(event.task_id, "task-1");
+        assert!(event.agent.is_none(), "sync 不属于某个 agent");
+
+        let timeline = std::fs::read_to_string(dir.join("timeline.md")).unwrap();
+        assert!(
+            !timeline.contains("对话已更新"),
+            "sync 不该写进 timeline.md，实际内容：{timeline}"
+        );
+
+        // 没有总线（如 doctor 的 console-only reporter）时不能 panic。
+        Reporter::console_only().chat_changed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

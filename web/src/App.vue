@@ -507,6 +507,14 @@ function openStream(id: string) {
     if (linkState.value !== 'open') setLinkState('open')
     try {
       const event = JSON.parse(message.data) as ActivityEvent
+      // 对话同步信号：后台阶段（交付汇报、检查报告、压缩回执）追加了聊天记录。
+      // 这类写入往往不伴随状态迁移，前端也不会自己去轮询 chat.jsonl，所以必须
+      // 由这条信号驱动重读——否则消息会一直躺在磁盘上，等用户下次发消息才出现。
+      // 它不写 timeline.md，也不该占用轨迹面板的一行。
+      if (event.kind === 'sync') {
+        if (currentId.value === id) void loadChat(id)
+        return
+      }
       const key = eventKey(event)
       if (!eventKeys.has(key)) {
         eventKeys.add(key)
@@ -656,6 +664,9 @@ function scheduleRefresh() {
     void loadTask(id)
     // 轨迹也要重拉：收尾只推一条事件，列表不会自己长出来。
     void loadActivity(id)
+    // 对话同样要兜一次：不少系统事件是「写 chat.jsonl + 推 info」的组合，
+    // 状态没变时 loadTask 不会顺带刷新对话，少了这一下就会漏掉新消息。
+    void loadChat(id)
   }, 400)
 }
 
@@ -1053,12 +1064,16 @@ async function sendMessage(text: string, images: string[] = []) {
  * 回复已出现、或后端已不在回复聊天（失败/被暂停）都算结束。
  */
 async function finishChatIfDone(id: string) {
-  if (pendingTaskId.value !== id) return
+  // 没有待回复的消息时也要读一次对话：这条 `chat` 事件可能来自「你没发消息、
+  // 后台自己写了一轮」（例如交付汇报），此时 pendingTaskId 是空的，直接返回
+  // 就会把新消息整条丢掉。
   try {
-    const [list, task] = await Promise.all([api.chat(id), api.getTask(id)])
+    const list = await api.chat(id)
+    if (currentId.value === id) messages.value = list
+    if (pendingTaskId.value !== id) return
+    const task = await api.getTask(id)
     if (pendingTaskId.value !== id) return
     if (currentId.value === id) {
-      messages.value = list
       current.value = task
       const index = tasks.value.findIndex((item) => item.id === id)
       if (index >= 0) tasks.value[index] = task

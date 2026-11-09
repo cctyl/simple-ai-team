@@ -165,6 +165,21 @@ impl AppState {
         });
     }
 
+    /// 对话文件被追加了一条消息：只通知前端「重读聊天记录」。
+    ///
+    /// 与 `publish_chat_event` 的区别：那条表示「PM 这一轮回复结束」，前端会顺带
+    /// 收尾转圈；这条是纯粹的同步信号（控制接口写系统事件、压缩回执等旁路动作
+    /// 用），不参与任何流程判定，只让新消息当场显示出来。
+    fn publish_sync_event(&self, id: &str) {
+        self.bus.publish(TimelineEvent {
+            task_id: id.to_string(),
+            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            kind: "sync".to_string(),
+            agent: None,
+            text: "对话已更新".to_string(),
+        });
+    }
+
     /// 标记某个角色的压缩状态；两个角色都不在压时把整条记录删掉。
     fn set_compacting(&self, id: &str, dev: bool, on: bool) {
         let Ok(mut map) = self.compacting.lock() else {
@@ -1084,6 +1099,7 @@ async fn delete_task(
         &ws.chat_path(),
         &ChatMessage::new("event", "会话已从列表删除（文件仍保留在 .ai-team 下）"),
     );
+    app.publish_sync_event(&id);
     drop(guard);
     Ok(Json(task_dto(
         &state,
@@ -1752,6 +1768,9 @@ async fn compact_task(
         if let Ok(ws) = open_ws(&app_bg, &task_id) {
             if let Err(err) = chat::append(&ws.chat_path(), &ChatMessage::new("event", &text)) {
                 eprintln!("[压缩] 写入对话事件失败：{err:#}");
+            } else {
+                // 压缩期间状态不变（一直是 chatting / delivered），不推这条前端读不到那行。
+                app_bg.publish_sync_event(&task_id);
             }
         }
         // 结果写进时间线：压缩期间切走或刷新页面，回来还能在轨迹里看到结论。
@@ -2392,6 +2411,7 @@ async fn control_exec_start(
             ),
         ),
     );
+    app.publish_sync_event(&id);
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
@@ -2433,6 +2453,7 @@ async fn control_exec_stop(
             &ws.chat_path(),
             &ChatMessage::new("event", &format!("后台进程已停止：{}", stopped.join("、"))),
         );
+        app.publish_sync_event(&id);
     }
     Ok((
         StatusCode::ACCEPTED,

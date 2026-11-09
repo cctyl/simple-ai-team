@@ -187,21 +187,27 @@ impl Runner {
         Ok(())
     }
 
+    /// 写一条对话并广播「对话已更新」。
+    ///
+    /// 所有落 `chat.jsonl` 的路径都必须走这里：漏掉广播的话，后台阶段写进去的
+    /// 消息在界面上不会自己出现，要等用户下次发消息才被顺带读出来。
+    /// 写失败只告警，不阻断主流程（对话记录不是调度依据）。
+    fn append_chat(&mut self, message: ChatMessage) {
+        if let Err(err) = chat::append(&self.ws.chat_path(), &message) {
+            self.reporter.warn(&format!("写入聊天记录失败：{err}"));
+            return;
+        }
+        self.reporter.chat_changed();
+    }
+
     /// 写入一条应用事件。失败只告警，不阻断主流程。
     fn append_event(&mut self, text: &str) {
-        if let Err(err) = chat::append(&self.ws.chat_path(), &ChatMessage::new("event", text)) {
-            self.reporter
-                .warn(&format!("写入系统事件到聊天记录失败：{err}"));
-        }
+        self.append_chat(ChatMessage::new("event", text));
     }
 
     /// 带可点击文件的事件：前端把 `files` 渲染成文件名按钮。
     fn append_event_with_files(&mut self, text: &str, files: Vec<String>) {
-        let message = ChatMessage::with_files("event", text, files);
-        if let Err(err) = chat::append(&self.ws.chat_path(), &message) {
-            self.reporter
-                .warn(&format!("写入系统事件到聊天记录失败：{err}"));
-        }
+        self.append_chat(ChatMessage::with_files("event", text, files));
     }
 
     fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
@@ -393,6 +399,8 @@ impl Runner {
                 &path,
                 &ChatMessage::with_images("user", message, images.to_vec()),
             )?;
+            // 用户消息也要广播：前端发完消息会立刻读一次，但那次可能赶在落盘之前。
+            self.reporter.chat_changed();
             if self.state.title.trim() == crate::state::DEFAULT_TITLE {
                 // 首条消息可能是纯图片：`first_user_text` 跳过空正文，此时用备用标题。
                 let first = chat::first_user_text(&path).unwrap_or_else(|| message.to_string());
@@ -501,6 +509,7 @@ impl Runner {
             bail!("PM 没有返回内容");
         }
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
+        self.reporter.chat_changed();
 
         // 只读聊天不写 state.json：后台任务可能正在改它，避免旧快照覆盖新状态。
         if !readonly {
@@ -1182,12 +1191,7 @@ impl Runner {
             .as_deref()
             .filter(|text| !text.trim().is_empty())
         {
-            if let Err(err) =
-                chat::append(&self.ws.chat_path(), &ChatMessage::new("report", report))
-            {
-                self.reporter
-                    .warn(&format!("写入完整审查报告到聊天记录失败：{err}"));
-            }
+            self.append_chat(ChatMessage::new("report", report));
         }
 
         Ok(Some((round, verdict)))
@@ -1495,7 +1499,7 @@ impl Runner {
         }
         let reply = result.final_text.trim();
         if !reply.is_empty() {
-            chat::append(&self.ws.chat_path(), &ChatMessage::new("pm", reply))?;
+            self.append_chat(ChatMessage::new("pm", reply));
         }
         Ok(())
     }

@@ -127,7 +127,8 @@ export interface UploadedImage {
 export interface ActivityEvent {
   taskId: string
   at: string
-  kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat'
+  /** `sync` 是「对话文件有新消息，重读一次」的纯同步信号，不进轨迹面板。 */
+  kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat' | 'sync'
   agent?: string | null
   text: string
 }
