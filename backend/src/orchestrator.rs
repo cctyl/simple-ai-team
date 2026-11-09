@@ -210,6 +210,42 @@ impl Runner {
         self.append_chat(ChatMessage::with_files("event", text, files));
     }
 
+    /// 三份文档的内容快照，用来判断 PM 有没有在聊天里改动它们。
+    ///
+    /// 比 mtime 可靠：同一秒内连续两次写入在部分文件系统上时间戳相同，
+    /// 而文档总共才几十 KB，直接比内容没有性能负担。
+    fn docs_fingerprint(&self) -> Vec<Vec<u8>> {
+        [
+            self.ws.requirement_doc(),
+            self.ws.acceptance_doc(),
+            self.ws.handoff_doc(),
+        ]
+        .into_iter()
+        .map(|path| std::fs::read(path).unwrap_or_default())
+        .collect()
+    }
+
+    /// 文档齐备后以 PM 口吻汇报，并把三份文档挂成可点击附件。
+    ///
+    /// `files` 只能由框架拼：模型输出里没有对应字段（`protocol.rs` 不解析文件清单，
+    /// 控制接口的请求体也没有 `files`），PM 在正文里写路径只会渲染成一段 Markdown
+    /// 文本，变不成按钮。附件目录取自 `docs_relative()`，与 `validate_docs()`
+    /// 校验的是同一个位置，老会话的 `docs/iterations/REQ-00x/` 也能自动对上。
+    ///
+    /// `summary` 为 PM 自己的收尾说明（可为空）：聊天改文档时 PM 的回答已经单独
+    /// 发过一条，这里再贴一遍会重复。
+    fn announce_docs(&mut self, note: &str, summary: &str) {
+        let files = doc_attachment_list(&self.ws.docs_relative());
+        let mut text = note.trim().to_string();
+        let summary = summary.trim();
+        if !summary.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(summary);
+        }
+        text.push_str("\n\n点下面的文件名可以直接预览；要改哪里告诉我，没问题就说「可以开发了」。");
+        self.append_chat(ChatMessage::with_files("pm", &text, files));
+    }
+
     fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
         self.reporter.error(&reason);
@@ -393,6 +429,15 @@ impl Runner {
             bail!("当前任务正在执行，暂不能聊天");
         }
 
+        // 聊天前后比对文档内容：PM 被允许在讨论阶段自己改 `docs/` 下的文件
+        // （改文案、补边界条件），改完必须再挂一次附件，否则用户不知道改了什么、
+        // 也没地方点开看。只读聊天不写文件，不用取快照。
+        let docs_before = if readonly {
+            None
+        } else {
+            Some(self.docs_fingerprint())
+        };
+
         let path = self.ws.chat_path();
         if append_user {
             chat::append(
@@ -516,6 +561,33 @@ impl Runner {
             self.state.updated_at = timestamp();
             self.save()?;
         }
+
+        // 文档被改过就再挂一次附件。PM 的说明已经在上面那条回复里说过了，
+        // 这里只用一句话点明「当前版本」，不重复正文。
+        if let Some(before) = docs_before
+            && before != self.docs_fingerprint()
+        {
+            let validation = self.ws.validate_docs();
+            if validation.ok {
+                self.state.artifacts.requirement_doc =
+                    Some(self.ws.requirement_doc().display().to_string());
+                self.state.artifacts.acceptance_doc =
+                    Some(self.ws.acceptance_doc().display().to_string());
+                self.state.artifacts.handoff_doc =
+                    Some(self.ws.handoff_doc().display().to_string());
+                self.save()?;
+                self.reporter.info("PM 已通过聊天更新文档");
+                self.announce_docs("文档已按刚才的讨论更新。", "");
+            } else {
+                // 改坏了不阻断聊天：正文已经发出去了，这里只提示用户别急着开发。
+                let reason = validation.describe();
+                self.reporter
+                    .warn(&format!("PM 更新了文档，但校验未通过：{reason}"));
+                self.append_event(&format!(
+                    "文档已修改，但校验未通过：{reason}。先别急着开发，让 PM 补完再继续。"
+                ));
+            }
+        }
         Ok(reply)
     }
 
@@ -583,6 +655,11 @@ impl Runner {
                     Some(self.ws.handoff_doc().display().to_string());
                 self.state.end_job();
                 self.save()?;
+                // 把 PM 的收尾说明（「三份文档已写入 docs/…」）连同三份附件
+                // 一起给用户：只靠 finish_plan 那条裸事件，用户既看不到按钮，
+                // 也不知道文档落在哪。
+                let summary = docs_summary(&result.final_text);
+                self.announce_docs("三份文档已经写好了。", &summary);
                 return Ok(());
             }
 
@@ -1547,6 +1624,26 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
     }
 }
 
+/// 三份文档在会话目录里的相对路径，供 `ChatMessage.files` 使用。
+///
+/// `dir` 必须来自 `TaskWorkspace::docs_relative()`：它会自动选中老会话的
+/// `docs/iterations/REQ-00x/`，写死 `docs` 会让那批会话的按钮指到空目录。
+fn doc_attachment_list(dir: &str) -> Vec<String> {
+    ["REQUIREMENT.md", "ACCEPTANCE.md", "HANDOFF.md"]
+        .into_iter()
+        .map(|name| format!("{dir}/{name}"))
+        .collect()
+}
+
+/// 去掉 PM 收尾文本里的 `DOCS: DONE` 标记，用于贴进聊天记录。
+///
+/// 这个标记是写给调度器看的（`pm_docs.md` 要求最后一行单独输出），
+/// 留在给用户看的正文里只会造成困惑。清完为空时返回空串，
+/// 由调用方决定用哪句兜底文案。
+fn docs_summary(text: &str) -> String {
+    text.replace("DOCS: DONE", "").trim().to_string()
+}
+
 /// 长跑进程规则：PM 与开发共用一份措辞，避免两边说法漂移。
 /// `{{EXEC_BASE}}` 是完整的托管接口地址（含任务 ID）。
 const BACKGROUND_RULE: &str = r#"**判定标准只有一条：本轮结束之后，它还要不要继续活着。**
@@ -1723,5 +1820,78 @@ mod tests {
         assert!(!rule.contains("原型已生成，请审核"));
         assert!(!rule.contains("文档已生成，请审核"));
         assert!(!rule.contains("可以说「已交给开发」"));
+    }
+
+    /// 文档附件：三份、相对会话目录、指向 `docs_relative()` 选中的目录。
+    ///
+    /// 这条锁的是「文档写完必须给出可点按钮」这个契约——`announce_docs`
+    /// 曾经在 7ae6b0c 重构时被整个删掉，用户侧表现为按钮凭空消失，
+    /// 而当时没有任何测试会失败。
+    #[test]
+    fn doc_attachments_cover_three_docs_under_docs_dir() {
+        let files = doc_attachment_list("docs");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0], "docs/REQUIREMENT.md");
+        assert_eq!(files[1], "docs/ACCEPTANCE.md");
+        assert_eq!(files[2], "docs/HANDOFF.md");
+
+        // 老会话的迭代目录也要跟着走，不能写死 docs/。
+        let legacy = doc_attachment_list("docs/iterations/REQ-002");
+        assert_eq!(legacy[0], "docs/iterations/REQ-002/REQUIREMENT.md");
+        assert!(legacy.iter().all(|path| path.ends_with(".md")));
+        assert!(legacy.iter().all(|path| !path.contains("{{")));
+    }
+
+    /// 贴给用户看的收尾文本不该带 `DOCS: DONE` 这种调度器标记。
+    #[test]
+    fn docs_summary_strips_marker_and_trims() {
+        let summary = docs_summary("三份文档已写入 `docs/`：\n- REQUIREMENT.md\n\nDOCS: DONE\n");
+        assert!(summary.contains("REQUIREMENT.md"));
+        assert!(!summary.contains("DOCS: DONE"));
+        assert!(!summary.ends_with('\n'));
+        assert_eq!(docs_summary("DOCS: DONE"), "");
+        assert_eq!(docs_summary(""), "");
+    }
+
+    /// 端到端：`announce_docs` 必须真的把三份附件写进 `chat.jsonl`，
+    /// 而不是只写一句纯文本——这正是 7ae6b0c 之后用户看到的症状。
+    #[test]
+    fn announce_docs_writes_clickable_attachments() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-team-announce-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ws = TaskWorkspace::create_in(&base, 1, Some("ws-1"), Some("测试会话")).unwrap();
+        // 文档目录与三份文件都要真实存在，否则按钮会指向空路径。
+        std::fs::create_dir_all(ws.docs_dir()).unwrap();
+        for path in [ws.requirement_doc(), ws.acceptance_doc(), ws.handoff_doc()] {
+            std::fs::write(&path, "# 标题\n\n正文占位，长度足够通过非空校验。\n").unwrap();
+        }
+
+        let cfg = LoadedConfig {
+            config: crate::config::Config::default(),
+            path: base.join("config.json"),
+            base_dir: base.clone(),
+            existed: false,
+            store: crate::store::SettingsStore::new(base.join("ai-team.db")),
+        };
+        let mut runner = Runner::start_session(&cfg, ws.clone(), "测试会话", None, "").unwrap();
+        runner.announce_docs("三份文档已经写好了。", "已写入 docs/。");
+
+        let messages = chat::load(&ws.chat_path());
+        let with_files = messages
+            .iter()
+            .find(|msg| !msg.files.is_empty())
+            .expect("必须有一条带附件的消息，否则前端没有按钮可渲染");
+        assert_eq!(with_files.role, "pm", "附件挂在 PM 气泡上");
+        assert_eq!(with_files.files, doc_attachment_list("docs"));
+        assert!(with_files.text.contains("三份文档已经写好了"));
+        assert!(with_files.text.contains("已写入 docs/"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
