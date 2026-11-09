@@ -47,15 +47,39 @@ const creating = ref(false)
 /** 正在哪个工作区下建会话（按钮文案用）。 */
 const creatingIn = ref<string | null>(null)
 const showPicker = ref(false)
-const sending = ref(false)
-const pendingMessage = ref('')
-/** 「发送中」属于哪个会话：切走再切回时不能把气泡算到别的会话头上。 */
-const pendingTaskId = ref('')
+/**
+ * 正在等 PM 回复的会话：`taskId → 乐观气泡正文`。
+ *
+ * 必须按会话分账，不能用一个全局布尔：每个会话的 PM 是各自独立的子进程，
+ * A 会话在等回复完全不该拦住 B 会话发消息。之前用「全局 sending + 属于谁」，
+ * 结果是别的会话在等回复时本会话按回车只会被塞进排队，界面上看起来像是
+ * 模型被占用，实际跟模型毫无关系。
+ */
+const inFlight = ref<Record<string, string>>({})
+
+/** 这个会话是不是正在等 PM 回复。 */
+function isSending(id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(inFlight.value, id)
+}
+
+/** 标记「该会话已发出、正在等回复」，顺带记下乐观气泡的正文。 */
+function markSending(id: string, text: string) {
+  inFlight.value = { ...inFlight.value, [id]: text }
+}
+
+/** 只清掉这个会话的等待态，别的会话不受影响。 */
+function clearSending(id: string) {
+  if (!isSending(id)) return
+  const next = { ...inFlight.value }
+  delete next[id]
+  inFlight.value = next
+}
+
 /** 当前会话是否正在等 PM 回复（乐观气泡只属于发起它的那个会话）。 */
-const sendingHere = computed(
-  () => sending.value && Boolean(currentId.value) && pendingTaskId.value === currentId.value,
+const sendingHere = computed(() => (currentId.value ? isSending(currentId.value) : false))
+const pendingForCurrent = computed(() =>
+  currentId.value ? (inFlight.value[currentId.value] ?? '') : '',
 )
-const pendingForCurrent = computed(() => (sendingHere.value ? pendingMessage.value : ''))
 const toast = ref('')
 const showPanel = ref(true)
 const showSettings = ref(false)
@@ -625,7 +649,7 @@ async function probeBackend() {
     if (currentId.value) void recoverAfterReconnect()
     else await recoverSessionList()
   }
-  if (pendingTaskId.value) void finishChatIfDone(pendingTaskId.value)
+  for (const id of Object.keys(inFlight.value)) void finishChatIfDone(id)
 }
 
 /**
@@ -673,8 +697,8 @@ function scheduleRefresh() {
 function startPolling() {
   window.clearInterval(pollTimer)
   pollTimer = window.setInterval(() => {
-    // 后台聊天轮询兜底（SSE 断开/丢事件时也能收尾）。
-    if (pendingTaskId.value) void finishChatIfDone(pendingTaskId.value)
+    // 后台聊天轮询兜底（SSE 断开/丢事件时也能收尾）：同时等回复的会话可能不止一个。
+    for (const id of Object.keys(inFlight.value)) void finishChatIfDone(id)
     if (currentId.value && current.value?.busy) void loadTask(currentId.value)
   }, 2500)
 }
@@ -891,11 +915,8 @@ async function selectTask(id: string) {
   openStream(id)
   startPolling()
   // 刷新页面后恢复：PM 还在后台回复这条聊天，继续显示「PM 正在思考」。
-  if ((current.value as Task | null)?.chatRunning) {
-    pendingTaskId.value = id
-    pendingMessage.value = ''
-    sending.value = true
-  }
+  // 只恢复这一个会话——别的会话有没有在等回复，等切过去时按各自的 chatRunning 判断。
+  if ((current.value as Task | null)?.chatRunning) markSending(id, '')
   if ((current.value as Task | null)?.status === 'chatting') tab.value = 'tele'
 }
 
@@ -1043,7 +1064,10 @@ function onAgentsSaved(task: Task) {
   )
 }
 
-/** 执行中发的消息先排队，当前这条回复结束后按顺序自动发出。 */
+/**
+ * 本会话自己还在等上一条回复时发的消息：排进队列，等这条回复结束后按顺序发出。
+ * 排队只针对同一个会话——别处正在等回复不该挡住这里。
+ */
 const chatQueue = ref<{ taskId: string; text: string; images: string[] }[]>([])
 const queuedForCurrent = computed(
   () => chatQueue.value.filter((item) => item.taskId === currentId.value).length,
@@ -1052,7 +1076,8 @@ const queuedForCurrent = computed(
 async function sendMessage(text: string, images: string[] = []) {
   if (!currentId.value) return
   const id = currentId.value
-  if (sending.value) {
+  // 只有「这个会话自己」还在等上一条回复时才排队：别的会话在跑与这里无关。
+  if (isSending(id)) {
     chatQueue.value.push({ taskId: id, text, images })
     return
   }
@@ -1060,19 +1085,28 @@ async function sendMessage(text: string, images: string[] = []) {
 }
 
 /**
+ * 正在收尾的会话：SSE 事件、轮询、心跳探活三条路径都会调 `finishChatIfDone`，
+ * 同一个会话可能同时在途多份。收尾逻辑有两次 `await`，不加这道闸两组请求会
+ * 双双通过检查、各自清一次、各自发一条队首消息，把队列发重。
+ */
+const finishingChats = new Set<string>()
+
+/**
  * 后台聊天收尾：PM 的回复由后端落盘，这里轮询/SSE 任一到达后结束「PM 正在思考」。
  * 回复已出现、或后端已不在回复聊天（失败/被暂停）都算结束。
  */
 async function finishChatIfDone(id: string) {
-  // 没有待回复的消息时也要读一次对话：这条 `chat` 事件可能来自「你没发消息、
-  // 后台自己写了一轮」（例如交付汇报），此时 pendingTaskId 是空的，直接返回
-  // 就会把新消息整条丢掉。
+  if (finishingChats.has(id)) return
+  finishingChats.add(id)
   try {
+    // 没有待回复的消息时也要读一次对话：这条 `chat` 事件可能来自「你没发消息、
+    // 后台自己写了一轮」（例如交付汇报），此时没有 in-flight 记录，直接返回
+    // 就会把新消息整条丢掉。
     const list = await api.chat(id)
     if (currentId.value === id) messages.value = list
-    if (pendingTaskId.value !== id) return
+    if (!isSending(id)) return
     const task = await api.getTask(id)
-    if (pendingTaskId.value !== id) return
+    if (!isSending(id)) return
     if (currentId.value === id) {
       current.value = task
       const index = tasks.value.findIndex((item) => item.id === id)
@@ -1080,23 +1114,37 @@ async function finishChatIfDone(id: string) {
     }
     const last = [...list].reverse().find((message) => message.role === 'user' || message.role === 'pm')
     if (last?.role === 'pm' || !task.chatRunning) {
-      pendingMessage.value = ''
-      pendingTaskId.value = ''
-      sending.value = false
-      const next = chatQueue.value.shift()
-      if (next) void dispatchChat(next.taskId, next.text, next.images)
+      clearSending(id)
+      dispatchNextQueued(id)
     }
   } catch {
     /* 网络抖动留给下一轮轮询 */
+  } finally {
+    finishingChats.delete(id)
   }
 }
 
+/**
+ * 一条回复收尾了，挑下一条能发的排队消息。
+ *
+ * 优先发刚空闲下来的这个会话自己的消息（用户是在这里连发了几条，自然该按序回来），
+ * 再退而取任意「当前没有回复在途」的会话——别的会话是否在等回复，与本会话无关。
+ */
+function dispatchNextQueued(preferredId?: string) {
+  const usable = (item: { taskId: string }) => !isSending(item.taskId)
+  let index = preferredId
+    ? chatQueue.value.findIndex((item) => item.taskId === preferredId && usable(item))
+    : -1
+  if (index < 0) index = chatQueue.value.findIndex(usable)
+  if (index < 0) return
+  const [next] = chatQueue.value.splice(index, 1)
+  if (next) void dispatchChat(next.taskId, next.text, next.images)
+}
+
 async function dispatchChat(id: string, text: string, images: string[] = []) {
-  sending.value = true
-  pendingTaskId.value = id
   // 乐观气泡只画正文；图片是真实落盘的文件，等聊天记录回来再一起渲染，
   // 省得为「发送中的缩略图」再复制一份状态。
-  pendingMessage.value = text
+  markSending(id, text)
   try {
     await api.sendChat(id, text, images)
     // 请求立即返回，PM 在后台回复；先把用户消息刷出来，结果由 finishChatIfDone 收尾。
@@ -1106,28 +1154,25 @@ async function dispatchChat(id: string, text: string, images: string[] = []) {
     }
   } catch (error) {
     notifyError(error)
-    pendingMessage.value = ''
-    pendingTaskId.value = ''
-    sending.value = false
+    clearSending(id)
+    // 发失败了：后面排着的消息不能跟着一起卡死，接着往下走（队列有限，不会无限重试）。
+    dispatchNextQueued()
     if (currentId.value === id) await loadChat(id)
   }
 }
 
 async function retryLastChat() {
-  if (!currentId.value || sending.value) return
+  if (!currentId.value) return
   const id = currentId.value
-  sending.value = true
-  pendingTaskId.value = id
+  if (isSending(id)) return
   // 重试的是已经在列表里的那条消息，不能再叠一个乐观气泡。
-  pendingMessage.value = ''
+  markSending(id, '')
   try {
     await api.retryChat(id)
     await loadTask(id)
   } catch (error) {
     notifyError(error)
-    pendingMessage.value = ''
-    pendingTaskId.value = ''
-    sending.value = false
+    clearSending(id)
     if (currentId.value) await loadChat(currentId.value)
   }
 }
@@ -1172,8 +1217,7 @@ async function resumeTask() {
   const chatResume = pausedFrom === 'chatting' || pausedFrom === 'delivered'
   if (chatResume) {
     // 聊天继续也在后台跑，挂起 pending 交给 finishChatIfDone 收尾。
-    sending.value = true
-    pendingTaskId.value = id
+    markSending(id, '')
   }
   try {
     await api.resumeTask(id)
@@ -1182,11 +1226,7 @@ async function resumeTask() {
     await loadChat(id)
   } catch (error) {
     notifyError(error)
-    if (chatResume) {
-      pendingMessage.value = ''
-      pendingTaskId.value = ''
-      sending.value = false
-    }
+    if (chatResume) clearSending(id)
     if (currentId.value) await loadChat(currentId.value)
   }
 }
