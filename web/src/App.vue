@@ -479,7 +479,7 @@ function shouldReconnect(): boolean {
  * 重连成功后补齐「断线期间漏掉的一切」。
  *
  * 只靠 SSE 的回放不够：那 300 条是进程内总线，后端重启后总线是空的，
- * 而断线期间发生的状态迁移（例如重启把 busy 转成 paused）只会写进 state.json。
+ * 而断线期间发生的状态迁移（例如重启把执行中转回讨论态）只会写进 state.json。
  * 所以恢复时必须整体重拉列表 + 当前会话 + 对话 + 轨迹。
  */
 async function recoverAfterReconnect() {
@@ -948,7 +948,7 @@ async function deleteTask(id: string) {
   const task = tasks.value.find((item) => item.id === id)
   if (!task) return
   if (task.busy) {
-    notify('会话正在执行，先暂停再删除')
+    notify('会话正在执行，先停止再删除')
     return
   }
   const ok = window.confirm(
@@ -985,7 +985,7 @@ async function removeWorkspace(id: string) {
   const groupTasks = tasks.value.filter((task) => task.workspaceId === id)
   const running = groupTasks.find((task) => task.busy)
   if (running) {
-    notify(`会话「${running.title}」正在执行，先暂停再移除工作区`)
+    notify(`会话「${running.title}」正在执行，先停止再移除工作区`)
     return
   }
   const ok = window.confirm(
@@ -1093,7 +1093,7 @@ const finishingChats = new Set<string>()
 
 /**
  * 后台聊天收尾：PM 的回复由后端落盘，这里轮询/SSE 任一到达后结束「PM 正在思考」。
- * 回复已出现、或后端已不在回复聊天（失败/被暂停）都算结束。
+ * 回复已出现、或后端已不在回复聊天（失败/被停止）都算结束。
  */
 async function finishChatIfDone(id: string) {
   if (finishingChats.has(id)) return
@@ -1179,9 +1179,7 @@ async function retryLastChat() {
 
 /** 项目说明书：让 PM 通读项目目录并在项目根写 AGENTS.md。 */
 const generatingContext = ref(false)
-const contextDisabled = computed(
-  () => Boolean(current.value?.busy) || current.value?.status === 'paused',
-)
+const contextDisabled = computed(() => Boolean(current.value?.busy))
 
 async function generateContext() {
   if (!currentId.value || generatingContext.value) return
@@ -1197,37 +1195,24 @@ async function generateContext() {
   }
 }
 
-async function pauseTask() {
+/**
+ * 按角色停止。新语义没有「暂停」：停止即回空闲，想继续就重新派单或在聊天里说。
+ * - `stopPm`：聊天框旁 / 遥测面板 PM 行的停止键 → 停 PM 正在回复的这一轮，
+ *   或 PM 侧长任务（写文档/画原型/检查/说明书）；后端按实际在跑的路由；
+ * - `stopDev`：遥测面板开发者卡片上的停止键 → 停开发长任务。
+ */
+async function stopTask(target: 'pm' | 'dev') {
   if (!currentId.value) return
   try {
-    await api.pauseTask(currentId.value)
-    notify('已请求暂停，执行中的 agent 会安全终止')
+    await api.stopTask(currentId.value, target)
+    notify(
+      target === 'dev'
+        ? '已请求停止开发，进程会安全终止'
+        : '已请求停止 PM，当前这一轮会安全终止',
+    )
     await loadTask(currentId.value)
   } catch (error) {
     notifyError(error)
-  }
-}
-
-async function resumeTask() {
-  if (!currentId.value) return
-  const id = currentId.value
-  // 后端把「讨论/交付阶段的暂停」当聊天继续处理（`StageStatus::resume_by_chat`），
-  // 返回的是 202 + 后台回复，不是同步重跑阶段，前端要按聊天挂 pending。
-  const pausedFrom = current.value?.pausedFrom ?? ''
-  const chatResume = pausedFrom === 'chatting' || pausedFrom === 'delivered'
-  if (chatResume) {
-    // 聊天继续也在后台跑，挂起 pending 交给 finishChatIfDone 收尾。
-    markSending(id, '')
-  }
-  try {
-    await api.resumeTask(id)
-    notify('已从暂停阶段继续')
-    await loadTask(id)
-    await loadChat(id)
-  } catch (error) {
-    notifyError(error)
-    if (chatResume) clearSending(id)
-    if (currentId.value) await loadChat(currentId.value)
   }
 }
 
@@ -1403,8 +1388,7 @@ onUnmounted(() => {
         @open-file="openFile"
         @open-image="openChatImage"
         @retry="retryLastChat"
-        @pause="pauseTask"
-        @resume="resumeTask"
+        @stop="stopTask('pm')"
         @compact="compactSession"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"
@@ -1441,6 +1425,7 @@ onUnmounted(() => {
       @open-code="openCodeFile"
       @open-diff="openDiff"
       @open-dir="openArtifactDir"
+      @stop-agent="stopTask($event)"
     />
 
     <FilePreviewModal

@@ -7,7 +7,6 @@ export type Status =
   | 'reviewing'
   | 'devFixing'
   | 'delivered'
-  | 'paused'
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
@@ -92,7 +91,6 @@ export interface Task {
   hidden: boolean
   /** 正在执行的长任务；空闲时为 null。 */
   job?: JobInfo | null
-  pausedFrom?: Status | null
   createdAt: string
   updatedAt: string
   lastError?: string | null
@@ -376,10 +374,15 @@ export const api = {
       lines: Array<{ op: 'add' | 'del' | 'ctx'; text: string }>
       truncated: boolean
     }>(`/tasks/${id}/git/diff?path=${encodeURIComponent(path)}`),
-  pauseTask: (id: string, reason?: string) =>
-    request<void>(`/tasks/${id}/pause`, {
+  /**
+   * 按角色停止：`target: 'pm'` 停 PM 名下正在跑的事（聊天回复，或写文档/
+   * 画原型/检查/说明书这类 PM 侧长任务；聊天框旁与遥测面板 PM 行共用），
+   * `target: 'dev'` 停开发长任务（遥测面板开发者卡片上的停止键）。
+   * 没有「暂停档」：停止即回空闲。
+   */
+  stopTask: (id: string, target: 'pm' | 'dev') =>
+    request<void>(`/tasks/${id}/stop`, {
       method: 'POST',
-      body: JSON.stringify({ reason: reason ?? null }),
+      body: JSON.stringify({ target }),
     }),
-  resumeTask: (id: string) => request<void>(`/tasks/${id}/resume`, { method: 'POST' }),
 }

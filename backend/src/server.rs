@@ -25,7 +25,10 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tower_http::{
@@ -48,10 +51,14 @@ pub struct AppState {
     /// 压缩是旁路操作，不改变状态机，所以 `status` 体现不出来；但界面必须能恢复
     /// 「压缩中」——切到别的会话再切回来、或者刷新页面，都不能装作没事发生。
     compacting: Mutex<HashMap<String, CompactFlags>>,
-    /// 后台长任务的取消通道：唯一允许被暂停的对象。
-    jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// 后台长任务的取消通道。值是「谁触发的停止」（"user"/"pm"），
+    /// 沿通道送到 agent 收尾层做归因，不再把所有停止都记成「用户手动暂停」。
+    /// 同时带一个单调递增的注册序号：换单时旧任务收尾不能误删新注册的任务句柄。
+    jobs: Mutex<HashMap<String, JobHandle>>,
     /// 正在回复的聊天的取消通道；不能覆盖 jobs，否则会误杀开发。
-    chats: Mutex<HashMap<String, watch::Sender<bool>>>,
+    chats: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    /// 任务句柄的注册序号，每次 register_job 递增。
+    job_seq: AtomicU64,
     /// PM 通过控制接口登记的意图，等聊天请求收尾后再执行。
     intents: Mutex<HashMap<String, Intent>>,
     /// 每个任务一把 PM 串行锁：同一个 PM 会话不允许两个进程同时跑。
@@ -64,6 +71,42 @@ pub struct AppState {
     created: Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// 本次进程启动的标识（毫秒时间戳）：`/health` 回给前端，用来识别「后端重启过」。
     instance: u64,
+}
+
+/// 一个后台长任务的取消句柄：信号通道 + 注册序号。
+///
+/// 序号用于 `clear_job` 的按代清理：换单时旧 runner 收尾时若发现表里已经
+/// 是新一轮注册，就不删——否则会把刚启动的新任务的可停止能力抹掉。
+struct JobHandle {
+    tx: watch::Sender<Option<String>>,
+    seq: u64,
+    /// 谁在跑这个长任务（"pm" / "dev"）：停止信号按角色路由时用它区分，
+    /// 不必去读 state.json（register_job 早于 begin_job 落盘，读盘会漏）。
+    agent: String,
+}
+
+/// 停止来源。随取消通道送到 agent 收尾层，保证事件归因不失真。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopSource {
+    User,
+    Pm,
+}
+
+impl StopSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            StopSource::User => "user",
+            StopSource::Pm => "pm",
+        }
+    }
+
+    fn from_str(raw: &str) -> Self {
+        if raw == "pm" {
+            StopSource::Pm
+        } else {
+            StopSource::User
+        }
+    }
 }
 
 /// PM 通过控制接口登记的意图：直接开发，或先整理文档等用户审核。
@@ -118,23 +161,33 @@ impl AppState {
         *self.cfg.write().expect("配置写入锁不应中毒") = loaded;
     }
 
-    /// 注册后台长任务的取消通道。这是唯一可被 `/pause` 停掉的对象。
-    fn register_job(&self, id: &str) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
-        self.jobs
-            .lock()
-            .expect("任务信号锁不应中毒")
-            .insert(id.to_string(), tx);
-        rx
+    /// 注册后台长任务的取消通道。通道值是「谁触发的停止」，供 agent 收尾归因。
+    /// `agent` 标明谁在跑（"pm"/"dev"），停止信号按角色路由时用它区分。
+    fn register_job(&self, id: &str, agent: &str) -> (watch::Receiver<Option<String>>, u64) {
+        let (tx, rx) = watch::channel(None);
+        let seq = self.job_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.jobs.lock().expect("任务信号锁不应中毒").insert(
+            id.to_string(),
+            JobHandle {
+                tx,
+                seq,
+                agent: agent.to_string(),
+            },
+        );
+        (rx, seq)
     }
 
-    fn clear_job(&self, id: &str) {
-        self.jobs.lock().expect("任务信号锁不应中毒").remove(id);
+    /// 按注册序号清理：只删自己那一代，换单后旧任务收尾不会抹掉新任务句柄。
+    fn clear_job(&self, id: &str, seq: u64) {
+        let mut jobs = self.jobs.lock().expect("任务信号锁不应中毒");
+        if jobs.get(id).map(|handle| handle.seq) == Some(seq) {
+            jobs.remove(id);
+        }
     }
 
     /// 注册聊天回复的取消通道；与 jobs 分开，互不覆盖。
-    fn register_chat(&self, id: &str) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
+    fn register_chat(&self, id: &str) -> watch::Receiver<Option<String>> {
+        let (tx, rx) = watch::channel(None);
         self.chats
             .lock()
             .expect("聊天信号锁不应中毒")
@@ -152,6 +205,32 @@ impl AppState {
             .lock()
             .expect("聊天信号锁不应中毒")
             .contains_key(id)
+    }
+
+    /// 找到该会话里正在跑的、属于指定角色的后台长任务，返回注册序号。
+    fn job_seq_for(&self, id: &str, agent: &str) -> Option<u64> {
+        self.jobs
+            .lock()
+            .ok()?
+            .get(id)
+            .filter(|handle| handle.agent == agent)
+            .map(|handle| handle.seq)
+    }
+
+    /// 按角色停止后台长任务：只停属于该角色的那一个，把停止来源送进通道。
+    /// dev / pm 长任务都在 jobs 表里，靠 JobHandle.agent 区分。
+    fn signal_stop_job(&self, id: &str, source: StopSource, agent: &str) -> Option<u64> {
+        let mut jobs = self.jobs.lock().expect("任务信号锁不应中毒");
+        let (tx, seq) = match jobs.get(id) {
+            Some(handle) if handle.agent == agent => (handle.tx.clone(), handle.seq),
+            _ => return None,
+        };
+        // 从表里移除后再发信号：停止是一次性动作，且禁止旧 runner 收尾误删新句柄。
+        jobs.remove(id);
+        drop(jobs);
+        // tx.send 即使接收端已丢弃也无害（进程已结束），但保留返回值语义。
+        let _ = tx.send(Some(source.as_str().to_string()));
+        Some(seq)
     }
 
     /// 聊天收尾事件：前端据此刷新对话并结束「PM 正在思考」。
@@ -216,17 +295,63 @@ impl AppState {
         });
     }
 
-    /// 暂停：优先停后台长任务；没有长任务时才停正在回复的聊天。
-    fn signal_pause(&self, id: &str) -> bool {
-        if let Some(tx) = self.jobs.lock().expect("任务信号锁不应中毒").remove(id) {
-            if tx.send(true).is_ok() {
-                return true;
+    /// 按角色停止：`target` 指明停谁——
+    /// - `"dev"`：只停开发长任务（遥测面板的开发者停止键）；
+    /// - `"pm"`：PM 聊天回复 + PM 侧长任务（写文档/画原型/检查/说明书），
+    ///   两者都在「PM 名下」，用户按键时按当前实际在跑的那个停。
+    ///
+    /// 停止来源（user/pm）随信号送进取消通道，agent 收尾时按它写归因。
+    fn signal_stop_targeted(&self, id: &str, source: &str, target: &str) -> bool {
+        let source = StopSource::from_str(source);
+        match target {
+            "dev" => {
+                // 只停 dev 长任务；PM 长任务/聊天都不碰。
+                let Some(_seq) = self.signal_stop_job(id, source, "dev") else {
+                    return false;
+                };
+                self.publish_stop_event(id, source, "开发");
+                true
             }
+            "pm" => {
+                // PM 长任务在 jobs 表（agent=pm），聊天回复在 chats 表。
+                // 用户按键时两者可能只有一个在跑，优先停长任务，再停聊天。
+                if self.job_seq_for(id, "pm").is_some() {
+                    let Some(_seq) = self.signal_stop_job(id, source, "pm") else {
+                        return false;
+                    };
+                    self.publish_stop_event(id, source, "PM 的长任务");
+                    return true;
+                }
+                if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id) {
+                    let hit = tx.send(Some(source.as_str().to_string())).is_ok();
+                    if hit {
+                        self.publish_stop_event(id, source, "PM 这一轮回复");
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
         }
-        if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id) {
-            return tx.send(true).is_ok();
-        }
-        false
+    }
+
+    /// 停止的即时受理回执（只发总线、不落盘）。
+    ///
+    /// 「谁停了谁」的权威留痕由收尾层 `Runner::manual_stop` 按取消通道里的
+    /// 来源写进台账 / 对话 / 时间线；这里只给界面一条即时反馈，避免两条
+    /// 同因事件重复显示，也避免信号层把归因写死。
+    fn publish_stop_event(&self, id: &str, source: StopSource, target: &str) {
+        let by = match source {
+            StopSource::User => "用户",
+            StopSource::Pm => "PM",
+        };
+        self.bus.publish(TimelineEvent {
+            task_id: id.to_string(),
+            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            kind: "info".to_string(),
+            agent: None,
+            text: format!("已受理{by}的停止请求（{target}），进程正在安全终止"),
+        });
     }
 
     /// 是否有 agent 正在为这个会话执行。
@@ -254,7 +379,15 @@ impl AppState {
     }
 
     /// 登记 PM 的意图；重复登记以最新一次为准。
-    fn set_intent(&self, id: &str, kind: IntentKind, fresh: bool, goal: &str, reason: &str, new_session: bool) {
+    fn set_intent(
+        &self,
+        id: &str,
+        kind: IntentKind,
+        fresh: bool,
+        goal: &str,
+        reason: &str,
+        new_session: bool,
+    ) {
         if let Ok(mut intents) = self.intents.lock() {
             intents.insert(
                 id.to_string(),
@@ -388,7 +521,6 @@ struct TaskDto {
     hidden: bool,
     /// 当前正在执行的长任务（一行状态文案由它和 status 派生）。
     job: Option<JobDto>,
-    paused_from: Option<String>,
     created_at: String,
     updated_at: String,
     last_error: Option<String>,
@@ -452,12 +584,9 @@ fn agent_has_run(ws: &TaskWorkspace) -> bool {
     let Ok(entries) = std::fs::read_dir(ws.logs_dir()) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".prompt.md")
-    })
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".prompt.md"))
 }
 
 fn task_dto(
@@ -521,10 +650,6 @@ fn task_dto(
         work_dir: ws.code_display(),
         hidden: state.hidden,
         job: state.job.as_ref().map(job_dto),
-        paused_from: state
-            .paused_from()
-            .map(|status| status_key(status))
-            .filter(|_| state.status == StageStatus::Paused),
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         last_error: state.last_error.clone(),
@@ -545,17 +670,6 @@ fn open_ws(app: &AppState, id: &str) -> Result<TaskWorkspace, ApiError> {
 fn load_state(ws: &TaskWorkspace) -> Result<TaskState, ApiError> {
     TaskState::load(&ws.state_path())
         .map_err(|err| ApiError::internal(format!("读取状态失败：{err:#}")))
-}
-
-fn ensure_status(state: &TaskState, allowed: &[StageStatus]) -> Result<(), ApiError> {
-    if allowed.contains(&state.status) {
-        Ok(())
-    } else {
-        Err(ApiError::conflict(format!(
-            "当前状态「{}」不支持该操作",
-            state.status.label()
-        )))
-    }
 }
 
 async fn health(State(app): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -1082,7 +1196,7 @@ async fn delete_task(
     }
     if state.status.is_busy() || app.is_executing(&id) {
         return Err(ApiError::conflict(
-            "会话正在执行，请先暂停并等它停下来再删除",
+            "会话正在执行，请先停止并等它停下来再删除",
         ));
     }
     // 占锁做一次互斥检查，避免删到一半被别的操作拉起执行。
@@ -1390,16 +1504,10 @@ async fn read_task_asset(
 
 /// 这条聊天消息该不该走只读路径。
 ///
-/// - 执行中（`is_busy`）一律只读，由 PM 串行锁排队；
-/// - 暂停态看暂停前停在哪：讨论/交付阶段的暂停，用户再说一句本身就是「继续」，
-///   交给 `chat_inner` 把状态拨回去（否则界面一直停在「已暂停」，而 PM 却在干活）；
-/// - 被开发/检查/出文档打断的暂停是半截子活儿，只读回答，必须显式继续重跑。
-fn chat_is_readonly(status: StageStatus, paused_from: Option<StageStatus>) -> bool {
-    if status.is_busy() {
-        return true;
-    }
-    status == StageStatus::Paused
-        && !paused_from.is_some_and(|from| from.resume_by_chat())
+/// 新语义里没有 Paused 档：只有「有 agent 正在为这个会话执行」时才只读
+/// （由 PM 串行锁排队）。停止/失败之后任务直接回讨论态，聊天永远是可写的。
+fn chat_is_readonly(status: StageStatus) -> bool {
+    status.is_busy()
 }
 
 async fn send_chat(
@@ -1417,25 +1525,16 @@ async fn send_chat(
     }
     let state = load_state(&ws)?;
     // 任何阶段都允许发消息，但走哪条路不一样（见 `chat_is_readonly`）：
-    // 执行中只读排队；讨论/交付阶段的暂停，用户再说一句本身就是「继续」；
-    // 被开发/检查/出文档打断的暂停是半截子活儿，只读回答，必须显式继续重跑。
-    let paused_from = state
-        .paused_from()
-        .filter(|_| state.status == StageStatus::Paused);
-    let readonly = chat_is_readonly(state.status, paused_from);
+    // 有 agent 正在执行时只读排队；其余情况（含刚被停止）PM 直接接话。
+    let readonly = chat_is_readonly(state.status);
     let chat_guard = app
         .chat_locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
-    let task_guard = if readonly {
-        None
-    } else {
-        Some(
-            app.locks
-                .try_acquire(&id)
-                .ok_or_else(|| ApiError::conflict("当前任务正在执行，暂不能聊天"))?,
-        )
-    };
+    // 聊天不持有任务锁：dev 派单在 /control/dev 受理时立即启动，不等 PM 说完。
+    // 聊天 Runner 用「合并式保存」避免覆盖后台任务刚写入的状态（set_chat_mode）。
+    // 开发/PM 长任务在跑时走 readonly 只读聊天——用户正是靠它说「停下」让 PM
+    // 调 /stop，所以这里绝不能因为「有任务在跑」就把聊天挡在门外。
 
     // 聊天放进后台执行：浏览器刷新/断开只结束 HTTP 请求，不再连带杀掉 PM。
     // 前端拿 202 立即返回，靠 SSE 的 chat 事件和轮询收结果。
@@ -1459,6 +1558,7 @@ async fn send_chat(
         };
         runner.set_pm_gate(pm_gate);
         runner.set_cancel(chat_rx);
+        runner.set_chat_mode(true);
         let reply_result = if readonly {
             runner.chat_readonly(&message, &images).await
         } else {
@@ -1473,128 +1573,86 @@ async fn send_chat(
             }
         }
 
-        // PM 通过控制接口登记了派发意图：聊天收尾后，把锁交给后台任务。
+        // dev 派单已在 register_intent 里「受理即启动」，不再经聊天收尾。
+        // 这里只接 plan / prototype 这类 PM 侧长任务：它们要等 PM 把话说完、
+        // 且是 PM 进程，必须等聊天收尾释放 PM 串行锁后才能启动。
         if !readonly && reply_result.is_ok() {
             if let Some(intent) = app_bg.take_intent(&task_id) {
-                if let Some(guard) = task_guard {
-                    if let Err(err) = runner.reload() {
-                        eprintln!("[调度] 重新加载任务状态失败：{err:#}");
-                    } else {
-                        let pause_rx = app_bg.register_job(&task_id);
-                        runner.set_cancel(pause_rx);
-                        let app_job = app_bg.clone();
-                        let job_task_id = task_id.clone();
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            let result = match intent.kind {
-                                IntentKind::Plan => {
-                                    runner.run_plan(intent.fresh, &intent.goal).await
-                                }
-                                IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
-                                IntentKind::Dev => {
-                                    runner
-                                        .run_assigned(&intent.goal, &intent.reason, intent.new_session)
-                                        .await
-                                }
-                            };
-                            if let Err(err) = result {
-                                eprintln!("[调度] 执行失败：{err:#}");
-                            }
-                            app_job.clear_job(&job_task_id);
-                        });
-                        return;
-                    }
+                // Dev 意图若意外残留（例如换单降级排队），补一次立即启动。
+                if intent.kind == IntentKind::Dev {
+                    app_bg.set_intent(
+                        &task_id,
+                        intent.kind,
+                        intent.fresh,
+                        &intent.goal,
+                        &intent.reason,
+                        intent.new_session,
+                    );
+                    spawn_dev_now(&app_bg, &task_id);
+                    return;
                 }
+                let Some(guard) = app_bg.locks.try_acquire(&task_id) else {
+                    return;
+                };
+                if let Err(err) = runner.reload() {
+                    eprintln!("[调度] 重新加载任务状态失败：{err:#}");
+                    return;
+                }
+                let (job_rx, job_seq) = app_bg.register_job(&task_id, "pm");
+                runner.set_cancel(job_rx);
+                runner.set_chat_mode(false);
+                let app_job = app_bg.clone();
+                let job_task_id = task_id.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let result = match intent.kind {
+                        IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
+                        IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
+                        IntentKind::Dev => Ok(()), // 上面已分流，不会到这里
+                    };
+                    if let Err(err) = result {
+                        eprintln!("[调度] 执行失败：{err:#}");
+                    }
+                    app_job.clear_job(&job_task_id, job_seq);
+                });
             }
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
-async fn resume_task(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let state = load_state(&ws)?;
-    ensure_status(&state, &[StageStatus::Paused])?;
-    if state.paused_from().is_none() {
-        return Err(ApiError::bad_request("没有可继续的阶段"));
-    }
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-
-    // 讨论/交付阶段的暂停继续同样放后台：刷新页面不再中断 PM 回复。
-    // 判定和 `chat_inner` 的「一句话唤醒」用同一条规则，两处不能各写一套。
-    if state.paused_from().is_some_and(|from| from.resume_by_chat()) {
-        let chat_rx = app.register_chat(&id);
-        let pm_gate = app.pm_gate(&id);
-        let control_url = app.control_url.clone();
-        let app_bg = app.clone();
-        let task_id = id.clone();
-        tokio::spawn(async move {
-            let _guard = guard;
-            let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
-                Ok(mut runner) => {
-                    runner.set_pm_gate(pm_gate);
-                    runner.set_cancel(chat_rx);
-                    runner.resume_paused().await
-                }
-                Err(err) => Err(err.context("打开任务失败")),
-            };
-            app_bg.clear_chat(&task_id);
-            match &result {
-                Ok(_) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
-                Err(err) => {
-                    app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
-                    eprintln!("[聊天] PM 回复失败：{err:#}");
-                }
-            }
-        });
-        return Ok(StatusCode::ACCEPTED);
-    }
-
-    let job_rx = app.register_job(&id);
-    let pm_gate = app.pm_gate(&id);
-    let control_url = app.control_url.clone();
-    let app_bg = app.clone();
-    let task_id = id.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus), control_url) {
-            runner.set_pm_gate(pm_gate);
-            runner.set_cancel(job_rx);
-            let _ = runner.resume_paused().await;
-        }
-        app_bg.clear_job(&task_id);
-    });
-    Ok(StatusCode::ACCEPTED)
-}
-
+/// `POST /tasks/{id}/stop` 的请求体：`target` 指明停谁。
 #[derive(Debug, Deserialize)]
-struct PauseRequest {
+struct StopRequest {
+    /// `pm`（默认）| `dev`
     #[serde(default)]
-    reason: Option<String>,
+    target: Option<String>,
 }
 
-async fn pause_task(
+/// `POST /tasks/{id}/stop`：按角色停止。
+///
+/// 请求体 `{"target":"dev"|"pm"}`，缺省 `pm`——按钮挂在谁的名下就停谁：
+/// 聊天框旁的停止键只停 PM 这一轮回复，遥测面板开发者卡片上的停止键只停开发。
+/// 没有「暂停档」：停止即回空闲，想继续就重新派单。
+async fn stop_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<PauseRequest>,
+    req: Option<Json<StopRequest>>,
 ) -> Result<StatusCode, ApiError> {
-    let ws = open_ws(&app, &id)?;
-    let _state = load_state(&ws)?;
-
-    // 优先暂停后台长任务；没有长任务时才停正在回复的聊天。
-    if !app.signal_pause(&id) {
-        return Err(ApiError::conflict("当前没有正在执行的任务"));
+    let target = req
+        .and_then(|Json(req)| req.target)
+        .unwrap_or_else(|| "pm".to_string());
+    if target != "pm" && target != "dev" {
+        return Err(ApiError::bad_request(
+            "target 只能是 pm（停 PM 回复）或 dev（停开发）",
+        ));
     }
-    let _ = req.reason;
+    if !app.signal_stop_targeted(&id, "user", &target) {
+        return Err(ApiError::conflict(match target.as_str() {
+            "dev" => "开发当前没有在执行",
+            _ => "PM 当前没有正在回复的消息",
+        }));
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1747,11 +1805,14 @@ async fn compact_task(
     let task_id = id.clone();
     let kind = if dev { AgentKind::Dev } else { AgentKind::Pm };
     let stage = if dev { "compact-dev" } else { "compact-pm" };
-    let who = if dev { "开发上下文" } else { "PM 上下文" };
+    let who = if dev {
+        "开发上下文"
+    } else {
+        "PM 上下文"
+    };
     let instructions = req.instructions.clone();
-    let timeout = Duration::from_secs(
-        agent_cfg.timeout_minutes(role.default_timeout_minutes()) * 60,
-    );
+    let timeout =
+        Duration::from_secs(agent_cfg.timeout_minutes(role.default_timeout_minutes()) * 60);
 
     // 先登记「压缩中」再返回 202：前端什么时候来取快照都能看到真实状态。
     app.set_compacting(&id, dev, true);
@@ -2151,9 +2212,8 @@ async fn control_status(
         .lock()
         .map(|intents| intents.contains_key(&id))
         .unwrap_or(false);
-    let state_text = if state.status == StageStatus::Paused {
-        "paused"
-    } else if state.status == StageStatus::Delivered && !queued && !state.status.is_busy() {
+    let state_text = if state.status == StageStatus::Delivered && !queued && !state.status.is_busy()
+    {
         "delivered"
     } else if state.status.is_busy() {
         "running"
@@ -2163,7 +2223,7 @@ async fn control_status(
         "idle"
     };
     // 聊天回复不登记 job、也不改 status：只看状态会得出「没人在跑」，
-    // PM 据此判断就会误报进度（曾因此去猜 /pause 是开关）。
+    // PM 据此判断就会误报进度。
     let chat_running = app.chat_running(&id);
     let agent = match (&job, chat_running) {
         (Some(job), _) => job.agent.clone(),
@@ -2182,7 +2242,13 @@ async fn control_status(
     }))
 }
 
-/// 校验状态并登记意图；执行留给聊天请求收尾后的后台任务。
+/// 校验并登记意图。
+///
+/// 派单规则（设计文档「派单立即生效 / 最后说了算」）：
+/// - `/dev`：**一律受理即启动**，不等 PM 把话说完。开发空闲时直接拉起；
+///   开发正在跑时「受理即替换」——停旧、换任务书、立刻重启，零 409。
+/// - `/plan`、`/prototype`：PM 侧长任务，必须等当前聊天轮次结束（释放 PM
+///   串行锁）后才启动，登记意图由 `send_chat` 收尾接管。
 fn register_intent(
     app: &Arc<AppState>,
     id: &str,
@@ -2196,30 +2262,118 @@ fn register_intent(
     let ws = open_ws(app, id)?;
     check_control_token(&ws, headers)?;
     let state = load_state(&ws)?;
-    let job_running = app
-        .jobs
-        .lock()
-        .map(|jobs| jobs.contains_key(id))
-        .unwrap_or(false);
-    if job_running || state.status.is_busy() {
-        return Err(ApiError::conflict("正在运行中，请先停止开发"));
+    let dev_busy =
+        state.status.is_busy() && state.job.as_ref().map(|job| job.agent.as_str()) == Some("dev");
+    if state.status.is_busy() && !dev_busy {
+        // PM 侧长任务（写文档/画原型/检查/说明书）占着 PM 串行锁，此时不受理。
+        return Err(ApiError::conflict("PM 正在执行，请等这一轮结束再派发"));
     }
-    if state.status == StageStatus::Paused {
-        // 文案要给可执行动作：控制接口里真有 `/resume`，别让 PM 自己去猜
-        //（历史事故：它以为 `/pause` 是开关，一调就把自己的进程树杀了）。
-        return Err(ApiError::conflict(
-            "当前任务已暂停：先调 POST /control/resume 恢复，再派发",
-        ));
+    let goal = normalize_goal(kind, goal)
+        .map_err(ApiError::bad_request)?
+        .to_string();
+    let reason = reason.to_string();
+
+    // last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
+    app.set_intent(id, kind, fresh, &goal, &reason, new_session);
+
+    if kind == IntentKind::Dev {
+        if dev_busy {
+            // 受理即替换：先停旧开发（归因 PM），事件写「替换旧任务」。
+            app.signal_stop_targeted(id, "pm", "dev");
+            let text = "PM 派发了新任务书，替换了执行中的旧任务";
+            // 落进对话文件：刷新页面后仍可追溯，不只活在 SSE 总线里。
+            let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
+            app.publish_sync_event(id);
+            app.bus.publish(crate::timeline::TimelineEvent {
+                task_id: id.to_string(),
+                at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                kind: "event".to_string(),
+                agent: Some("pm".to_string()),
+                text: text.to_string(),
+            });
+        }
+        spawn_dev_now(app, id);
     }
-    if !matches!(state.status, StageStatus::Chatting | StageStatus::Delivered) {
-        return Err(ApiError::conflict(format!(
-            "当前状态「{}」不能派发",
-            state.status.label()
-        )));
-    }
-    let goal = normalize_goal(kind, goal).map_err(ApiError::bad_request)?;
-    app.set_intent(id, kind, fresh, goal, reason, new_session);
     Ok(())
+}
+
+/// 立即启动一次开发派单：取最新意图（last-wins），在后台等任务锁后
+/// `run_assigned`。不等 PM 聊天轮次结束——这是「派单立即生效」的落地点。
+///
+/// 换单时旧开发被停、任务锁还被旧 runner 持有，这里用异步重试等锁（最多
+/// 10 秒），拿到锁才启动，避免新旧开发并发；拿不到就把意图放回表里并
+/// 延迟自愈重试一次，不把 202 打成 5xx，也不让意图永远滞留。
+fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
+    let Some(intent) = app.take_intent(id) else {
+        return;
+    };
+    if intent.kind != IntentKind::Dev {
+        // plan/prototype 不该走这里：放回去，由聊天收尾接管。
+        app.set_intent(
+            id,
+            intent.kind,
+            intent.fresh,
+            &intent.goal,
+            &intent.reason,
+            intent.new_session,
+        );
+        return;
+    }
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        // 等任务锁：换单时旧 runner 还在收尾。最多等 10 秒。
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            // 拿不到锁（旧 runner 收尾异常慢）：把意图留回表里，并自愈重试一次，
+            // 不依赖「恰好有一轮聊天在收尾」才补启动，避免意图永远滞留。
+            app_bg.set_intent(
+                &task_id,
+                intent.kind,
+                intent.fresh,
+                &intent.goal,
+                &intent.reason,
+                intent.new_session,
+            );
+            let retry_app = app_bg.clone();
+            let retry_id = task_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                spawn_dev_now(&retry_app, &retry_id);
+            });
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "dev");
+        match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                if let Err(err) = runner
+                    .run_assigned(&intent.goal, &intent.reason, intent.new_session)
+                    .await
+                {
+                    eprintln!("[调度] 派单执行失败：{err:#}");
+                }
+            }
+            Err(err) => eprintln!("[调度] 派单打开任务失败：{err:#}"),
+        }
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+    });
 }
 
 /// 派给开发时 `goal` 是任务书正文，必须写清目标/范围/不做/验收；
@@ -2310,64 +2464,21 @@ async fn control_prototype(
     ))
 }
 
-/// `POST /control/pause`：立即停掉正在跑的后台任务或聊天回复。
+/// `POST /control/stop`：PM 请求停止开发（带归因：「PM 通过控制接口停止了开发」）。
 ///
-/// 已经是暂停状态时直接拒绝：`signal_pause` 只看「有没有人在跑」，不看状态，
-/// 所以暂停态下再调一次会照样返回 202 并杀掉正在回复的聊天——PM 曾经把
-/// `/pause` 当开关来试探，结果把自己那一轮掐死在半路上。用户侧的暂停按钮走
-/// `pause_task`，不受这里限制。
-async fn control_pause(
+/// 规则（写进了 CONTROL_RULE，这里做服务端兜底）：开发没在跑时返回 409，
+/// PM 不能拿它当状态探针反复试探。
+async fn control_stop(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
-    let state = load_state(&ws)?;
-    if state.status == StageStatus::Paused {
-        return Err(ApiError::conflict("任务已经处于暂停状态，无需再次暂停"));
+    // PM 的控制接口只停开发：停自己的聊天没有意义（一轮回复结束了就是结束了）。
+    if !app.signal_stop_targeted(&id, "pm", "dev") {
+        return Err(ApiError::conflict("当前没有正在执行的开发，无需停止"));
     }
-    if !app.signal_pause(&id) {
-        return Err(ApiError::conflict("当前没有正在执行的任务"));
-    }
-    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
-}
-
-/// `POST /control/resume`：从暂停处继续。
-async fn control_resume(
-    State(app): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let ws = open_ws(&app, &id)?;
-    check_control_token(&ws, &headers)?;
-    let state = load_state(&ws)?;
-    if state.status != StageStatus::Paused {
-        return Err(ApiError::conflict(format!(
-            "当前不是暂停状态：{}",
-            state.status.label()
-        )));
-    }
-    let guard = app
-        .locks
-        .try_acquire(&id)
-        .ok_or_else(|| ApiError::conflict("任务正在执行，请稍候"))?;
-    let cfg = app.cfg();
-    let bus = app.bus.clone();
-    let control_url = app.control_url.clone();
-    let job_rx = app.register_job(&id);
-    let pm_gate = app.pm_gate(&id);
-    let app_bg = app.clone();
-    let task_id = id.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Ok(mut runner) = Runner::open(&cfg, ws, Some(bus), control_url) {
-            runner.set_pm_gate(pm_gate);
-            runner.set_cancel(job_rx);
-            let _ = runner.resume_paused().await;
-        }
-        app_bg.clear_job(&task_id);
-    });
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
@@ -2511,11 +2622,8 @@ async fn generate_context(
 ) -> Result<StatusCode, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    if state.status == StageStatus::Paused {
-        return Err(ApiError::conflict("当前任务已暂停，请先继续或结束本轮"));
-    }
     if state.status.is_busy() || app.is_executing(&id) {
-        return Err(ApiError::conflict("正在运行中，请先暂停再生成说明书"));
+        return Err(ApiError::conflict("正在运行中，请先停止再生成说明书"));
     }
     let guard = app
         .locks
@@ -2524,7 +2632,7 @@ async fn generate_context(
 
     let cfg = app.cfg();
     let bus = app.bus.clone();
-    let job_rx = app.register_job(&id);
+    let (job_rx, job_seq) = app.register_job(&id, "pm");
     let pm_gate = app.pm_gate(&id);
     let control_url = app.control_url.clone();
     let app_bg = app.clone();
@@ -2542,7 +2650,7 @@ async fn generate_context(
             }
             Err(err) => eprintln!("[说明书] 打开会话失败：{err:#}"),
         }
-        app_bg.clear_job(&task_id);
+        app_bg.clear_job(&task_id, job_seq);
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -2708,8 +2816,9 @@ fn default_static_dir(cfg: &LoadedConfig) -> Option<PathBuf> {
     candidate.is_dir().then_some(candidate)
 }
 
-/// 后端重启时，原来的后台 agent 已不存在；把仍标记为执行中的任务安全转为暂停。
-fn pause_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
+/// 后端重启时，原来的后台 agent 已不存在；把仍标记为执行中的任务安全转回讨论态。
+/// 新语义没有「暂停档」：中断即停止，任务回空闲，重新派单即可继续。
+fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
     let mut workspaces = Vec::new();
     for scope in workspace::workspace_scopes(&cfg.store, root) {
         workspaces.extend(TaskWorkspace::list(&scope.meta).unwrap_or_default());
@@ -2724,20 +2833,20 @@ fn pause_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
         }
         match Runner::open(cfg, ws, None, "") {
             Ok(mut runner) => {
-                if let Err(err) = runner.manual_pause("调度器重启，后台执行已中断") {
+                let stage = runner.state.status.label().to_string();
+                if let Err(err) = runner.manual_stop(
+                    "后台执行",
+                    "调度器重启，进程已随上次运行中断",
+                    None,
+                ) {
                     eprintln!(
-                        "[启动恢复] 任务 {} 转为暂停失败：{err:#}",
+                        "[启动恢复] 任务 {} 转回讨论态失败：{err:#}",
                         runner.state.task_id
                     );
                 } else {
                     println!(
-                        "[启动恢复] 任务 {} 从「{}」转为暂停",
-                        runner.state.task_id,
-                        runner
-                            .state
-                            .paused_from()
-                            .map(|s| s.label())
-                            .unwrap_or("未知阶段")
+                        "[启动恢复] 任务 {} 从「{stage}」转回讨论态（停止即空闲，可重新派单）",
+                        runner.state.task_id
                     );
                 }
             }
@@ -2752,7 +2861,7 @@ pub async fn serve(
     port: u16,
     static_dir: Option<PathBuf>,
 ) -> Result<()> {
-    pause_interrupted_tasks(&cfg, &root);
+    stop_interrupted_tasks(&cfg, &root);
 
     let app_state = Arc::new(AppState {
         cfg: std::sync::RwLock::new(cfg.clone()),
@@ -2764,6 +2873,7 @@ pub async fn serve(
         compacting: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()),
         chats: Mutex::new(HashMap::new()),
+        job_seq: AtomicU64::new(0),
         intents: Mutex::new(HashMap::new()),
         pm_gates: Mutex::new(HashMap::new()),
         control_url: format!("http://127.0.0.1:{port}"),
@@ -2819,16 +2929,14 @@ pub async fn serve(
         .route("/tasks/{id}/control/dev", post(control_dev))
         .route("/tasks/{id}/control/plan", post(control_plan))
         .route("/tasks/{id}/control/prototype", post(control_prototype))
-        .route("/tasks/{id}/control/pause", post(control_pause))
-        .route("/tasks/{id}/control/resume", post(control_resume))
+        .route("/tasks/{id}/control/stop", post(control_stop))
         .route("/tasks/{id}/control/commit", post(control_commit))
         .route(
             "/tasks/{id}/control/exec",
             get(control_exec_list).post(control_exec_start),
         )
         .route("/tasks/{id}/control/exec/stop", post(control_exec_stop))
-        .route("/tasks/{id}/pause", post(pause_task))
-        .route("/tasks/{id}/resume", post(resume_task))
+        .route("/tasks/{id}/stop", post(stop_task))
         .with_state(app_state);
 
     let mut app = Router::new().nest("/api", api);
@@ -2884,12 +2992,12 @@ mod tests {
     use super::*;
     use crate::config::AgentConfig;
 
-    /// 执行中走只读；暂停态按暂停前的阶段决定能不能被一句话唤醒。
+    /// 执行中走只读；其余状态（含停止后的讨论/交付态）都可写。
     ///
-    /// 这条锁的是历史事故的入口：暂停后被当成「可写聊天」，PM 一边干活、
-    /// 界面一边显示已暂停，`/control/*` 又因为「暂停中」把 PM 顶回来。
+    /// 新语义没有 Paused 档：停止即回空闲，聊天永远可写，不再有
+    /// 「暂停导致聊天被降级」的路径。
     #[test]
-    fn chat_is_readonly_follows_pause_origin() {
+    fn chat_is_readonly_only_when_busy() {
         // 执行中：一律只读。
         for busy in [
             StageStatus::DocsGenerating,
@@ -2899,38 +3007,12 @@ mod tests {
             StageStatus::Reviewing,
             StageStatus::DevFixing,
         ] {
-            assert!(chat_is_readonly(busy, None), "{} 应只读", busy.label());
+            assert!(chat_is_readonly(busy), "{} 应只读", busy.label());
         }
 
-        // 讨论/交付的暂停：可写，会被唤醒。
-        for awake in [StageStatus::Chatting, StageStatus::Delivered] {
-            assert!(
-                !chat_is_readonly(StageStatus::Paused, Some(awake)),
-                "停在前 {} 时应可被聊天唤醒",
-                awake.label()
-            );
-        }
-
-        // 执行阶段的暂停：只读，必须显式继续。
-        for half in [
-            StageStatus::DevRunning,
-            StageStatus::Reviewing,
-            StageStatus::DocsGenerating,
-            StageStatus::DevFixing,
-        ] {
-            assert!(
-                chat_is_readonly(StageStatus::Paused, Some(half)),
-                "停在前 {} 时应只读",
-                half.label()
-            );
-        }
-
-        // 没有 pausedFrom 的暂停（老会话）按只读处理，别默认可写。
-        assert!(chat_is_readonly(StageStatus::Paused, None));
-
-        // 非暂停、非执行（交付态）不是只读。
-        assert!(!chat_is_readonly(StageStatus::Delivered, None));
-        assert!(!chat_is_readonly(StageStatus::Chatting, None));
+        // 空闲态（讨论/交付）不是只读；旧「暂停」档已不存在。
+        assert!(!chat_is_readonly(StageStatus::Delivered,));
+        assert!(!chat_is_readonly(StageStatus::Chatting));
     }
 
     /// 回归：`X-AiTeam-Token` 规范化后是 `x-aiteam-token`，别写成 `x-ai-team-token`。

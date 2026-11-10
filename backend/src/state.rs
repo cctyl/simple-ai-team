@@ -29,8 +29,6 @@ pub enum StageStatus {
     DevFixing,
     /// 检查通过，已交付
     Delivered,
-    /// 异常挂起，等待人工介入
-    Paused,
 }
 
 impl StageStatus {
@@ -44,7 +42,6 @@ impl StageStatus {
             StageStatus::Reviewing => "检查中",
             StageStatus::DevFixing => "打回修复中",
             StageStatus::Delivered => "已交付",
-            StageStatus::Paused => "已暂停",
         }
     }
 
@@ -61,11 +58,11 @@ impl StageStatus {
         )
     }
 
-    /// 暂停前处在这个阶段时，用户再发一句话就等于「继续」。
+    /// 该阶段是否允许「后台长任务被停止/失败后，直接由下一条用户消息接上」。
     ///
-    /// 只有讨论与交付两档算：它们身后没有真实的执行阶段，用户接着说需求本来就
-    /// 是流程的下一步。被开发、检查、出文档打断的暂停则相反——那是半截子活儿，
-    /// 必须显式点继续重跑原阶段，不能靠一句聊天悄悄续上。
+    /// 新语义里没有 Paused 档：停止即回空闲。只有讨论与交付两档身后没有真实的
+    /// 执行阶段，用户接着说需求本来就是流程的下一步；执行阶段被停止则是半截子
+    /// 活儿，聊天只读回答，重新派单才会重启。
     pub fn resume_by_chat(self) -> bool {
         matches!(self, StageStatus::Chatting | StageStatus::Delivered)
     }
@@ -80,7 +77,6 @@ impl StageStatus {
             | StageStatus::Reviewing => "PM",
             StageStatus::DevRunning | StageStatus::DevFixing => "开发",
             StageStatus::Delivered => "无",
-            StageStatus::Paused => "你",
         }
     }
 }
@@ -103,11 +99,13 @@ impl<'de> Deserialize<'de> for StageStatus {
             "reviewing" => StageStatus::Reviewing,
             "devFixing" => StageStatus::DevFixing,
             "delivered" => StageStatus::Delivered,
-            "paused" => StageStatus::Paused,
             // 旧状态：文档确认/待验收/补丁/运维都已合并
             "awaitingAcceptance" | "accepted" | "patchRunning" | "opsRunning" => {
                 StageStatus::Delivered
             }
+            // 旧「暂停」档已删除：停止即回空闲，老 state.json 的 paused 统一落到
+            // 讨论态（文件、任务书都还在磁盘上，聊天或重新派单即可接着推进）。
+            "paused" => StageStatus::Chatting,
             // chatting / inputReady / docsReady / awaitingDocConfirm / 未知值
             _ => StageStatus::Chatting,
         })
@@ -325,7 +323,14 @@ impl TaskState {
     }
 
     /// 记录一次状态迁移（相同状态只更新原因，不重复入历史）。
+    ///
+    /// `clear_error` 为 true 时清掉 `last_error`（进入执行阶段的流转用它）：
+    /// 停止/失败的原因由 `stop_to_chat` 回填、由事件通知承载，开始新工作时清掉。
     pub fn transition(&mut self, to: StageStatus, reason: impl Into<String>) {
+        self.transition_inner(to, reason, false)
+    }
+
+    fn transition_inner(&mut self, to: StageStatus, reason: impl Into<String>, clear_error: bool) {
         let reason = reason.into();
         let from = self.status;
         if from != to {
@@ -338,26 +343,26 @@ impl TaskState {
             self.status = to;
         }
         self.updated_at = timestamp();
-        if to != StageStatus::Paused {
+        if clear_error {
             self.last_error = None;
         }
     }
 
-    pub fn pause(&mut self, reason: impl Into<String>) {
+    /// 进入执行阶段：错误横幅随新工作开始一并清掉。
+    pub fn begin_stage(&mut self, to: StageStatus, reason: impl Into<String>) {
+        self.transition_inner(to, reason, true);
+    }
+
+    /// 停止当前长任务并回到讨论态（新语义：没有暂停档，停止即回空闲）。
+    ///
+    /// `reason` 是给用户看的停止原因（谁停的、为什么），会写进 `last_error`
+    /// 供顶部横幅展示，直到下一次回到讨论态前的成功流转把它清掉。
+    pub fn stop_to_chat(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
-        self.transition(StageStatus::Paused, reason.clone());
+        self.transition(StageStatus::Chatting, reason.clone());
         self.last_error = Some(reason);
         self.job = None;
         self.updated_at = timestamp();
-    }
-
-    /// 找到进入 Paused 前的真实阶段，用于精准重试。
-    pub fn paused_from(&self) -> Option<StageStatus> {
-        self.history
-            .iter()
-            .rev()
-            .find(|item| item.to == StageStatus::Paused)
-            .map(|item| item.from)
     }
 
     pub fn set_title(&mut self, title: impl Into<String>) {
@@ -539,19 +544,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 停止即回讨论态：没有 Paused 档，job 清空、原因留在 last_error。
     #[test]
-    fn paused_from_keeps_previous_stage() {
+    fn stop_returns_to_chatting_and_records_reason() {
         let mut state = TaskState::new("task-new", "新任务", 5);
         state.transition(StageStatus::DevRunning, "开发");
-        state.pause("用户暂停");
-        assert_eq!(state.paused_from(), Some(StageStatus::DevRunning));
+        state.stop_to_chat("用户停止了开发");
+        assert_eq!(state.status, StageStatus::Chatting);
+        assert_eq!(state.last_error.as_deref(), Some("用户停止了开发"));
+        assert!(state.job.is_none());
+
+        // 下一次进入执行阶段的流转会把错误清掉；停在讨论态则保留供横幅展示。
+        state.begin_stage(StageStatus::DevRunning, "重新派发");
+        assert_eq!(state.last_error, None);
     }
 
-    /// 只有讨论 / 交付两档的暂停能被一句话唤醒；执行阶段必须显式继续。
+    /// 只有讨论 / 交付两档的身位能被一句聊天接上；执行阶段则必须重新派单。
     #[test]
     fn resume_by_chat_only_covers_discussion_and_delivery() {
         for stage in [StageStatus::Chatting, StageStatus::Delivered] {
-            assert!(stage.resume_by_chat(), "{} 应可被聊天唤醒", stage.label());
+            assert!(stage.resume_by_chat(), "{} 应可被聊天接上", stage.label());
         }
         for stage in [
             StageStatus::DocsGenerating,
@@ -560,29 +572,38 @@ mod tests {
             StageStatus::DevRunning,
             StageStatus::Reviewing,
             StageStatus::DevFixing,
-            StageStatus::Paused,
         ] {
             assert!(
                 !stage.resume_by_chat(),
-                "{} 不该被一句聊天续上",
+                "{} 不该被一句聊天接上",
                 stage.label()
             );
         }
     }
 
-    /// 唤醒判定依据的是暂停前的阶段，而不是 Paused 本身。
+    /// 旧 state.json 的 paused 状态归一化为讨论态：停止即回空闲，文件都在磁盘上。
     #[test]
-    fn resume_by_chat_reads_paused_from() {
-        let mut chat = TaskState::new("task-wake", "唤醒", 5);
-        chat.pause("用户暂停");
-        assert_eq!(chat.paused_from(), Some(StageStatus::Chatting));
-        assert!(chat.paused_from().is_some_and(|from| from.resume_by_chat()));
-
-        let mut dev = TaskState::new("task-wake-dev", "唤醒", 5);
-        dev.transition(StageStatus::DevRunning, "开发");
-        dev.pause("用户暂停");
-        assert_eq!(dev.paused_from(), Some(StageStatus::DevRunning));
-        assert!(!dev.paused_from().is_some_and(|from| from.resume_by_chat()));
+    fn legacy_paused_status_normalizes_to_chatting() {
+        let dir = std::env::temp_dir().join(format!("ai-team-paused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "taskId": "task-old",
+                "title": "旧任务",
+                "status": "paused",
+                "pmSessionId": "task-old-pm",
+                "rejectCount": 0,
+                "maxRejectCount": 5,
+                "createdAt": "2026-11-01 10:00:00",
+                "updatedAt": "2026-11-01 10:01:00"
+            }"#,
+        )
+        .unwrap();
+        let state = TaskState::load(&path).unwrap();
+        assert_eq!(state.status, StageStatus::Chatting);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 切新会话：清空会话 ID、代数递增；pi 兜底 ID 随代数变化，不与旧会话撞 ID。

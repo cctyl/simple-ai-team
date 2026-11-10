@@ -25,6 +25,8 @@ const emit = defineEmits<{
   openDiff: [path: string]
   /** 用系统默认文件管理器打开产物目录。 */
   openDir: []
+  /** 停止某个角色：pm 停这一轮回复，dev 停开发长任务。 */
+  stopAgent: [target: 'pm' | 'dev']
 }>()
 
 /* ---- 目录 tab：项目目录里的文件（二进制不给预览） ---- */
@@ -137,6 +139,8 @@ interface AgentRow {
   name: string
   active: boolean
   note: string
+  /** 停止键的提示文案；为空表示当前不可停（按钮不显示）。 */
+  stopTitle: string
 }
 
 const agents = computed<AgentRow[]>(() => {
@@ -156,12 +160,19 @@ const agents = computed<AgentRow[]>(() => {
       name: 'PM · 需求与复审',
       active: pmActive,
       note: pmActive ? (chatRunning && !busy ? '正在回复聊天' : '正在执行') : '空闲 / 可续聊',
+      // PM 名下的一切都可停：聊天回复、以及写文档/画原型/检查/说明书这类
+      // PM 侧长任务（以前是真空，用户只能干等）。两个入口发同一个动作，
+      // 后端按当前实际在跑的角色路由停止信号。
+      stopTitle: pmActive
+        ? (busy ? '停止 PM 正在执行的长任务' : '停止 PM 正在回复的这一轮')
+        : '',
     },
     {
       key: 'dev',
       name: '开发 · 实现与返工',
       active: devActive,
       note: devActive ? '正在执行' : task?.devSessionId ? '空闲 / 可续聊' : '未启动',
+      stopTitle: devActive ? '停止开发（任务回到空闲，可重新派单）' : '',
     },
   ]
 })
@@ -219,6 +230,18 @@ const agents = computed<AgentRow[]>(() => {
                 <span class="agent-st" :class="{ on: agent.active }">{{ agent.note }}</span>
               </p>
             </div>
+            <!-- 停止键挂在谁的名下就停谁：开发跑着时这里出现红色停止方块 -->
+            <button
+              v-if="agent.stopTitle"
+              type="button"
+              class="agent-stop"
+              :title="agent.stopTitle"
+              @click="emit('stopAgent', agent.key)"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                <rect x="7" y="7" width="10" height="10" rx="1.5" />
+              </svg>
+            </button>
           </div>
         </div>
 

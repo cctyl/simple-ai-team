@@ -99,7 +99,10 @@ async fn pi_compact(
     }
 
     let data = reply.data.unwrap_or_default();
-    let before = data.get("tokensBefore").and_then(|v| v.as_u64()).unwrap_or(0);
+    let before = data
+        .get("tokensBefore")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let after = data
         .get("estimatedTokensAfter")
         .and_then(|v| v.as_u64())

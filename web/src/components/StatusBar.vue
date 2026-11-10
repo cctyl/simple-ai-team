@@ -6,16 +6,7 @@ const props = defineProps<{ task: Task }>()
 
 const running = computed(() => Boolean(props.task.job) || props.task.busy)
 
-/**
- * 暂停态里 PM 仍可能在回这一轮聊天：聊天不置 busy，只看 status 会显示「已暂停」
- * 而实际正在跑，用户会以为界面卡住了。
- */
-const chatLive = computed(
-  () => props.task.status === 'paused' && Boolean(props.task.chatRunning),
-)
-
 const tone = computed(() => {
-  if (props.task.status === 'paused') return chatLive.value ? 'busy' : 'paused'
   if (props.task.status === 'delivered') return 'done'
   if (running.value) return 'busy'
   return 'idle'
@@ -32,11 +23,6 @@ function humanDuration(seconds: number): string {
 
 const text = computed(() => {
   const task = props.task
-  if (task.status === 'paused') {
-    // 聊天先于状态：PM 正在回这一轮时，「已暂停」会让人以为它已经停了。
-    if (chatLive.value) return '已暂停 · PM 正在回复这一轮'
-    return task.lastError ? `已暂停：${task.lastError}` : '已暂停'
-  }
   if (task.status === 'delivered') {
     return `已交付 · 打回 ${task.rejectCount} 次`
   }
@@ -55,12 +41,7 @@ const text = computed(() => {
 })
 
 const hint = computed(() => {
-  if (props.task.status === 'paused') {
-    return chatLive.value
-      ? '这一轮回复结束后会回到暂停态'
-      : '在聊天里说「继续」，或点输入框右边的继续按钮'
-  }
-  if (props.task.job) return '在聊天里说「停一下」可以中断'
+  if (props.task.job) return '在聊天里说「停一下」或点停止按钮可以中断'
   return ''
 })
 </script>
@@ -70,7 +51,7 @@ const hint = computed(() => {
     <span class="status-dot"></span>
     <span class="status-text">{{ text }}</span>
     <span v-if="hint" class="status-hint">{{ hint }}</span>
-    <span v-if="task.status !== 'paused' && task.lastError" class="status-error">
+    <span v-if="task.lastError" class="status-error">
       {{ task.lastError }}
     </span>
   </div>

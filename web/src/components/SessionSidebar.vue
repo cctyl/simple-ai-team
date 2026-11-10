@@ -151,7 +151,6 @@ function relTime(value: string): string {
 }
 
 function statusTone(task: Task): string {
-  if (task.status === 'paused') return 'paused'
   if (task.status === 'delivered') return 'done'
   if (task.busy) return 'busy'
   return 'idle'

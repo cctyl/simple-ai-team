@@ -110,6 +110,9 @@ pub struct AgentRunResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// 谁触发的停止（"user" / "pm"）：由调度器收尾层用于归因，
+    /// 不再把所有取消都记成「用户手动暂停」。None 表示来源未知。
+    pub cancelled_by: Option<String>,
     pub session_id: Option<String>,
     pub final_text: String,
     pub error: Option<String>,
@@ -144,12 +147,14 @@ enum AgentEvent {
     Action(String),
 }
 
-/// 执行一次 agent 调用。`cancel` 为真时会终止进程树并返回 `cancelled=true`。
+/// 执行一次 agent 调用。`cancel` 收到 `Some(来源)` 时终止进程树并
+/// 返回 `cancelled=true`；来源（"user" / "pm"）由调度器在收尾层用于归因，
+/// 不再把所有停止都记成「用户手动暂停」。
 pub async fn run(
     invocation: AgentInvocation,
     plan: AgentCommandPlan,
     reporter: &Reporter,
-    mut cancel: Option<&mut watch::Receiver<bool>>,
+    mut cancel: Option<&mut watch::Receiver<Option<String>>>,
 ) -> Result<AgentRunResult> {
     let started = Instant::now();
     std::fs::create_dir_all(&invocation.log_dir).ok();
@@ -236,24 +241,28 @@ pub async fn run(
     let pid = child.id();
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut cancelled_by: Option<String> = None;
     let deadline = tokio::time::sleep(Duration::from_secs(invocation.timeout_minutes * 60));
     tokio::pin!(deadline);
 
+    // 通道里的值是「谁触发的停止」：None = 还没停，Some("user"/"pm") = 停止并带来源。
+    // 来源要一路带到 AgentRunResult，供调度器收尾层正确归因。
     let pause_changed = async {
         if let Some(cancel) = cancel.as_mut() {
             loop {
                 match cancel.changed().await {
-                    // 通道被丢弃（调度器不再监听）不等于暂停：原地挂起，别误杀进程。
+                    // 通道被丢弃（调度器不再监听）不等于停止：原地挂起，别误杀进程。
+                    // pending::<()>().await 永不完成，整个 future 就此挂住。
                     Err(_) => std::future::pending::<()>().await,
                     Ok(()) => {
-                        if *cancel.borrow() {
-                            return Some(());
+                        if let Some(source) = cancel.borrow().clone() {
+                            return Some(source);
                         }
                     }
                 }
             }
         } else {
-            std::future::pending::<Option<()>>().await
+            std::future::pending::<Option<String>>().await
         }
     };
     tokio::pin!(pause_changed);
@@ -270,8 +279,9 @@ pub async fn run(
                 timed_out = true;
                 break;
             }
-            _ = &mut pause_changed => {
+            source = &mut pause_changed => {
                 cancelled = true;
+                cancelled_by = source;
                 break;
             }
         }
@@ -324,7 +334,13 @@ pub async fn run(
             invocation.timeout_minutes
         ));
     } else if cancelled {
-        error = Some("用户手动暂停".to_string());
+        // 归因由收尾层（orchestrator）按 cancelled_by 决定，这里只留中性诊断，
+        // 不再把所有停止都写成「用户手动暂停」。
+        error = Some(match cancelled_by.as_deref() {
+            Some("pm") => "PM 通过控制接口停止了执行".to_string(),
+            Some("user") => "用户停止了执行".to_string(),
+            _ => "执行已被停止".to_string(),
+        });
     } else if let Some(reason) = abnormal_exit {
         error = Some(reason);
     } else if error.is_none() {
@@ -351,6 +367,7 @@ pub async fn run(
         exit_code,
         timed_out,
         cancelled,
+        cancelled_by,
         session_id: accumulator.session_id,
         final_text: accumulator.final_text,
         error,

@@ -31,8 +31,8 @@ const emit = defineEmits<{
   /** 点消息里的图片：交给上层用大图预览。 */
   openImage: [path: string]
   retry: []
-  pause: []
-  resume: []
+  /** 停止 PM 名下正在跑的事（聊天回复或 PM 侧长任务）；开发在遥测面板停。 */
+  stop: []
   /** 会话里的模型 / agent 改完了，把最新任务快照交给上层刷新。 */
   agentsSaved: [task: Task]
   /** 面板打开时取到的最新快照（静默刷新，不提示）。 */
@@ -160,10 +160,14 @@ function handoffImages(files: File[]) {
 const scroller = ref<HTMLElement | null>(null)
 // 输入框永远可用：执行中发的消息进队列，发出去的那条由 PM 只读回答。
 const busy = computed(() => Boolean(props.task?.busy))
-// 后台任务在跑，或 PM 正在回这一轮聊天，都算「在干活」，都能暂停。
-const canPause = computed(() => busy.value || props.sending)
-const canResume = computed(
-  () => !canPause.value && props.task?.status === 'paused' && Boolean(props.task?.pausedFrom),
+// 聊天框旁的停止键 = 「停 PM 名下的一切」：PM 正在回复聊天，或 PM 侧长任务
+// （写文档 / 画原型 / 检查 / 说明书）在跑时都出现。开发在遥测面板有自己的停止键。
+// 以前 PM 长任务没有停止入口，用户只能干等（问题 2 的真空地带）。
+const pmLongTaskRunning = computed(
+  () => Boolean(props.task?.busy) && props.task?.job?.agent === 'pm',
+)
+const canStop = computed(
+  () => Boolean(props.task?.chatRunning) || props.sending || pmLongTaskRunning.value,
 )
 const canRetry = computed(() => {
   const lastConversation = [...props.messages]
@@ -864,28 +868,16 @@ function onKeydown(event: KeyboardEvent) {
             </svg>
             <span class="compact-label">{{ compactPmBusy ? '压缩中…' : '压缩' }}</span>
           </button>
-          <!-- 一个按钮三种状态：执行中=暂停，暂停中=继续，空闲=发送；发送始终可按 Enter -->
+          <!-- 一个按钮两种状态：PM 回复 / PM 长任务在跑 = 停止 PM，空闲 = 发送；发送始终可按 Enter -->
           <button
-            v-if="canPause"
+            v-if="canStop"
             type="button"
-            class="send is-pause"
-            title="暂停当前任务（Enter 仍可发送消息）"
-            @click="emit('pause')"
+            class="send is-stop"
+            :title="pmLongTaskRunning ? '停止 PM 正在执行的长任务（开发的停止键在遥测面板）' : '停止 PM 正在回复的这一轮（开发的停止键在遥测面板）'"
+            @click="emit('stop')"
           >
             <svg viewBox="0 0 24 24" class="i" fill="currentColor" stroke="none">
-              <rect x="7" y="5.5" width="3.4" height="13" rx="1" />
-              <rect x="13.6" y="5.5" width="3.4" height="13" rx="1" />
-            </svg>
-          </button>
-          <button
-            v-else-if="canResume"
-            type="button"
-            class="send is-resume"
-            title="从暂停前的阶段继续"
-            @click="emit('resume')"
-          >
-            <svg viewBox="0 0 24 24" class="i" fill="currentColor" stroke="none">
-              <path d="M8 5.5l11 6.5-11 6.5z" />
+              <rect x="7" y="7" width="10" height="10" rx="1.5" />
             </svg>
           </button>
           <button

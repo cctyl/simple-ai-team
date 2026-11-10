@@ -2,8 +2,9 @@
 //! 讨论 → PM 出文档 → 开发实现 → PM 检查 → 打回修复 → 交付。
 //!
 //! PM 与框架之间不再靠解析回复文本里的指令块，而是由 PM 主动调用
-//! `/api/tasks/:id/control/*` 接口；框架收到意图后立即返回，等 PM 进程
-//! 退出，再由 `server` 把长任务交给后台执行。本模块只负责"执行"，
+//! `/api/tasks/:id/control/*` 接口；框架收到 `/dev` 意图后立即返回并
+//! **立刻**在后台启动开发（不等 PM 进程退出）；`/plan`、`/prototype` 这类
+//! PM 侧长任务仍等 PM 聊天轮次收尾后执行。本模块只负责"执行"，
 //! 不关心谁触发。
 
 use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
@@ -20,9 +21,6 @@ use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 use tokio::sync::watch;
-
-/// 手动暂停后的恢复提示：告诉同一个会话"刚才被中断"，不要从空目录重来。
-const RESUME_NOTE: &str = "\n\n# 恢复说明\n\n上一轮本阶段被用户手动暂停，进程被终止。之前的会话记录和磁盘文件仍然保留，可能已经有部分完成内容。\n现在继续执行当前阶段：先检查现有代码、文档和报告，确认哪些已完成、哪些未完成，从断点继续。不要重复已完成工作，也不要假设工作区是空的。\n";
 
 /// 会话实际使用的 agent 配置。
 ///
@@ -61,7 +59,12 @@ pub struct Runner {
     pub ws: TaskWorkspace,
     pub state: TaskState,
     reporter: Arc<Reporter>,
-    cancel: Option<watch::Receiver<bool>>,
+    /// 取消通道的值是「谁触发的停止」（"user"/"pm"）：agent 收尾时带回来，
+    /// 供 `manual_stop` 正确归因，不再把所有停止都写成「用户手动暂停」。
+    cancel: Option<watch::Receiver<Option<String>>>,
+    /// 聊天模式：本 Runner 不持有任务锁，dev 派单可能在聊天进程还活着时启动。
+    /// 此时 `save()` 必须合并磁盘上的阶段推进字段，不能把状态覆盖回讨论态。
+    chat_mode: bool,
     /// 控制接口的基地址，例如 `http://127.0.0.1:8787`，写进 PM 提示词。
     control_url: String,
     /// 同一会话的 PM 串行锁：避免「只读聊天」和「后台复审」同时调用同一个 PM 会话。
@@ -141,13 +144,20 @@ impl Runner {
             state,
             reporter,
             cancel: None,
+            chat_mode: false,
             control_url,
             pm_gate: None,
         }
     }
 
-    pub fn set_cancel(&mut self, cancel: watch::Receiver<bool>) {
+    pub fn set_cancel(&mut self, cancel: watch::Receiver<Option<String>>) {
         self.cancel = Some(cancel);
+    }
+
+    /// 聊天模式：本 Runner 不持有任务锁，dev 派单可能在聊天进程还活着时启动。
+    /// 此时 `save()` 必须合并磁盘上的阶段推进字段，不能把状态覆盖回讨论态。
+    pub fn set_chat_mode(&mut self, on: bool) {
+        self.chat_mode = on;
     }
 
     pub fn set_pm_gate(&mut self, gate: Arc<tokio::sync::Mutex<()>>) {
@@ -161,7 +171,20 @@ impl Runner {
     }
 
     fn save(&self) -> Result<()> {
-        self.state.save(&self.ws.state_path())
+        if !self.chat_mode {
+            return self.state.save(&self.ws.state_path());
+        }
+        // 聊天模式：重读磁盘，只合并「聊天专属字段」，保留后台任务刚写入的
+        // status / job / last_error / history / reject_count / dev_session_id 等。
+        // 否则 dev 在聊天中途启动后，聊天收尾的一次 save 会把状态覆盖回讨论态。
+        let mut disk = TaskState::load(&self.ws.state_path())?;
+        disk.title = self.state.title.clone();
+        disk.pm_session_id = self.state.pm_session_id.clone();
+        disk.artifacts.requirement_doc = self.state.artifacts.requirement_doc.clone();
+        disk.artifacts.acceptance_doc = self.state.artifacts.acceptance_doc.clone();
+        disk.artifacts.handoff_doc = self.state.artifacts.handoff_doc.clone();
+        disk.updated_at = self.state.updated_at.clone();
+        disk.save(&self.ws.state_path())
     }
 
     /// 托管进程接口地址（含任务 ID）：`{control_url}/api/tasks/{id}/control/exec`。
@@ -175,7 +198,12 @@ impl Runner {
 
     fn set_status(&mut self, to: StageStatus, reason: &str) -> Result<()> {
         let from = self.state.status;
-        self.state.transition(to, reason);
+        // 进入执行阶段的流转清掉错误横幅（新工作开始）；其余流转保留 last_error。
+        if to.is_busy() {
+            self.state.begin_stage(to, reason);
+        } else {
+            self.state.transition(to, reason);
+        }
         self.save()?;
         if from != to {
             self.reporter
@@ -246,25 +274,47 @@ impl Runner {
         self.append_chat(ChatMessage::with_files("pm", &text, files));
     }
 
-    fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
+    /// 停止当前长任务并回到讨论态（新语义：没有暂停档，停止即回空闲）。
+    ///
+    /// `reason` 会同时写进台账（last_error）与聊天事件，必须写明
+    /// 「谁停的、停了什么」，例如「用户停止了开发」「PM 通过控制接口停止了开发」。
+    fn stop(&mut self, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
         self.reporter.error(&reason);
-        self.state.pause(reason);
+        self.state.stop_to_chat(reason.clone());
         self.save()?;
         Ok(())
     }
 
-    /// 用户手动暂停：写台账 + 聊天里留一条系统通知。
-    pub fn manual_pause(&mut self, detail: &str) -> Result<()> {
+    /// 手动停止的收尾：写台账（last_error）+ 调度日志 + 对话事件，且按
+    /// `by` 归因——PM 通过控制接口停的开发不能再写成「用户停止了」。
+    ///
+    /// `by` 来自 agent 取消通道携带的停止来源（"user"/"pm"）；None 时按用户处理。
+    /// `target` 是被停止的对象名（「开发」「PM 画原型」等），事件里要写清停的是谁。
+    ///
+    /// 这里是「谁停了谁」的**唯一权威留痕点**：信号层只发中性受理回执，
+    /// 不再发第二条归因事件，避免两条同因事件重复/覆盖，也不把「停止」误标成错误。
+    pub fn manual_stop(&mut self, target: &str, detail: &str, by: Option<&str>) -> Result<()> {
         let detail = detail.trim();
-        let text = if detail.is_empty() {
-            "用户手动暂停".to_string()
+        let who = if by == Some("pm") {
+            "PM 通过控制接口停止了"
         } else {
-            format!("用户手动暂停：{detail}")
+            "用户停止了"
         };
-        self.pause(text.clone())?;
+        // target 以「PM ...」开头时补一个空格，读起来是「用户停止了 PM 写文档」，
+        // 而不是「用户停止了PM 写文档」。
+        let sep = if target.starts_with("PM ") { " " } else { "" };
+        let text = if detail.is_empty() {
+            format!("{who}{sep}{target}")
+        } else {
+            format!("{who}{sep}{target}：{detail}")
+        };
+        // 停止是中性动作，不是失败：用 info 而非 error，避免「[错误]」误标。
+        self.reporter.info(&text);
+        self.state.stop_to_chat(text.clone());
+        self.save()?;
         self.append_event(&text);
-        self.save()
+        Ok(())
     }
 
     /// 会话实际使用的 agent 配置：CLI 类型以建立会话时的绑定为准，
@@ -399,9 +449,9 @@ impl Runner {
     }
 
     /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
+    ///
+    /// 只有讨论与交付两档允许重试：执行阶段没有「半截子 PM 回复」可补。
     pub async fn retry_last_chat(&mut self) -> Result<String> {
-        // 交付后的续聊同样要能补一次回复：讨论与交付都不是「半截子执行阶段」，
-        // 只有它们会被 `paused_from().resume_by_chat()` 唤醒后落到这里。
         if !self.state.status.resume_by_chat() {
             bail!("当前阶段没有需要重试的 PM 回复");
         }
@@ -420,7 +470,7 @@ impl Runner {
         images: &[String],
         readonly: bool,
         append_user: bool,
-        resumed: bool,
+        retried: bool,
     ) -> Result<String> {
         let message = message.trim();
         // 只发图不打字是合法的一条消息；文字和图片都空才算空。
@@ -430,21 +480,6 @@ impl Runner {
         if self.state.status.is_busy() && !readonly {
             bail!("当前任务正在执行，暂不能聊天");
         }
-        // 暂停后用户直接说话＝继续：先把状态拨回暂停前的讨论/交付阶段，再回答。
-        // 不拨的话 PM 一边干活、界面一边显示「已暂停」，`/control/*` 也会因为
-        // 「暂停中不能派发」把 PM 顶回来（历史事故：PM 只好去猜 `/pause` 是不是开关，
-        // 结果把自己的进程树杀了）。
-        //
-        // 只有 `resume_by_chat()` 那两档会被唤醒；被开发/检查打断的暂停走
-        // `chat_readonly`，根本进不到这里。
-        let wake_from = (!readonly && self.state.status == StageStatus::Paused)
-            .then(|| self.state.paused_from())
-            .flatten()
-            .filter(|from| from.resume_by_chat());
-        if let Some(from) = wake_from {
-            self.set_status(from, "用户继续对话")?;
-        }
-
         // 聊天前后比对文档内容：PM 被允许在讨论阶段自己改 `docs/` 下的文件
         // （改文案、补边界条件），改完必须再挂一次附件，否则用户不知道改了什么、
         // 也没地方点开看。只读聊天不写文件，不用取快照。
@@ -504,11 +539,11 @@ impl Runner {
         let (doc_edit_rule, action_rule) = if readonly {
             (
                 format!(
-                    "当前是「{}」阶段，PM 或开发正在执行。你只能只读回答用户问题：可以读文件和 `logs/timeline.md`，不要写任何文件、不要运行修改命令。用户要求停下时，执行下面的暂停接口。",
+                    "当前是「{}」阶段，PM 或开发正在执行。你只能只读回答用户问题：可以读文件和 `logs/timeline.md`，不要写任何文件、不要运行修改命令。用户明确要求停下时，执行下面的停止接口。",
                     self.state.status.label()
                 ),
                 format!(
-                    "# 控制接口\n\n暂停正在执行的任务：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/pause \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n从暂停处继续（任务已暂停时用）：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/resume \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n只有返回 202 才能说「已暂停 / 已继续」；返回 409 时把 `error` 里的中文原因转述给用户。任务已经是暂停态时 `/pause` 会返回 409「已经处于暂停状态」，那不是故障，用户要的是继续就调 `/resume`。\n"
+                    "# 控制接口\n\n停止开发（任务回到空闲，旧任务作废；用户明确说「停下/别做了/取消」时才用）：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/stop \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n只有返回 202 才能说「已受理停止」；返回 409 时把 `error` 里的中文原因转述给用户，不要反复试探。没有「暂停/继续」的概念：停止就是停止，想让开发接着干就重新派单。\n"
                 ),
             )
         } else {
@@ -541,9 +576,8 @@ impl Runner {
                 ("MESSAGE", message_for_model),
             ],
         );
-        if resumed {
-            prompt.push_str(RESUME_NOTE);
-            prompt.push_str("这是对最后一条用户消息的恢复回答；不要要求用户重复输入。\n");
+        if retried {
+            prompt.push_str("\n\n这是对最后一条用户消息的补答（上一轮没有拿到你的回复）；不要要求用户重复输入。\n");
         }
 
         let result = match self.run_pm("chat", prompt).await {
@@ -552,15 +586,16 @@ impl Runner {
                 if readonly {
                     bail!("PM 调用失败：{err}");
                 }
-                self.pause(format!("调用 PM 失败：{err:#}"))?;
-                return Ok("PM 调用失败，已暂停。".to_string());
+                self.stop(format!("PM 回复失败，已停下：{err:#}"))?;
+                return Ok("PM 回复失败，已停下。".to_string());
             }
         };
         if result.cancelled {
             if !readonly {
-                self.manual_pause("")?;
+                // 聊天被停：按取消通道里的来源归因，并写清停的是 PM 这一轮。
+                self.manual_stop("PM 这一轮回复", "", result.cancelled_by.as_deref())?;
             }
-            bail!("用户手动暂停");
+            bail!("PM 回复被停止");
         }
         if let Some(err) = &result.error {
             self.reporter.warn(err);
@@ -611,7 +646,6 @@ impl Runner {
 
     /// 阶段一：PM 产出三份文档。`goal` 是 PM 派发时写下的范围，空则按用户最新要求。
     pub async fn generate_docs(&mut self, goal: &str) -> Result<()> {
-        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::DocsGenerating, "开始产出需求文档")?;
         self.state.begin_job("docs", "pm");
         self.save()?;
@@ -640,20 +674,17 @@ impl Runner {
                     "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请修正后重写三份文档。\n"
                 ));
             }
-            if resuming {
-                prompt.push_str(RESUME_NOTE);
-            }
 
             let result = match self.run_pm(&format!("docs-{}", attempt + 1), prompt).await {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
-                    self.pause(format!("调用 PM 失败：{err:#}"))?;
+                    self.stop(format!("PM 写文档失败，已停下：{err:#}"))?;
                     return Ok(());
                 }
             };
             if result.cancelled {
-                self.manual_pause("")?;
+                self.manual_stop("PM 写文档", "", result.cancelled_by.as_deref())?;
                 return Ok(());
             }
             if let Some(err) = &result.error {
@@ -689,16 +720,15 @@ impl Runner {
         }
 
         self.state.end_job();
-        self.pause(format!(
-            "文档产出失败（已重试 {retries} 次）：{last_reason}"
+        self.stop(format!(
+            "文档产出失败（已重试 {retries} 次），可让 PM 重试：{last_reason}"
         ))?;
         Ok(())
     }
 
-    /// 阶段一·五：PM 产出原型图，供用户审核。返回 false 表示已暂停。
+    /// 阶段一·五：PM 产出原型图，供用户审核。返回 false 表示已停止。
     /// `goal` 是 PM 派发时写下的页面范围，空则按需求文档与用户最新要求。
     async fn generate_prototype(&mut self, goal: &str) -> Result<bool> {
-        let resuming = self.state.status == StageStatus::Paused;
         self.set_status(StageStatus::Prototyping, "开始产出原型图")?;
         self.state.begin_job("prototype", "pm");
         self.save()?;
@@ -722,21 +752,18 @@ impl Runner {
                 ("GOAL", goal_block),
             ],
         );
-        let mut full_prompt = prompt;
-        if resuming {
-            full_prompt.push_str(RESUME_NOTE);
-        }
+        let full_prompt = prompt;
 
         let result = match self.run_pm("prototype", full_prompt).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.pause(format!("调用 PM 画原型失败：{err:#}"))?;
+                self.stop(format!("PM 画原型失败，已停下：{err:#}"))?;
                 return Ok(false);
             }
         };
         if result.cancelled {
-            self.manual_pause("")?;
+            self.manual_stop("PM 画原型", "", result.cancelled_by.as_deref())?;
             return Ok(false);
         }
         if let Some(err) = &result.error {
@@ -748,8 +775,8 @@ impl Runner {
         }
         if !self.ws.validate_prototype() {
             self.state.end_job();
-            self.pause(format!(
-                "原型未产出任何 HTML 文件，请重试：{}",
+            self.stop(format!(
+                "原型未产出任何 HTML 文件，可重新派发：{}",
                 self.ws.prototype_display()
             ))?;
             return Ok(false);
@@ -790,13 +817,10 @@ impl Runner {
     ///
     /// 这是旁路动作：完成后回到进入前的阶段，既不推进也不打断主流程。
     pub async fn run_context(&mut self) -> Result<()> {
-        let resuming = self.state.status == StageStatus::Paused;
         // 说明书是旁路动作，记住进入前的阶段，写完好原路返回。
-        let before = if self.state.status == StageStatus::ContextGenerating
-            || (resuming && self.state.paused_from() == Some(StageStatus::ContextGenerating))
-        {
+        let before = if self.state.status == StageStatus::ContextGenerating {
             self.state.context_prev.unwrap_or(StageStatus::Chatting)
-        } else if self.state.status.is_busy() || self.state.status == StageStatus::Paused {
+        } else if self.state.status.is_busy() {
             StageStatus::Chatting
         } else {
             self.state.status
@@ -811,7 +835,7 @@ impl Runner {
         let code_dir = self.ws.code_dir();
         if !code_dir.is_dir() {
             self.state.end_job();
-            self.pause(format!("项目目录不存在：{}", self.ws.code_display()))?;
+            self.stop(format!("项目目录不存在：{}", self.ws.code_display()))?;
             return Ok(());
         }
 
@@ -846,9 +870,6 @@ impl Runner {
                     "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请补全后重写。\n"
                 ));
             }
-            if resuming {
-                prompt.push_str(RESUME_NOTE);
-            }
 
             let result = match self
                 .run_pm(&format!("context-{}", attempt + 1), prompt)
@@ -857,12 +878,12 @@ impl Runner {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
-                    self.pause(format!("调用 PM 失败：{err:#}"))?;
+                    self.stop(format!("PM 生成说明书失败，已停下：{err:#}"))?;
                     return Ok(());
                 }
             };
             if result.cancelled {
-                self.manual_pause("")?;
+                self.manual_stop("PM 生成说明书", "", result.cancelled_by.as_deref())?;
                 return Ok(());
             }
             if let Some(err) = &result.error {
@@ -895,13 +916,13 @@ impl Runner {
         }
 
         self.state.end_job();
-        self.pause(format!(
-            "项目说明书生成失败（已重试 {retries} 次）：{last_reason}"
+        self.stop(format!(
+            "项目说明书生成失败（已重试 {retries} 次），可重试：{last_reason}"
         ))?;
         Ok(())
     }
 
-    /// 阶段二：开发首次实现。返回 false 表示已暂停。
+    /// 阶段二：开发首次实现。返回 false 表示已停止。
     async fn dev_phase(&mut self) -> Result<bool> {
         self.set_status(StageStatus::DevRunning, "开发开始实现")?;
         self.state.begin_job("dev", "dev");
@@ -937,7 +958,7 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.pause(format!("调用开发失败：{err:#}"))?;
+                self.stop(format!("开发启动失败，已停下：{err:#}"))?;
                 return Ok(false);
             }
         };
@@ -946,7 +967,9 @@ impl Runner {
             self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
         }
         if result.cancelled {
-            self.manual_pause("")?;
+            // PM 通过 /control/stop 停开发时，来源随取消通道送到这里，
+            // 写成「PM 通过控制接口停止了开发」而不是「用户停止了开发」。
+            self.manual_stop("开发", "", result.cancelled_by.as_deref())?;
             return Ok(false);
         }
         self.reporter.info(&format!(
@@ -956,15 +979,15 @@ impl Runner {
         ));
         if let Some(err) = &result.error {
             self.state.end_job();
-            self.pause(format!(
-                "开发执行失败：{}（{err}）",
+            self.stop(format!(
+                "开发执行失败：{}（{err}）。可让 PM 重新派单或直接重试",
                 result.describe_failure()
             ))?;
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report(), 50) {
             self.state.end_job();
-            self.pause(format!(
+            self.stop(format!(
                 "开发未产出 report/REPORT.md，无法判定完成；事件流：{}",
                 result.stdout_log.display()
             ))?;
@@ -1005,7 +1028,12 @@ impl Runner {
     /// 会出现"PM 说已交给开发，实际在写文档"的自相矛盾。
     ///
     /// 用户原话只作背景留档，开发实际执行的是 PM 写的派工单 `assign/ASSIGN.md`。
-    pub async fn run_assigned(&mut self, brief: &str, reason: &str, new_session: bool) -> Result<()> {
+    pub async fn run_assigned(
+        &mut self,
+        brief: &str,
+        reason: &str,
+        new_session: bool,
+    ) -> Result<()> {
         let brief = brief.trim();
         if brief.is_empty() {
             bail!("派工单为空，无法派发开发");
@@ -1058,7 +1086,8 @@ impl Runner {
             }
         }
         self.generate_docs(goal).await?;
-        if self.state.status == StageStatus::Paused {
+        if !self.ws.validate_docs().ok {
+            // 文档失败已在 generate_docs 里停止并落盘，这里不再往下走收尾。
             return Ok(());
         }
         self.finish_plan()
@@ -1103,8 +1132,8 @@ impl Runner {
 
             self.state.reject_count += 1;
             if self.state.reject_count > self.state.max_reject_count {
-                self.pause(format!(
-                    "打回次数已达上限（{} 次），需要人工介入仲裁",
+                self.stop(format!(
+                    "打回次数已达上限（{} 次），需要人工介入：请检查最新检查报告后给 PM 明确指示",
                     self.state.max_reject_count
                 ))?;
                 return Ok(());
@@ -1116,7 +1145,7 @@ impl Runner {
         }
     }
 
-    /// 单轮 PM 检查。返回 None 表示已暂停（错误已落盘）。
+    /// 单轮 PM 检查。返回 None 表示已停止（错误已落盘）。
     async fn review_round(&mut self) -> Result<Option<(u32, CheckVerdict)>> {
         let round = self.ws.next_review_round();
         self.set_status(StageStatus::Reviewing, &format!("第 {round} 次检查"))?;
@@ -1146,12 +1175,12 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.pause(format!("调用 PM 检查失败：{err:#}"))?;
+                self.stop(format!("PM 检查启动失败，可点重试：{err:#}"))?;
                 return Ok(None);
             }
         };
         if result.cancelled {
-            self.manual_pause("")?;
+            self.manual_stop("PM 检查", "", result.cancelled_by.as_deref())?;
             return Ok(None);
         }
         if let Some(err) = &result.error {
@@ -1169,8 +1198,8 @@ impl Runner {
         if verdict.is_none() {
             if let Some(err) = &result.error {
                 self.state.end_job();
-                self.pause(format!(
-                    "PM 检查调用失败，未产出检查结论：{}（{err}）",
+                self.stop(format!(
+                    "PM 检查调用失败，未产出检查结论，可点重试：{}（{err}）",
                     result.describe_failure()
                 ))?;
                 return Ok(None);
@@ -1198,7 +1227,7 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.pause(format!("补发检查结论失败：{err:#}"))?;
+                    self.stop(format!("补发检查结论失败，可点重试：{err:#}"))?;
                     return Ok(None);
                 }
             }
@@ -1210,7 +1239,7 @@ impl Runner {
                 .as_deref()
                 .unwrap_or("模型没有输出 CHECK 结论行");
             self.state.end_job();
-            self.pause(format!(
+            self.stop(format!(
                 "PM 检查没有给出 CHECK: PASS / CHECK: FAIL 结论，无法自动判定（{detail}）"
             ))?;
             return Ok(None);
@@ -1239,7 +1268,7 @@ impl Runner {
                     }
                     if !review_path.is_file() {
                         self.state.end_job();
-                        self.pause(format!(
+                        self.stop(format!(
                             "PM 检查结论没有写入 {}，无法作为验收依据",
                             self.ws.review_relative(round)
                         ))?;
@@ -1248,7 +1277,7 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.pause(format!("补写 PM 检查报告失败：{err:#}"))?;
+                    self.stop(format!("补写 PM 检查报告失败，可点重试：{err:#}"))?;
                     return Ok(None);
                 }
             }
@@ -1290,7 +1319,7 @@ impl Runner {
         Ok(Some((round, verdict)))
     }
 
-    /// 单轮打回修复。返回 false 表示已暂停。
+    /// 单轮打回修复。返回 false 表示已停止。
     async fn fix_round(&mut self, review_round: u32, reject_no: u32) -> Result<bool> {
         self.set_status(
             StageStatus::DevFixing,
@@ -1327,7 +1356,7 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.pause(format!("调用开发修复失败：{err:#}"))?;
+                self.stop(format!("开发修复启动失败，可点重试：{err:#}"))?;
                 return Ok(false);
             }
         };
@@ -1335,12 +1364,12 @@ impl Runner {
             self.state.set_dev_session(Some(id.clone()));
         }
         if fix_result.cancelled {
-            self.manual_pause("")?;
+            self.manual_stop("开发修复", "", fix_result.cancelled_by.as_deref())?;
             return Ok(false);
         }
         if let Some(err) = &fix_result.error {
             self.state.end_job();
-            self.pause(format!(
+            self.stop(format!(
                 "开发修复执行失败：{}（{err}）",
                 fix_result.describe_failure()
             ))?;
@@ -1348,7 +1377,7 @@ impl Runner {
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report(), 50) {
             self.state.end_job();
-            self.pause(format!(
+            self.stop(format!(
                 "开发修复后未更新 report/REPORT.md；事件流：{}",
                 fix_result.stdout_log.display()
             ))?;
@@ -1365,53 +1394,6 @@ impl Runner {
             self.ws.relative_display(&archived.display().to_string())
         ));
         Ok(true)
-    }
-
-    /// 从暂停处继续：执行阶段重跑该阶段，讨论阶段则重试 PM 回复。
-    pub async fn resume_paused(&mut self) -> Result<()> {
-        let Some(from) = self.state.paused_from() else {
-            bail!("任务不是从某个阶段暂停的，无法继续");
-        };
-        match from {
-            StageStatus::DocsGenerating => {
-                self.generate_docs("").await?;
-                // 继续只把文档写完，仍然要等用户审核，不能顺着旧逻辑直接开发。
-                if self.state.status != StageStatus::Paused {
-                    self.finish_plan()?;
-                }
-                Ok(())
-            }
-            StageStatus::Prototyping => {
-                if !self.generate_prototype("").await? {
-                    return Ok(());
-                }
-                if self.state.status != StageStatus::Paused {
-                    self.finish_prototype()?;
-                }
-                Ok(())
-            }
-            StageStatus::ContextGenerating => self.run_context().await,
-            StageStatus::DevRunning | StageStatus::Paused => self.dev_and_review().await,
-            StageStatus::Reviewing => self.review_loop().await,
-            StageStatus::DevFixing => {
-                let review_round = self.ws.next_review_round().saturating_sub(1).max(1);
-                let reject_no = self.state.reject_count.max(1);
-                if !self.fix_round(review_round, reject_no).await? {
-                    return Ok(());
-                }
-                self.review_loop().await
-            }
-            StageStatus::Chatting | StageStatus::Delivered => {
-                self.set_status(from, "从暂停继续")?;
-                // 没有待回复的消息是正常情况（不是失败）：用户点「继续」只是想
-                // 回到原阶段接着聊，不该把整条路径当成错误吞掉或吞成 Err。
-                if chat::last_pending_user(&chat::load(&self.ws.chat_path())).is_none() {
-                    self.reporter.info("没有待重试的用户消息，已回到原阶段");
-                    return Ok(());
-                }
-                self.retry_last_chat().await.map(|_| ())
-            }
-        }
     }
 
     /// 受控提交：只提交项目目录里当前确实有改动的文件。
@@ -1638,7 +1620,7 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
             if from == StageStatus::Reviewing {
                 Some("检查通过，已自动交付。".to_string())
             } else {
-                // 从暂停回来（`用户继续对话`）不该再宣称一次「已交付」。
+                // 重试补答等路径回到交付态不该再宣称一次「已交付」。
                 None
             }
         }
@@ -1764,28 +1746,28 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
 
 {{BACKGROUND_RULE}}
 
-## 6. 查询进度 / 继续 / 暂停 / 提交
+## 6. 查询进度 / 停止 / 提交
 
 ```bash
 curl -s {{BASE}}/status -H "X-AiTeam-Token: {{TOKEN}}"
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/resume -H "X-AiTeam-Token: {{TOKEN}}"
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/pause -H "X-AiTeam-Token: {{TOKEN}}"
+curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/stop -H "X-AiTeam-Token: {{TOKEN}}"
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{TOKEN}}"
 ```
 
-- `/status` 返回 `state`（idle/running/queued/paused/delivered）、`stage`、`agent`、`chatRunning`；判断「有没有人在跑」要看 `agent` 与 `chatRunning`，不要只看 `state`；
-- **任务处于暂停时，用户说「继续 / 接着做 / 我刚才说错了」，调 `/resume`**，它会把任务恢复到暂停前的阶段并继续执行。不要拿 `/pause` 试开关：暂停态下调 `/pause` 一律 409，它不会「反向解锁」；
+- `/status` 返回 `state`（idle/running/queued/delivered）、`stage`、`agent`、`chatRunning`；判断「有没有人在跑」要看 `agent` 与 `chatRunning`，不要只看 `state`；
+- `/stop` **停止开发进程**（任务回到空闲，旧任务作废）。只有一种情况允许调它：**用户明确说「停下 / 别做了 / 取消这次开发」**。不满足就不要调 `/stop`，更**不要拿 `/stop` 试探状态**：没有在跑的开发时它会返回 409；
+- **没有「暂停」这个概念**：停止就是停止，没有「冻结后原样复活」。想继续，就重新派单（开发会按最新任务书和磁盘上已有的成果对齐着干，不会从零重来）；
+- **开发正在跑、而你想换任务书时，直接调 `/dev` 派新单即可**：框架会立即停掉旧开发、替换任务书并重启（事件流会出现「PM 派发了新任务书，替换了执行中的旧任务」），不需要先停再派，也不会被「正在运行中」拒绝，且**不等你说完话就生效**。
 
 # 返回值语义（必须遵守）
 
-- **202 只代表「已受理、已排队」，不代表已经做完**：真正的执行发生在**本轮回复结束、你退出之后**，此刻目录里还没有任何产物；不要立刻查状态说"没启动"；
-- **202 `/dev`**：只能说「已排入开发队列，马上开始」，不能说「已完成」；
+- **202 `/dev` 立即生效**：**无论开发空闲还是正在跑，都不等你说完话就启动**——空闲时立刻拉起开发，正在跑时立刻停旧换单重启。受理不等于做完，产物以磁盘文件与框架事件为准；
 - **202 `/plan`**：只能说「已开始整理需求文档，写完会自动通知你」；只有框架事件「三份文档已生成」出现后，才能说文档已生成；
 - **202 `/prototype`**：只能说「已开始画原型图，画完会自动通知你」；只有框架事件「原型已生成」出现后，才能说原型已生成；
-- **202 `/resume`**：只代表「已从暂停处继续」，还没做完；进度以 `/status` 与后续框架事件为准。
+- **202 `/stop`**：只代表「已受理」，开发真正停下以框架事件为准；
 - **任何「已生成 / 已完成 / 已交付」都必须有证据**：要么是磁盘上真实存在的文件，要么是框架写入的事件；202 不是证据，你的推测更不是；
 - **400**：派工单太短或不合格，按 `error` 提示把「目标 / 范围 / 不做 / 验收」写全后重发，不要照抄用户原话；
-- **409**：把 `error` 里的中文原因原样转述（例如「正在运行中，请先停止开发」），不得声称已派发；
+- **409**：把 `error` 里的中文原因原样转述（例如「PM 正在回复，请稍候」），不得声称已派发；
 - **401**：令牌不对，告诉用户鉴权失败，不要反复重试。
 "#;
 
@@ -1815,14 +1797,11 @@ mod tests {
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
     }
 
-    /// 从暂停回来不是交付：`paused(delivered) --用户继续对话--> delivered`
-    /// 再喊一次「已自动交付」会让人以为又交付了一遍。
+    /// 重试补答等路径回到交付态不是交付：再喊一次「已自动交付」会让人以为又交付了一遍。
     #[test]
-    fn resume_from_pause_does_not_announce_delivery() {
-        assert!(
-            stage_event_text(StageStatus::Paused, StageStatus::Delivered, "用户继续对话").is_none()
-        );
-        assert!(stage_event_text(StageStatus::Paused, StageStatus::Chatting, "").is_none());
+    fn retry_path_does_not_announce_delivery() {
+        assert!(stage_event_text(StageStatus::Delivered, StageStatus::Delivered, "补答").is_none());
+        assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
     }
 
     /// 长跑进程规则必须给出可抄的托管接口，且占位符全部替换干净。
@@ -1849,11 +1828,21 @@ mod tests {
         assert!(!rule.contains("{{"));
     }
 
-    /// 202 只是受理：控制接口说明里不许出现“已生成/已完成”这种越权结论。
+    /// 新语义：控制接口里没有 pause/resume，只有 stop；换单走 /dev 直派。
+    #[test]
+    fn control_rule_has_no_pause_resume_and_explains_replace() {
+        let rule = control_rule("http://127.0.0.1:8787", "t", "D", "T");
+        assert!(!rule.contains("/pause"));
+        assert!(!rule.contains("/resume"));
+        assert!(rule.contains("/stop"));
+        assert!(rule.contains("直接调 `/dev` 派新单"));
+    }
+
+    /// 202 /dev 立即生效：控制接口说明里不许出现“已生成/已完成”这种越权结论。
     #[test]
     fn control_rule_never_claims_completion_on_202() {
         let rule = control_rule("http://127.0.0.1:8787", "t", "D", "T");
-        assert!(rule.contains("已受理"));
+        assert!(rule.contains("立即生效"));
         assert!(!rule.contains("原型已生成，请审核"));
         assert!(!rule.contains("文档已生成，请审核"));
         assert!(!rule.contains("可以说「已交给开发」"));

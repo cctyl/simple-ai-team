@@ -2488,21 +2488,13 @@ body.panel-resizing {
   cursor: not-allowed;
 }
 
-/* 同一个按钮：执行中变暂停，暂停中变继续 */
-.send.is-pause {
+/* 同一个按钮：执行中变停止（停止即回空闲，没有继续态） */
+.send.is-stop {
   background: #dc2626;
 }
 
-.send.is-pause:hover:not(:disabled) {
+.send.is-stop:hover:not(:disabled) {
   background: #b91c1c;
-}
-
-.send.is-resume {
-  background: #16a34a;
-}
-
-.send.is-resume:hover:not(:disabled) {
-  background: #15803d;
 }
 
 /* 手动压缩：工具行里的这个只压 PM（这一行就是和 PM 的对话） */
@@ -3114,6 +3106,29 @@ body.panel-resizing {
 .agent-main {
   min-width: 0;
   flex: 1;
+}
+
+/* 执行者行尾的停止键：挂在谁的名下就停谁，只在该角色执行时出现 */
+.agent-stop {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #dc2626;
+  cursor: pointer;
+}
+
+.agent-stop svg {
+  width: 13px;
+  height: 13px;
+}
+
+.agent-stop:hover {
+  background: #fef2f2;
 }
 
 .agent-name {
