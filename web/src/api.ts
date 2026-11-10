@@ -126,9 +126,23 @@ export interface ActivityEvent {
   taskId: string
   at: string
   /** `sync` 是「对话文件有新消息，重读一次」的纯同步信号，不进轨迹面板。 */
-  kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat' | 'sync'
+  kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat' | 'sync' | 'event'
   agent?: string | null
   text: string
+  /**
+   * 该事件在会话 `timeline.md` 里的绝对序号（从 0 起）。
+   *
+   * 只有真正落进时间线的事件才有：`sync` / `chat` 这类纯信号没有序号，
+   * 前端据此把它们排除在轨迹条数之外，也用它判断分页窗口是否首尾相接。
+   */
+  seq?: number
+}
+
+/** 轨迹分页结果：`total` 是整条时间线的事件总数，`offset` 是本页首条的绝对序号。 */
+export interface ActivityPage {
+  total: number
+  offset: number
+  events: ActivityEvent[]
 }
 
 export interface FileEntry {
@@ -341,8 +355,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target, instructions }),
     }),
-  activity: (id: string, limit = 300) =>
-    request<ActivityEvent[]>(`/tasks/${id}/activity?limit=${limit}`),
+  /**
+   * 轨迹分页：`offset` 是首条事件的绝对序号，省略则取最后 `limit` 条。
+   * 后端按事件（不是按行）截断，并回传总数供面板显示。
+   */
+  activity: (id: string, opts: { offset?: number; limit?: number } = {}) => {
+    const limit = opts.limit ?? 100
+    const offset = opts.offset === undefined ? '' : `&offset=${opts.offset}`
+    return request<ActivityPage>(`/tasks/${id}/activity?limit=${limit}${offset}`)
+  },
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
   /** 用系统默认文件管理器打开本会话的产物目录（`.ai-team/task-*`）。 */
   openArtifactDir: (id: string) => request<void>(`/tasks/${id}/open`, { method: 'POST' }),

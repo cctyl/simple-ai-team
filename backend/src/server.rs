@@ -241,6 +241,7 @@ impl AppState {
             kind: "chat".to_string(),
             agent: Some("pm".to_string()),
             text,
+            seq: None,
         });
     }
 
@@ -256,6 +257,7 @@ impl AppState {
             kind: "sync".to_string(),
             agent: None,
             text: "对话已更新".to_string(),
+            seq: None,
         });
     }
 
@@ -292,6 +294,7 @@ impl AppState {
             kind: "info".to_string(),
             agent: None,
             text,
+            seq: None,
         });
     }
 
@@ -351,6 +354,7 @@ impl AppState {
             kind: "info".to_string(),
             agent: None,
             text: format!("已受理{by}的停止请求（{target}），进程正在安全终止"),
+            seq: None,
         });
     }
 
@@ -1914,32 +1918,61 @@ async fn list_files(
 
 #[derive(Debug, Deserialize)]
 struct ActivityQuery {
+    /// 本页首条事件的绝对序号（从 0 起）。缺省取最后 `limit` 条。
+    offset: Option<usize>,
     #[serde(default = "default_activity_limit")]
     limit: usize,
 }
 
 fn default_activity_limit() -> usize {
-    300
+    100
+}
+
+/// 轨迹分页结果。
+///
+/// `total` 是整条时间线上的事件**总数**（不是行数，也不受本页大小影响），
+/// 前端用它显示「轨迹 N 条」，因此这个数字只增不减；`offset` 是本页首条
+/// 事件在整条时间线里的绝对序号，前端据此向上 / 向下翻页。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityPage {
+    total: usize,
+    offset: usize,
+    events: Vec<crate::timeline::TimelineEvent>,
 }
 
 /// 从 logs/timeline.md 回放历史动作（页面刷新后仍能看 AI 做了什么）。
+///
+/// 按**事件**而不是按行分页：时间线里有空行与阶段标题的装饰行，按行截断会
+/// 让「最后 300 行」只对应二百多条事件，前端看到的轨迹条数就会莫名其妙地
+/// 比实际少一截。
 async fn activity_history(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ActivityQuery>,
-) -> Result<Json<Vec<crate::timeline::TimelineEvent>>, ApiError> {
+) -> Result<Json<ActivityPage>, ApiError> {
     let ws = open_ws(&app, &id)?;
     let raw = std::fs::read_to_string(ws.timeline_path()).unwrap_or_default();
-    let limit = query.limit.clamp(1, 1000);
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    let mut events = Vec::new();
-    for line in &lines[start..] {
-        if let Some(event) = parse_timeline_line(line, &id) {
-            events.push(event);
+    let mut all = Vec::new();
+    for line in raw.lines() {
+        if let Some(mut event) = crate::timeline::parse_line(line, &id) {
+            // 序号就是它在时间线里的下标，与 SSE 上的 `seq` 同一坐标系。
+            event.seq = Some(all.len() as u64);
+            all.push(event);
         }
     }
-    Ok(Json(events))
+    let total = all.len();
+    let limit = query.limit.clamp(1, 1000);
+    let offset = query
+        .offset
+        .unwrap_or_else(|| total.saturating_sub(limit))
+        .min(total);
+    let events = all.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(ActivityPage {
+        total,
+        offset,
+        events,
+    }))
 }
 
 /// 会话是不是在 `minutes` 分钟内创建的（用于复用空会话的判断）。
@@ -1947,42 +1980,6 @@ fn created_within_minutes(created_at: &str, minutes: i64) -> bool {
     chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%d %H:%M:%S")
         .map(|created| (chrono::Local::now().naive_local() - created).num_minutes() <= minutes)
         .unwrap_or(false)
-}
-
-fn parse_timeline_line(line: &str, task_id: &str) -> Option<crate::timeline::TimelineEvent> {
-    let line = line.trim_end();
-    if let Some(title) = line.strip_prefix("## ") {
-        return Some(crate::timeline::TimelineEvent {
-            task_id: task_id.to_string(),
-            at: "—".to_string(),
-            kind: "stage".to_string(),
-            agent: None,
-            text: title.to_string(),
-        });
-    }
-    let rest = line.strip_prefix("- ")?;
-    if rest.len() < 20 {
-        return None;
-    }
-    let at = rest[11..19].to_string();
-    let body = &rest[20..];
-    let (tag, text) = match body.strip_prefix('[').and_then(|s| s.split_once("] ")) {
-        Some((tag, text)) => (tag, text),
-        None => ("调度器", body),
-    };
-    let (kind, agent) = match tag {
-        "调度器" => ("info", None),
-        "警告" => ("warn", None),
-        "错误" => ("error", None),
-        other => ("action", Some(other.to_string())),
-    };
-    Some(crate::timeline::TimelineEvent {
-        task_id: task_id.to_string(),
-        at,
-        kind: kind.to_string(),
-        agent,
-        text: text.to_string(),
-    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2290,6 +2287,7 @@ fn register_intent(
                 kind: "event".to_string(),
                 agent: Some("pm".to_string()),
                 text: text.to_string(),
+                seq: None,
             });
         }
         spawn_dev_now(app, id);

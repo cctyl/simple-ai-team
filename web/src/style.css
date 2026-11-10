@@ -1532,6 +1532,31 @@ body.panel-resizing {
 
 /* 轨迹列表 */
 
+/* 分页提示：内存里只留一段窗口，向上 / 向下滚动各自补一页；也可直接点 */
+.trace-more {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 6px 2px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.trace-more:hover:not(:disabled) {
+  background: var(--bg-soft);
+  color: var(--muted-fg);
+}
+
+.trace-more:disabled {
+  cursor: default;
+}
+
 .trace-row {
   display: grid;
   grid-template-columns: 44px 34px minmax(0, 1fr);

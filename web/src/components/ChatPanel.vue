@@ -9,8 +9,14 @@ import SessionAgents from './SessionAgents.vue'
 const props = defineProps<{
   task: Task | null
   messages: ChatMessage[]
-  /** 动作流水（timeline.md 回放 + SSE），与聊天合并为一条时间轴。 */
+  /** 动作流水的当前窗口（后端按绝对序号分段取回，不是整条时间线）。 */
   events: ActivityEvent[]
+  /** 整条时间线的事件总数：面板上的「轨迹 N 条」只增不减。 */
+  traceTotal: number
+  /** `events[0]` 在整条时间线里的绝对序号。 */
+  traceStart: number
+  /** 轨迹正在翻页（挡住滚动期间的重复请求）。 */
+  traceLoading: boolean
   pendingMessage?: string | null
   sending: boolean
   /** 排队等待发送的消息条数（执行中发消息不再被拦，直接排队）。 */
@@ -39,6 +45,11 @@ const emit = defineEmits<{
   taskRefreshed: [task: Task]
   /** 手动压缩某个角色的会话上下文；工具行只发 pm，dev 由模型弹层发起。 */
   compact: [target: 'pm' | 'dev']
+  /** 轨迹向上 / 向下滚动换页：交给上层按绝对序号补一页。 */
+  traceOlder: []
+  traceNewer: []
+  /** 「回到最新」时窗口不在尾部：让上层直接取最后一页。 */
+  traceLatest: []
 }>()
 const draft = ref('')
 
@@ -347,7 +358,9 @@ function agentLabel(agent: TraceRow['agent']): string {
 
 const traceRows = computed<TraceRow[]>(() =>
   props.events.map((event, index) => ({
-    key: `e${index}-${event.at}`,
+    // 绝对序号做 key：向上翻页后旧行的下标会整体后移，按 index 建 key 会让
+    // 整段重新渲染，滚动位置也就跟着丢了。
+    key: `s${props.traceStart + index}`,
     time: fmtTime(event.at),
     text: event.text,
     agent: eventRole(event),
@@ -356,7 +369,12 @@ const traceRows = computed<TraceRow[]>(() =>
 )
 
 const tab = ref<'chat' | 'trace'>('chat')
-const counts = computed(() => ({ chat: chatRows.value.length, trace: traceRows.value.length }))
+/** 轨迹条数用整条时间线的总数，而不是当前窗口里的行数——它只增不减。 */
+const counts = computed(() => ({ chat: chatRows.value.length, trace: props.traceTotal }))
+/** 上方还有更早的轨迹可翻。 */
+const traceHasOlder = computed(() => props.traceStart > 0)
+/** 下方还有更新的轨迹可翻。 */
+const traceHasNewer = computed(() => props.traceStart + props.events.length < props.traceTotal)
 
 /* ---------- 实时状态：单行原地刷新，不堆叠 ---------- */
 
@@ -470,6 +488,86 @@ function follow(kind: StreamTab, added: number) {
   else unseen[kind] += added
 }
 
+/* ---------- 轨迹分页：内存里只有一段窗口，靠滚动方向换页 ---------- */
+
+/** 距顶部多少像素内就预取更早的一页。 */
+const TOP_GAP = 96
+
+/** 正在请求哪一头。两个方向都可能改动窗口头部，都要把阅读位置对回去。 */
+let pendingPage: 'older' | 'newer' | 'latest' | null = null
+/** 翻页前记下的第一行可见轨迹，换完窗口后按它把位置对回来。 */
+let anchorKey: string | null = null
+let anchorOffset = 0
+
+function captureTraceAnchor() {
+  const el = scroller.value
+  if (!el) return
+  const top = el.getBoundingClientRect().top
+  anchorKey = null
+  for (const row of Array.from(el.querySelectorAll<HTMLElement>('.trace-row[data-key]'))) {
+    const box = row.getBoundingClientRect()
+    if (box.bottom > top + 1) {
+      anchorKey = row.dataset.key ?? null
+      anchorOffset = box.top - top
+      return
+    }
+  }
+}
+
+function restoreTraceAnchor() {
+  const key = anchorKey
+  anchorKey = null
+  if (!key) return
+  void nextTick(() => {
+    const el = scroller.value
+    if (!el) return
+    const row = el.querySelector<HTMLElement>(`[data-key="${key}"]`)
+    if (!row) return
+    const delta = row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchorOffset
+    if (delta) el.scrollTo({ top: el.scrollTop + delta, behavior: 'instant' })
+  })
+}
+
+/** 请求一页；超时兜底清掉标记，别让一次失败的请求把后续实时事件当成翻页。 */
+function requestPage(dir: 'older' | 'newer') {
+  if (props.traceLoading) return
+  pendingPage = dir
+  window.setTimeout(() => {
+    if (pendingPage === dir) pendingPage = null
+  }, 5000)
+  // 向上插、向下追加同时从另一头丢数据，两种情况都可能让视口内容整体位移。
+  captureTraceAnchor()
+  if (dir === 'older') emit('traceOlder')
+  else emit('traceNewer')
+}
+
+function maybePageTrace(el: HTMLElement, atBottom: boolean) {
+  if (props.traceLoading) return
+  if (el.scrollTop <= TOP_GAP) {
+    if (traceHasOlder.value) requestPage('older')
+    return
+  }
+  if (atBottom && traceHasNewer.value) requestPage('newer')
+}
+
+/**
+ * 「回到最新」：窗口本身就不在尾部时，先让上层取最后一页再滚到底。
+ *
+ * 只在本窗口里滚到底是不够的——最新的那些行根本还没加载进内存。
+ */
+function jumpToLatest() {
+  if (tab.value === 'trace' && traceHasNewer.value) {
+    if (props.traceLoading) return
+    pendingPage = 'latest'
+    window.setTimeout(() => {
+      if (pendingPage === 'latest') pendingPage = null
+    }, 5000)
+    emit('traceLatest')
+    return
+  }
+  scrollToLatest()
+}
+
 function onStreamScroll() {
   const el = scroller.value
   if (!el || performance.now() < restoreGuardUntil) return
@@ -478,6 +576,7 @@ function onStreamScroll() {
   pinned[kind] = atBottom
   if (atBottom) unseen[kind] = 0
   else savedTop[kind] = el.scrollTop
+  if (kind === 'trace') maybePageTrace(el, atBottom)
 }
 
 // 对话：新消息只在停在底部时跟随，上翻看历史时不打断。
@@ -485,10 +584,37 @@ watch(
   () => props.messages.length,
   (length, previous) => follow('chat', Math.max(0, length - (previous ?? 0))),
 )
-// 轨迹：同上，按到达顺序追加。
+/**
+ * 轨迹窗口换了内容：实时追加要跟随；分页则不动阅读位置。
+ *
+ * 向后翻（向上滚）还要把锚点行对回原来的屏幕位置——新数据插在上面，
+ * 不补偿的话视口会直接跳到几百行以前。
+ */
 watch(
-  () => props.events.length,
-  (length, previous) => follow('trace', Math.max(0, length - (previous ?? 0))),
+  () => props.events,
+  (next, previous) => {
+    const prevList = previous ?? []
+    const added = next.length - prevList.length
+    if (pendingPage) {
+      const dir = pendingPage
+      pendingPage = null
+      if (dir === 'latest') scrollToLatest('trace')
+      else restoreTraceAnchor()
+      return
+    }
+    if (added > 0) {
+      follow('trace', added)
+      return
+    }
+    // 满窗口时的实时追加：尾部多一条、头部少一条，长度不变但仍算新事件。
+    if (added === 0 && next.length && prevList.length) {
+      const prevLast = prevList[prevList.length - 1]?.seq
+      const last = next[next.length - 1]?.seq
+      if (typeof prevLast === 'number' && typeof last === 'number' && last > prevLast) {
+        follow('trace', last - prevLast)
+      }
+    }
+  },
 )
 // 自己刚发出的消息：属于你主动触发的，直接跟到最后（发出去却看不见才怪）。
 watch(
@@ -503,6 +629,8 @@ watch(
   () => {
     tab.value = 'chat'
     traceDetail.value = null
+    pendingPage = null
+    anchorKey = null
     // 换会话等于换了两条流：两边都重新从「停在底部」开始。
     pinned.chat = true
     pinned.trace = true
@@ -556,7 +684,13 @@ function onKeydown(event: KeyboardEvent) {
       <button type="button" class="ctab" :class="{ on: tab === 'chat' }" @click="tab = 'chat'">
         对话 <span class="n">{{ counts.chat }}</span>
       </button>
-      <button type="button" class="ctab" :class="{ on: tab === 'trace' }" @click="tab = 'trace'">
+      <button
+        type="button"
+        class="ctab"
+        :class="{ on: tab === 'trace' }"
+        :title="`共 ${counts.trace} 条轨迹，当前加载 ${events.length} 条`"
+        @click="tab = 'trace'"
+      >
         轨迹 <span class="n">{{ counts.trace }}</span>
       </button>
       <span class="spacer"></span>
@@ -584,11 +718,21 @@ function onKeydown(event: KeyboardEvent) {
             <h2>还没有轨迹</h2>
             <p>Agent 执行时的 read、write、bash 等动作会实时出现在这里。</p>
           </div>
+          <button
+            v-if="traceHasOlder"
+            type="button"
+            class="trace-more"
+            :disabled="traceLoading"
+            @click="requestPage('older')"
+          >
+            {{ traceLoading ? '正在加载更早的轨迹…' : '向上滚动加载更早的轨迹' }}
+          </button>
           <div
             v-for="row in traceRows"
             :key="row.key"
             class="trace-row"
             :class="[row.kind, { fail: row.text.includes('失败') }]"
+            :data-key="row.key"
             role="button"
             tabindex="0"
             :title="`${row.time} · 点击查看这条轨迹的完整内容`"
@@ -600,6 +744,15 @@ function onKeydown(event: KeyboardEvent) {
             <span class="trace-agent" :class="row.agent">{{ agentLabel(row.agent) }}</span>
             <span class="trace-text">{{ row.text }}</span>
           </div>
+          <button
+            v-if="traceHasNewer"
+            type="button"
+            class="trace-more"
+            :disabled="traceLoading"
+            @click="requestPage('newer')"
+          >
+            {{ traceLoading ? '正在加载更新的轨迹…' : '向下滚动加载更新的轨迹' }}
+          </button>
         </template>
 
         <!-- 对话：PM/你的消息与事件 -->
@@ -763,7 +916,7 @@ function onKeydown(event: KeyboardEvent) {
         v-if="task && !currentPinned"
         type="button"
         class="to-bottom"
-        @click="scrollToLatest()"
+        @click="jumpToLatest()"
       >
         <svg viewBox="0 0 24 24" class="i"><path d="M12 5v13M6 12l6 6 6-6" /></svg>
         <span>回到最新</span>

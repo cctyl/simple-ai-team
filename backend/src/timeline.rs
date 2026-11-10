@@ -3,10 +3,11 @@
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -16,16 +17,80 @@ use tokio::sync::broadcast;
 pub struct TimelineEvent {
     pub task_id: String,
     pub at: String,
-    /// stage / info / warn / error / action / chat / sync
+    /// stage / info / warn / error / action / chat / sync / event
     pub kind: String,
     pub agent: Option<String>,
     pub text: String,
+    /// 该事件在 `timeline.md` 里的绝对序号（从 0 起）。
+    ///
+    /// 只有真正落进时间线的阶段/信息/警告/错误/动作才有：`sync`、`chat` 这类
+    /// 纯信号没有序号。前端据此把它们排除在轨迹条数之外，也用它定位分页窗口。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// 解析 `timeline.md` 的一行，返回 `None` 表示这行不是事件（文件头、空行等）。
+///
+/// 与写入端一一对应：`## 标题` 是 stage，`- 时间 [标签] 正文` 是其余事件。
+/// 序号计数与 Web 分页都依赖这条对应关系，改写入格式时必须同步改这里。
+pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
+    let line = line.trim_end();
+    if let Some(title) = line.strip_prefix("## ") {
+        return Some(TimelineEvent {
+            task_id: task_id.to_string(),
+            at: "—".to_string(),
+            kind: "stage".to_string(),
+            agent: None,
+            text: title.to_string(),
+            seq: None,
+        });
+    }
+    let rest = line.strip_prefix("- ")?;
+    if rest.len() < 20 {
+        return None;
+    }
+    let at = rest[11..19].to_string();
+    let body = &rest[20..];
+    let (tag, text) = match body.strip_prefix('[').and_then(|s| s.split_once("] ")) {
+        Some((tag, text)) => (tag, text),
+        None => ("调度器", body),
+    };
+    let (kind, agent) = match tag {
+        "调度器" => ("info", None),
+        "警告" => ("warn", None),
+        "错误" => ("error", None),
+        other => ("action", Some(other.to_string())),
+    };
+    Some(TimelineEvent {
+        task_id: task_id.to_string(),
+        at,
+        kind: kind.to_string(),
+        agent,
+        text: text.to_string(),
+        seq: None,
+    })
+}
+
+/// `timeline.md` 里的事件条数（注意不是行数：空行与文件头不算）。
+pub fn event_count(path: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    text.lines()
+        .filter(|line| parse_line(line, "").is_some())
+        .count() as u64
 }
 
 /// 进程内事件总线：SSE 实时推送 + 最近事件回放。
 pub struct EventBus {
     tx: broadcast::Sender<TimelineEvent>,
     ring: Mutex<VecDeque<TimelineEvent>>,
+    /// 每个任务的时间线序号发号器。
+    ///
+    /// 必须由总线持有而不是各个 reporter 自己数：同一会话的「后台长任务」与
+    /// 「PM 聊天」可能同时在跑，各数各的会发出重复序号，前端就会把后一条当成
+    /// 回放丢掉（轨迹少一行、总数也对不上）。
+    seq: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
 impl EventBus {
@@ -34,7 +99,24 @@ impl EventBus {
         Arc::new(Self {
             tx,
             ring: Mutex::new(VecDeque::new()),
+            seq: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 取某个任务的下一个时间线序号。
+    ///
+    /// `base` 只在首次登记时生效（磁盘上已有的事件数）；之后同一个任务的
+    /// 所有 reporter 共用同一个发号器。
+    pub fn next_timeline_seq(&self, task_id: &str, base: u64) -> u64 {
+        let counter = {
+            let Ok(mut map) = self.seq.lock() else {
+                return base;
+            };
+            map.entry(task_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(base)))
+                .clone()
+        };
+        counter.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn publish(&self, event: TimelineEvent) {
@@ -74,6 +156,9 @@ pub struct Reporter {
     console: bool,
     bus: Option<Arc<EventBus>>,
     task_id: Option<String>,
+    /// 建立 reporter 时磁盘上已有的事件数：只在首次登记发号器时用作起点，
+    /// 保证 SSE 里的 `seq` 与 `/activity` 分页的偏移量是同一个坐标系。
+    seq_base: u64,
 }
 
 impl Reporter {
@@ -97,6 +182,9 @@ impl Reporter {
         let timeline_path = logs_dir.join("timeline.md");
         let scheduler_path = logs_dir.join("scheduler.log");
         let fresh = !timeline_path.exists();
+        // 序号必须接着磁盘上已有的事件数走：同一会话会反复新建 reporter
+        // （每一轮聊天 / 每个阶段一个），从 0 重来会让 SSE 的 seq 与分页偏移错位。
+        let seq_base = event_count(&timeline_path);
         let timeline = OpenOptions::new()
             .create(true)
             .append(true)
@@ -114,6 +202,7 @@ impl Reporter {
             console: true,
             bus,
             task_id,
+            seq_base,
         };
         if fresh {
             reporter.write_files("# 任务时间线\n\n", "=== 调度器日志 ===\n");
@@ -129,6 +218,7 @@ impl Reporter {
             console: true,
             bus: None,
             task_id: None,
+            seq_base: 0,
         })
     }
 
@@ -142,6 +232,7 @@ impl Reporter {
             kind: kind.to_string(),
             agent: agent.map(str::to_string),
             text: text.to_string(),
+            seq: Some(bus.next_timeline_seq(task_id, self.seq_base)),
         });
     }
 
@@ -248,6 +339,7 @@ impl Reporter {
             kind: "sync".to_string(),
             agent: None,
             text: "对话已更新".to_string(),
+            seq: None,
         });
     }
 }
@@ -301,6 +393,46 @@ mod tests {
 
         // 没有总线（如 doctor 的 console-only reporter）时不能 panic。
         Reporter::console_only().chat_changed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：轨迹条数必须能对上「SSE 事件的 seq」与「/activity 的绝对下标」。
+    ///
+    /// 同一会话会反复新建 reporter（每轮聊天、每个阶段各一个），序号必须接着
+    /// 磁盘上已有的事件数继续；从 0 重来会让前端把旧事件当成新事件重复计数。
+    #[test]
+    fn timeline_seq_continues_from_file_and_counts_events() {
+        let dir = temp_dir("seq");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let reporter = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
+
+        reporter.stage("阶段一");
+        reporter.info("一条信息");
+        reporter.action("dev", "读取文件 README.md");
+
+        let seqs: Vec<Option<u64>> = (0..3).map(|_| rx.try_recv().unwrap().seq).collect();
+        assert_eq!(seqs, vec![Some(0), Some(1), Some(2)]);
+
+        let path = dir.join("timeline.md");
+        assert_eq!(event_count(&path), 3, "空行与文件头不该被算成事件");
+
+        // 新 reporter 接着文件里的序号继续，不能从 0 重来。
+        let second = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
+        second.info("第二轮");
+        assert_eq!(rx.try_recv().unwrap().seq, Some(3));
+        assert_eq!(event_count(&path), 4);
+
+        // 并发场景：后台长任务与 PM 聊天各持一个 reporter，发号器挂在总线上，
+        // 两条流交错写入也不能发出重复序号（否则前端会把后一条当回放丢掉）。
+        let chat = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
+        let job = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
+        chat.info("聊天侧动作");
+        job.info("任务侧动作");
+        let interleaved: Vec<Option<u64>> = (0..2).map(|_| rx.try_recv().unwrap().seq).collect();
+        assert_eq!(interleaved, vec![Some(4), Some(5)]);
+        assert_eq!(event_count(&path), 6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

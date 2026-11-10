@@ -23,7 +23,23 @@ const workspaces = ref<Workspace[]>([])
 const currentId = ref<string | null>(null)
 const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
+/**
+ * 轨迹窗口：内存里只保留一段连续事件，靠上下滚动换页。
+ *
+ * 绝对序号（`seq`，即事件在 `timeline.md` 里的下标）是唯一坐标：
+ * 窗口 = `[traceStart, traceStart + events.length)`，总条数由后端的 `total` 决定。
+ */
 const events = ref<ActivityEvent[]>([])
+/** 整条时间线上的轨迹条数，来自后端 `total`；只增不减。 */
+const traceTotal = ref(0)
+/** `events[0]` 在整条时间线里的绝对序号。 */
+const traceStart = ref(0)
+/** 轨迹翻页进行中：挡住滚动期间的重复请求。 */
+const traceLoading = ref(false)
+/** 一次加载多少条。 */
+const TRACE_PAGE = 100
+/** 内存里最多保留多少条，超出按滚动方向丢弃另一头。 */
+const TRACE_WINDOW = 300
 const files = ref<FileEntry[]>([])
 const tab = ref<'tele' | 'files' | 'code' | 'diff'>('tele')
 const selectedPath = ref<string | null>(null)
@@ -455,13 +471,63 @@ function closeStream() {
   linkRetries.value = 0
 }
 
-// 事件去重键：timeline.md（activity 接口）和 SSE 回放（bus.recent）是同一批事件的
-// 两个来源，只比较最后一条挡不住「整段回放」，必须按内容建索引，否则轨迹整段翻倍。
-function eventKey(event: ActivityEvent): string {
-  return `${event.kind}|${event.agent ?? ''}|${event.at}|${event.text}`
+/* ---------- 轨迹窗口：按绝对序号定位，不按内容去重 ---------- */
+
+/**
+ * 窗口右边界（不含）的绝对序号。
+ *
+ * 只认后端给的 `seq` / `total`，不再拿内容做去重键：同一秒里出现两条
+ * 一模一样的事件时内容键会误判成重复，条数就会莫名少一条。
+ */
+function traceEnd(): number {
+  return traceStart.value + events.value.length
 }
 
-const eventKeys = new Set<string>()
+/** 窗口是否贴着最新一端。只有贴边时才把实时事件直接追加进来。 */
+function traceAtTail(): boolean {
+  return traceEnd() >= traceTotal.value
+}
+
+/** 换会话 / 删会话：轨迹窗口与总数一起归零，别把上一个会话的数字串过来。 */
+function resetTrace() {
+  events.value = []
+  traceTotal.value = 0
+  traceStart.value = 0
+  traceLoading.value = false
+}
+
+/** 裁到窗口上限，`keep` 决定保留哪一端：看旧内容丢新的，看新内容丢旧的。 */
+function trimTrace(keep: 'head' | 'tail') {
+  const over = events.value.length - TRACE_WINDOW
+  if (over <= 0) return
+  if (keep === 'head') {
+    // 向上翻：用户在看旧的那一段，丢掉最新的一段。
+    events.value = events.value.slice(0, TRACE_WINDOW)
+    return
+  }
+  // 向下翻 / 实时追加：丢掉最旧的一段，起点跟着往后挪。
+  events.value = events.value.slice(over)
+  traceStart.value += over
+}
+
+/**
+ * SSE 推来一条写进时间线的事件：只做三件事——把总数顶上去、与窗口首尾相接时追加、
+ * 中间有缺口且用户正停在尾部时补拉。落在窗口里的旧事件（回放）会被自然忽略。
+ */
+function applyLiveTraceEvent(event: ActivityEvent) {
+  const seq = event.seq
+  if (seq === undefined) return
+  const wasAtTail = traceAtTail()
+  if (seq + 1 > traceTotal.value) traceTotal.value = seq + 1
+  const end = traceEnd()
+  if (seq === end) {
+    events.value = [...events.value, event]
+    trimTrace('tail')
+    return
+  }
+  // seq > end：窗口和这条事件之间漏了东西（SSE 抖动、后端重启）。
+  if (seq > end && wasAtTail) void loadTraceNewer(event.taskId)
+}
 
 /**
  * 连接状态的唯一出口：状态变了才写 ref，避免每次心跳都触发一次重渲染。
@@ -539,12 +605,9 @@ function openStream(id: string) {
         if (currentId.value === id) void loadChat(id)
         return
       }
-      const key = eventKey(event)
-      if (!eventKeys.has(key)) {
-        eventKeys.add(key)
-        events.value.push(event)
-      }
-      if (events.value.length > 400) events.value.splice(0, events.value.length - 400)
+      // 只有真正落进 timeline.md 的事件才带 seq：轨迹的条数与窗口只认这些。
+      // `chat` / 无 seq 的旁路 info 只更新界面状态，绝不进轨迹计数。
+      if (typeof event.seq === 'number' && currentId.value === id) applyLiveTraceEvent(event)
       // 手动压缩的收尾回执：结束转圈、弹结果，并刷新一次快照。
       // 必须刷新：`task.compactingPm` 是上一份快照里的 true，不取新的会一直转圈。
       if (event.kind === 'info' && finishCompactIfDone(event.text, id)) {
@@ -686,8 +749,8 @@ function scheduleRefresh() {
     const id = currentId.value
     if (!id) return
     void loadTask(id)
-    // 轨迹也要重拉：收尾只推一条事件，列表不会自己长出来。
-    void loadActivity(id)
+    // 轨迹不在这里重拉：实时事件带 seq，SSE 到达时就已经把条数和窗口接上了；
+    // 整段重拉反而会把用户滚出来的窗口缩回一屏，数字看起来像掉了一块。
     // 对话同样要兜一次：不少系统事件是「写 chat.jsonl + 推 info」的组合，
     // 状态没变时 loadTask 不会顺带刷新对话，少了这一下就会漏掉新消息。
     void loadChat(id)
@@ -755,22 +818,97 @@ async function loadTask(id: string) {
   }
 }
 
+/**
+ * 首屏 / 断线恢复：取最后一段轨迹。
+ *
+ * 用户已经向上翻过（窗口不在尾部）时只把总数对齐，不覆盖他的阅读位置——
+ * 这是之前「数字莫名其妙掉下来」的根因：整段重拉把窗口换成了最后一次屏。
+ */
 async function loadActivity(id: string) {
+  const atTail = traceAtTail()
+  // 贴在尾部时按当前窗口大小取，避免已经把窗口滚到 300 条又被缩回 100 条。
+  const limit = Math.min(TRACE_WINDOW, Math.max(TRACE_PAGE, events.value.length))
   try {
-    const list = await api.activity(id)
+    const page = await api.activity(id, { limit })
     // 请求在途时用户可能已经切到别的会话，过期的响应不能覆盖当前面板。
     if (currentId.value !== id) return
-    events.value = list
-    eventKeys.clear()
-    for (const item of list) eventKeys.add(eventKey(item))
+    if (atTail) {
+      events.value = page.events
+      traceStart.value = page.offset
+    }
+    traceTotal.value = Math.max(traceTotal.value, page.total)
   } catch (error) {
     // 后端断开时不能把已有轨迹清空：用户会以为「记录全丢了」。
     // 只有后端明确说这条会话读不到，才认为真的没有轨迹。
     if (isOfflineError(error)) return
-    if (currentId.value === id) {
-      events.value = []
-      eventKeys.clear()
+    if (currentId.value === id && !events.value.length) {
+      traceStart.value = 0
     }
+  }
+}
+
+/** 向上滚动：补更早的一页；超出窗口上限时丢最新的一段。 */
+async function loadTraceOlder(id: string) {
+  if (traceLoading.value || traceStart.value <= 0) return
+  traceLoading.value = true
+  try {
+    const offset = Math.max(0, traceStart.value - TRACE_PAGE)
+    const page = await api.activity(id, { offset, limit: traceStart.value - offset })
+    if (currentId.value !== id) return
+    events.value = [...page.events, ...events.value]
+    traceStart.value = page.offset
+    traceTotal.value = Math.max(traceTotal.value, page.total)
+    trimTrace('head')
+  } catch (error) {
+    if (!isOfflineError(error)) notifyError(error)
+  } finally {
+    traceLoading.value = false
+  }
+}
+
+/** 向下滚动：补更新的一页；超出窗口上限时丢最旧的一段。 */
+async function loadTraceNewer(id: string) {
+  if (traceLoading.value) return
+  const start = traceEnd()
+  if (start >= traceTotal.value) return
+  traceLoading.value = true
+  try {
+    const limit = Math.min(TRACE_PAGE, traceTotal.value - start)
+    const page = await api.activity(id, { offset: start, limit })
+    if (currentId.value !== id) return
+    events.value = [...events.value, ...page.events]
+    traceTotal.value = Math.max(traceTotal.value, page.total)
+    trimTrace('tail')
+  } catch (error) {
+    if (!isOfflineError(error)) notifyError(error)
+  } finally {
+    traceLoading.value = false
+  }
+}
+
+function loadOlderTrace() {
+  if (currentId.value) void loadTraceOlder(currentId.value)
+}
+
+function loadNewerTrace() {
+  if (currentId.value) void loadTraceNewer(currentId.value)
+}
+
+/** 「回到最新」：直接换成最后一页，不用从当前窗口一页页追过去。 */
+async function loadTraceTail() {
+  const id = currentId.value
+  if (!id || traceLoading.value) return
+  traceLoading.value = true
+  try {
+    const page = await api.activity(id, { limit: TRACE_PAGE })
+    if (currentId.value !== id) return
+    events.value = page.events
+    traceStart.value = page.offset
+    traceTotal.value = Math.max(traceTotal.value, page.total)
+  } catch (error) {
+    if (!isOfflineError(error)) notifyError(error)
+  } finally {
+    traceLoading.value = false
   }
 }
 
@@ -899,8 +1037,7 @@ async function selectTask(id: string) {
   persistLastTaskId(id)
   current.value = null
   messages.value = []
-  events.value = []
-  eventKeys.clear()
+  resetTrace()
   files.value = []
   selectedPath.value = null
   fileContent.value = ''
@@ -964,7 +1101,7 @@ async function deleteTask(id: string) {
       current.value = null
       currentId.value = null
       messages.value = []
-      events.value = []
+      resetTrace()
       files.value = []
       selectedPath.value = null
       fileContent.value = ''
@@ -1001,7 +1138,7 @@ async function removeWorkspace(id: string) {
       current.value = null
       currentId.value = null
       messages.value = []
-      events.value = []
+      resetTrace()
       files.value = []
       selectedPath.value = null
       fileContent.value = ''
@@ -1377,6 +1514,9 @@ onUnmounted(() => {
         :task="current"
         :messages="messages"
         :events="events"
+        :trace-total="traceTotal"
+        :trace-start="traceStart"
+        :trace-loading="traceLoading"
         :pending-message="pendingForCurrent"
         :sending="sendingHere"
         :queued="queuedForCurrent"
@@ -1390,6 +1530,9 @@ onUnmounted(() => {
         @retry="retryLastChat"
         @stop="stopTask('pm')"
         @compact="compactSession"
+        @trace-older="loadOlderTrace"
+        @trace-newer="loadNewerTrace"
+        @trace-latest="loadTraceTail"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"
       >
