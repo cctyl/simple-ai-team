@@ -2,9 +2,9 @@
 setlocal
 cd /d "%~dp0web"
 
-rem 端口真正的来源是 web/vite.config.ts（server.port，8788）。
-rem 这里只是为了「停掉旧的监听进程」要知道号，所以直接写死 8788：
-rem 千万别用 set PORT=… —— 它会被子进程继承，把项目自己的端口顶掉。
+rem The real port source is web/vite.config.ts (server.port, 8788).
+rem It is hardcoded here only so the old listener can be killed.
+rem Never use "set PORT=..." - child processes inherit it and break user projects.
 if not exist "..\logs" mkdir "..\logs"
 
 echo [frontend] stopping old process on port 8788
