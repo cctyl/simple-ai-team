@@ -1115,8 +1115,9 @@ impl TaskWorkspace {
     ///
     /// - 项目目录不是 git 仓库时直接报错，不会自动 `git init` 污染用户仓库；
     /// - 只 `git add` 传入的路径，不扫无关改动；
+    /// - `message` 由调用方（PM）原样给出，框架不拼时间戳和会话标题；
     /// - 使用本次命令的临时身份，不修改用户的全局 git 配置；不 push、不 force。
-    pub fn commit_paths(&self, change_id: &str, title: &str, paths: &[PathBuf]) -> Result<String> {
+    pub fn commit_paths(&self, message: &str, paths: &[PathBuf]) -> Result<String> {
         let repo = self.code_dir();
         if !repo.join(".git").exists() {
             bail!(
@@ -1161,7 +1162,10 @@ impl TaskWorkspace {
             bail!("没有可提交的改动");
         }
 
-        let message = format!("{change_id}: {title}");
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("提交说明不能为空");
+        }
         let status = git_command()
             .args([
                 "-c",
@@ -2502,10 +2506,21 @@ mod tests {
         };
         std::fs::create_dir_all(&ws.root).unwrap();
 
-        let hash = ws
-            .commit_paths("CHG-001", "测试提交", &[base.join("README.md")])
-            .unwrap();
+        let message = "fix(list): 试题列表补上按科目筛选";
+        let hash = ws.commit_paths(message, &[base.join("README.md")]).unwrap();
         assert!(!hash.trim().is_empty());
+
+        let subject = Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(["log", "-1", "--pretty=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            message,
+            "提交说明必须原样用调用方给的 comment，不许再拼时间戳"
+        );
 
         let out = Command::new("git")
             .arg("-C")
@@ -2532,9 +2547,7 @@ mod tests {
             work_dir: Some(base.clone()),
             workspace_id: None,
         };
-        let err = ws
-            .commit_paths("CHG-001", "x", &[base.join("README.md")])
-            .unwrap_err();
+        let err = ws.commit_paths("x", &[base.join("README.md")]).unwrap_err();
         assert!(format!("{err:#}").contains("不是 git 仓库"));
         assert!(!base.join(".git").exists(), "不应偷偷 git init");
         let _ = std::fs::remove_dir_all(&base);

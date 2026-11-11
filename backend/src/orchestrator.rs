@@ -1459,7 +1459,11 @@ impl Runner {
     }
 
     /// 受控提交：只提交项目目录里当前确实有改动的文件。
-    pub fn commit(&mut self) -> Result<String> {
+    ///
+    /// `comment` 是 PM 写的提交说明，原样作为 commit message。框架不再自己拼
+    /// 「时间戳 + 会话标题」——会话标题是用户第一句话的截断，拼出来必然是流水账，
+    /// 而"这次改了什么"只有 PM 从对话和 `REPORT.md` 里知道。
+    pub fn commit(&mut self, comment: &str) -> Result<String> {
         let dir = self.ws.code_dir();
         let changes = crate::git::changes(&dir)?;
         if changes.is_empty() {
@@ -1467,10 +1471,7 @@ impl Runner {
         }
         let paths: Vec<std::path::PathBuf> =
             changes.iter().map(|item| dir.join(&item.path)).collect();
-        let message_id = format!("AI-TEAM {}", timestamp());
-        let hash = self
-            .ws
-            .commit_paths(&message_id, &self.state.title, &paths)?;
+        let hash = self.ws.commit_paths(comment, &paths)?;
         self.append_event(&format!(
             "已在项目目录提交 {} 个文件的改动（{hash}）",
             changes.len()
@@ -1870,11 +1871,15 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
 ```bash
 curl -s {{BASE}}/status -H "X-AiTeam-Token: {{TOKEN}}"
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/stop -H "X-AiTeam-Token: {{TOKEN}}"
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{TOKEN}}"
+curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"comment":"feat(list): 试题列表增加按科目筛选"}'
 ```
+
+**这条命令必须写成一行**：Windows 下 shell 不认 `\` 续行，断行会让 `\` 变成 curl 的字面参数、整条命令失败。
 
 - `/status` 返回 `state`（idle/running/queued/delivered）、`stage`、`agent`、`chatRunning`；判断「有没有人在跑」要看 `agent` 与 `chatRunning`，不要只看 `state`；
 - `/stop` **停止开发进程**（任务回到空闲，旧任务作废）。只有一种情况允许调它：**用户明确说「停下 / 别做了 / 取消这次开发」**。不满足就不要调 `/stop`，更**不要拿 `/stop` 试探状态**：没有在跑的开发时它会返回 409；
+- `/commit` **必须带 `comment`**：一句话说清本次改了什么，它会原样变成 git 提交说明，没有 `comment` 直接 400。写之前先看 `{{TASK_DIR}}/report/REPORT.md` 的「完成清单」和本轮对话，参考格式 `类型(范围): 做了什么`。**禁止**写时间戳、禁止抄用户原话、禁止只写「提交」「更新代码」这类空话，也不要塞 URL 或端口号；
+- `/commit` 返回 409 是「没有可提交的改动」或「项目不是 git 仓库」，把 `error` 原样告诉用户，不要改口说「已提交」；
 - **没有「暂停」这个概念**：停止就是停止，没有「冻结后原样复活」。想继续，就重新派单（开发会按最新任务书和磁盘上已有的成果对齐着干，不会从零重来）；
 - **开发正在跑、而你想换任务书时，直接调 `/dev` 派新单即可**：框架会立即停掉旧开发、替换任务书并重启（事件流会出现「PM 派发了新任务书，替换了执行中的旧任务」），不需要先停再派，也不会被「正在运行中」拒绝，且**不等你说完话就生效**。
 

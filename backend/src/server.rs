@@ -2501,12 +2501,44 @@ async fn control_stop(
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
+/// 提交说明的长度上限：commit message 不是文档，一行说清就够。
+const COMMIT_COMMENT_MAX: usize = 200;
+
+#[derive(Debug, Deserialize)]
+struct ControlCommit {
+    /// 提交说明，由调用方（PM）写：一句话说清本次改了什么。
+    #[serde(default)]
+    comment: String,
+}
+
 /// `POST /control/commit`：受控 git 提交（PM 自己不许执行 git）。
+///
+/// `comment` 必填且原样作为 commit message。以前框架拿「时间戳 + 会话标题」拼，
+/// 而会话标题是用户第一句话的截断，提交历史里全是流水账、看不出改了什么。
 async fn control_commit(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Result<Json<ControlCommit>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    // 自己接 JSON 解析失败：默认的 415 是英文，模型看不懂也不会自己纠正。
+    let Json(req) = body.map_err(|err| {
+        ApiError::bad_request(format!(
+            "这个接口需要 JSON body，例如 {{\"comment\":\"feat(list): 试题列表增加筛选\"}}（{err}）"
+        ))
+    })?;
+    let comment = req.comment.trim();
+    if comment.is_empty() {
+        return Err(ApiError::bad_request(
+            "comment 不能为空：请写清本次改了什么，例如「feat(list): 试题列表增加按科目筛选」",
+        ));
+    }
+    if comment.chars().count() > COMMIT_COMMENT_MAX {
+        return Err(ApiError::bad_request(format!(
+            "comment 太长（{} 个字，最多 {COMMIT_COMMENT_MAX}）：压成一句说清本次改了什么",
+            comment.chars().count()
+        )));
+    }
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
     let state = load_state(&ws)?;
@@ -2521,10 +2553,10 @@ async fn control_commit(
     )
     .map_err(ApiError::internal)?;
     runner.set_pm_gate(app.pm_gate(&id));
-    match runner.commit() {
+    match runner.commit(comment) {
         Ok(hash) => Ok((
             StatusCode::ACCEPTED,
-            Json(json!({ "accepted": true, "commit": hash })),
+            Json(json!({ "accepted": true, "commit": hash, "comment": comment })),
         )),
         Err(err) => Err(ApiError::conflict(format!("{err:#}"))),
     }

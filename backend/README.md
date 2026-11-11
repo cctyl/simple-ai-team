@@ -73,7 +73,7 @@ npm run dev        # 8788，/api 代理到 8787
 | POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
 | POST | `/pause` | 停掉当前任务；任务已暂停时返回 409（不会「反向解锁」） |
 | POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
-| POST | `/commit` | 受控 git 提交 |
+| POST | `/commit` | 受控 git 提交；body 必填 `comment`（一句话说明改了什么，原样作为 commit message） |
 | GET | `/exec` | 列出框架托管的后台进程（`running` + 日志路径） |
 | POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd` 可选；同名在跑 409 |
 | POST | `/exec/stop` | 停止指定（`name`）或全部后台进程 |
