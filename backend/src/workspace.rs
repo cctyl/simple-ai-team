@@ -376,6 +376,71 @@ impl DocsValidation {
     }
 }
 
+/// DESIGN.md 必须包含的 8 个章节标题，与 `pm_prototype.md` 提示词一字不差。
+pub const DESIGN_SECTIONS: [&str; 8] = [
+    "## 1. 页面清单",
+    "## 2. 设计令牌",
+    "## 3. 组件清单",
+    "## 4. 页面结构与布局",
+    "## 5. 交互与状态矩阵",
+    "## 6. 文案清单",
+    "## 7. 素材与图标",
+    "## 8. 假设、不做范围与变更记录",
+];
+
+/// 页面顶部机读注释行的前缀（`<!-- @page home | F-1 | AC-1 -->`）。
+const PROTOTYPE_PAGE_TAG: &str = "<!-- @page ";
+
+/// DESIGN.md 的最小字节数。
+const MIN_DESIGN_BYTES: u64 = 400;
+
+/// 原型交接包的校验结果：页面 HTML、设计令牌、八节交接说明、机读追溯行。
+#[derive(Debug, Clone, Default)]
+pub struct PrototypeValidation {
+    pub missing_html: bool,
+    pub missing_tokens: bool,
+    pub missing_design: bool,
+    pub design_too_short: bool,
+    pub missing_sections: Vec<String>,
+    pub pages_without_tag: Vec<String>,
+    pub ok: bool,
+}
+
+impl PrototypeValidation {
+    /// 给 PM 重试时的具体原因，避免它只看到「不合格」。
+    pub fn describe(&self) -> String {
+        if self.ok {
+            return "原型交接包齐备（页面 HTML、tokens.css、DESIGN.md 八节、@page 机读行）"
+                .to_string();
+        }
+        let mut parts = Vec::new();
+        if self.missing_html {
+            parts.push("没有任何可预览的 HTML 页面".to_string());
+        }
+        if self.missing_tokens {
+            parts.push("缺失：tokens.css".to_string());
+        }
+        if self.missing_design {
+            parts.push("缺失：DESIGN.md".to_string());
+        } else if self.design_too_short {
+            parts.push("DESIGN.md 内容过短（少于 400 字节）".to_string());
+        }
+        if !self.missing_sections.is_empty() {
+            parts.push(format!(
+                "DESIGN.md 缺少章节：{}",
+                self.missing_sections.join("、")
+            ));
+        }
+        if !self.pages_without_tag.is_empty() {
+            parts.push(format!(
+                "缺少 @page 机读行：{}",
+                self.pages_without_tag.join("、")
+            ));
+        }
+        parts.join("；")
+    }
+}
+
 /// 项目说明书的校验结果：文件存在、体量达标、必需章节齐全。
 #[derive(Debug, Clone, Default)]
 pub struct AgentsValidation {
@@ -787,15 +852,36 @@ impl TaskWorkspace {
         display_path(&self.prototype_dir())
     }
 
-    /// 原型入口文件（相对原型目录），优先 `index.html`，否则取第一个 HTML。
-    pub fn prototype_entry(&self) -> Option<String> {
-        let dir = self.prototype_root();
-        let entries = std::fs::read_dir(&dir).ok()?;
+    /// 本轮原型独占的目录：`docs/prototype/<yyyyMMdd>-<功能名>`。
+    ///
+    /// 每次产出都新建一个目录（同日同名追加 `-2`、`-3`…），历史原型原样保留，
+    /// 不会被下一轮覆盖；同一功能改多轮也能逐版本对照。
+    pub fn new_prototype_dir(&self, feature: &str) -> PathBuf {
+        let base = self.prototype_dir();
+        let date = Local::now().format("%Y%m%d").to_string();
+        let slug = feature_slug(feature);
+        let mut seq = 1;
+        loop {
+            let name = if seq == 1 {
+                format!("{date}-{slug}")
+            } else {
+                format!("{date}-{slug}-{seq}")
+            };
+            let dir = base.join(name);
+            if !dir.exists() {
+                return dir;
+            }
+            seq += 1;
+        }
+    }
+
+    /// 指定目录的原型入口文件（相对该目录），优先 `index.html`。
+    pub fn prototype_entry_in(&self, dir: &Path) -> Option<String> {
+        let entries = std::fs::read_dir(dir).ok()?;
         let mut first: Option<String> = None;
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_html = is_html_file(&path);
-            if !is_html || !file_is_non_empty(&path, 50) {
+            if !is_html_file(&path) || !file_is_non_empty(&path, 50) {
                 continue;
             }
             let name = path.file_name()?.to_string_lossy().to_string();
@@ -807,19 +893,84 @@ impl TaskWorkspace {
         first
     }
 
-    /// 校验原型是否产出：新目录或旧目录里至少有一个非空 `.html` 文件。
-    pub fn validate_prototype(&self) -> bool {
-        dir_has_html(&self.prototype_dir()) || dir_has_html(&self.legacy_prototype_dir())
+    /// 校验原型交接包：页面 HTML + `tokens.css` + `DESIGN.md`（8 个固定章节）
+    /// + 每个页面的 `@page` 机读行。
+    /// 旧布局回落时（新目录没有 html 但旧目录有）维持旧行为，不强制旧会话补包。
+    pub fn validate_prototype_pack(&self) -> PrototypeValidation {
+        let dir = self.prototype_dir();
+        if self.work_dir.is_some()
+            && !dir_has_html(&dir)
+            && dir_has_html(&self.legacy_prototype_dir())
+        {
+            return PrototypeValidation {
+                ok: true,
+                ..Default::default()
+            };
+        }
+        self.validate_prototype_pack_in(&dir)
+    }
+
+    /// 校验指定目录的交接包（每轮原型独占一个功能目录，校验只看这一轮）。
+    pub fn validate_prototype_pack_in(&self, dir: &Path) -> PrototypeValidation {
+        let mut report = PrototypeValidation::default();
+        report.missing_html = !dir_has_html(dir);
+        report.missing_tokens = !file_is_non_empty(&dir.join("tokens.css"), 1);
+        let design = dir.join("DESIGN.md");
+        if design.is_file() {
+            match std::fs::read_to_string(&design) {
+                Ok(content) => {
+                    if (content.len() as u64) < MIN_DESIGN_BYTES {
+                        report.design_too_short = true;
+                    }
+                    for section in DESIGN_SECTIONS {
+                        if !content.contains(section) {
+                            report.missing_sections.push((*section).to_string());
+                        }
+                    }
+                }
+                Err(_) => report.missing_design = true,
+            }
+        } else {
+            report.missing_design = true;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !is_html_file(&path) || !file_is_non_empty(&path, 50) {
+                    continue;
+                }
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("index.html") {
+                    continue;
+                }
+                let has_tag = std::fs::read_to_string(&path)
+                    .map(|content| content.contains(PROTOTYPE_PAGE_TAG))
+                    .unwrap_or(false);
+                if !has_tag {
+                    report.pages_without_tag.push(name);
+                }
+            }
+        }
+        report.ok = !report.missing_html
+            && !report.missing_tokens
+            && !report.missing_design
+            && !report.design_too_short
+            && report.missing_sections.is_empty()
+            && report.pages_without_tag.is_empty();
+        report
     }
 
     /// 原型页面列表，供聊天里的「文件名按钮」使用：
     /// 新布局返回项目内的**绝对路径**（`code:` 前缀），地址里因此带完整项目路径；
     /// 旧布局返回相对会话目录的路径。
-    pub fn prototype_files(&self) -> Vec<String> {
-        let dir = self.prototype_root();
-        let new_layout = self.work_dir.is_some() && dir == self.prototype_dir();
+    /// 指定目录的原型文件列表（本轮产出，供聊天按钮与预览使用）。
+    pub fn prototype_files_in(&self, dir: &Path) -> Vec<String> {
+        let code_dir = self.code_dir();
+        let new_layout = self.work_dir.is_some() && dir.starts_with(&code_dir);
         let base = if new_layout {
-            self.code_dir()
+            code_dir
         } else {
             self.root.clone()
         };
@@ -847,6 +998,18 @@ impl TaskWorkspace {
             let b_index = b.ends_with("index.html");
             b_index.cmp(&a_index).then(a.cmp(b))
         });
+        // 交接规格文件排在页面之后（存在才加）：入口 html → 其余页面 → DESIGN.md → tokens.css。
+        for name in ["DESIGN.md", "tokens.css"] {
+            let path = dir.join(name);
+            if !file_is_non_empty(&path, 1) {
+                continue;
+            }
+            if new_layout {
+                files.push(format!("code:{}", display_path(&path)));
+            } else if let Ok(rel) = path.strip_prefix(&base) {
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
         files
     }
 
@@ -1113,6 +1276,23 @@ impl TaskWorkspace {
             }
         }
         path
+    }
+
+    /// 项目内相对路径（正斜杠）：`docs/prototype/20261111-首页轮播图`。
+    /// 不在项目目录内时原样返回绝对路径。
+    pub fn project_relative(&self, path: &Path) -> String {
+        let display = display_path(path);
+        let base = self.code_display().replace('\\', "/");
+        if base.is_empty() {
+            return display;
+        }
+        // 用 get() 取前缀：路径里有非 ASCII 时按字节切片会切在字符中间。
+        let head = display.get(..base.len()).unwrap_or("");
+        let tail = display.get(base.len()..).unwrap_or("");
+        if head.eq_ignore_ascii_case(&base) && tail.starts_with('/') {
+            return tail.trim_start_matches('/').to_string();
+        }
+        display
     }
 
     pub fn chat_path(&self) -> PathBuf {
@@ -1504,6 +1684,34 @@ fn resolve_under(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// 功能名 → 目录片段：去掉路径分隔符与 Windows 非法字符，空白压成 `-`。
+/// 保留中文（目录要给人看），只清理会破坏路径的字符。
+fn feature_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('-'),
+            c if c.is_whitespace() => out.push('-'),
+            c if (c as u32) < 0x20 => out.push('-'),
+            c => out.push(c),
+        }
+    }
+    let mut slug = String::new();
+    for ch in out.chars() {
+        if ch == '-' && slug.ends_with('-') {
+            continue;
+        }
+        slug.push(ch);
+    }
+    let slug = slug.trim_matches(|c| c == '-' || c == '.').to_string();
+    let capped: String = slug.chars().take(40).collect();
+    if capped.trim().is_empty() {
+        "原型".to_string()
+    } else {
+        capped
+    }
+}
+
 fn is_html_file(path: &Path) -> bool {
     path.extension()
         .map(|ext| {
@@ -1890,24 +2098,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 旧布局回落：新目录没有产物但旧目录（task 内 `prototype/`）有非空 html 时，
+    /// 视为旧会话产物直接通过，不强制补交接包。
     #[test]
-    fn prototype_validation_requires_non_empty_html() {
-        let base = std::env::temp_dir().join(format!("ai-team-proto-{}", std::process::id()));
+    fn prototype_pack_falls_back_to_legacy_dir() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-proto-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        // 没有原型目录时不通过。
-        assert!(!ws.validate_prototype());
-        // 只有空 html 时不通过。
-        std::fs::create_dir_all(ws.prototype_dir()).unwrap();
-        std::fs::write(ws.prototype_dir().join("index.html"), "<p></p>").unwrap();
-        assert!(!ws.validate_prototype(), "内容过短的 html 不应算数");
-        // 有实质内容时通过。
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, Some("t")).unwrap();
+
+        // 新目录与旧目录都没有产物：不通过。
+        assert!(!ws.validate_prototype_pack().ok);
+
+        // 只有空 html 也不算数。
+        std::fs::create_dir_all(ws.legacy_prototype_dir()).unwrap();
+        std::fs::write(ws.legacy_prototype_dir().join("index.html"), "<p></p>").unwrap();
+        assert!(!ws.validate_prototype_pack().ok, "内容过短的 html 不应算数");
+
+        // 旧目录有实质 html：回落通过，不要求交接包其余文件。
         std::fs::write(
-            ws.prototype_dir().join("index.html"),
-            "<!DOCTYPE html><html><body><h1>主页</h1></body></html>",
+            ws.legacy_prototype_dir().join("index.html"),
+            "<!DOCTYPE html><html><body><h1>旧版原型</h1></body></html>",
         )
         .unwrap();
-        assert!(ws.validate_prototype());
+        let report = ws.validate_prototype_pack();
+        assert!(report.ok, "旧布局应回落通过：{}", report.describe());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1928,9 +2145,11 @@ mod tests {
         .unwrap();
         std::fs::write(ws.prototype_dir().join("common.css"), "body{margin:0}").unwrap();
 
-        assert!(ws.validate_prototype());
-        assert_eq!(ws.prototype_entry().as_deref(), Some("index.html"));
-        let files = ws.prototype_files();
+        assert_eq!(
+            ws.prototype_entry_in(&ws.prototype_dir()).as_deref(),
+            Some("index.html")
+        );
+        let files = ws.prototype_files_in(&ws.prototype_dir());
         assert_eq!(files.len(), 1);
         assert!(files[0].starts_with("code:"), "项目内文件带 code: 前缀");
         assert!(
@@ -1938,6 +2157,208 @@ mod tests {
             "绝对路径以项目内的 docs/prototype 结尾：{}",
             files[0]
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// DESIGN.md 测试夹具：八个章节标题齐全，字节数超过下限。
+    fn design_md_fixture() -> String {
+        [
+            "# 原型设计说明 v1.0",
+            "## 1. 页面清单",
+            "| 文件名 | 页面名 | 对应 F 编号 | 对应 AC 编号 | 本期是否实现 |",
+            "| --- | --- | --- | --- | --- |",
+            "| home.html | 主页 | F-1 | AC-1 | 是 |",
+            "## 2. 设计令牌",
+            "| 令牌名 | 取值 | 用途 |",
+            "| --- | --- | --- |",
+            "| --color-primary | #356AE6 | 主色 |",
+            "## 3. 组件清单",
+            "按钮：默认 / 悬停 / 选中 / 禁用 / 焦点，圆角 8px。",
+            "## 4. 页面结构与布局",
+            "页头 / 侧栏 / 主内容，主内容独立滚动，整页不滚动；本期仅桌面。",
+            "## 5. 交互与状态矩阵",
+            "| INT-1 | 新增按钮 | 点击 | 打开弹窗 | 弹窗可见 | home |",
+            "## 6. 文案清单",
+            "按钮「新增」、空状态「暂无数据」。",
+            "## 7. 素材与图标",
+            "全部为占位。",
+            "## 8. 假设、不做范围与变更记录",
+            "本期不做移动端；v1.0（2026-01-01）：初版。",
+        ]
+        .join("\n")
+    }
+
+    /// 交接包校验：三件套缺一不可、章节齐全、页面带 @page 机读行。
+    #[test]
+    fn prototype_pack_validation_requires_full_handoff() {
+        let base = std::env::temp_dir().join(format!("ai-team-proto-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::create_dir_all(ws.prototype_dir()).unwrap();
+
+        // 全缺：空目录。
+        let report = ws.validate_prototype_pack();
+        assert!(!report.ok);
+        assert!(report.missing_html && report.missing_tokens && report.missing_design);
+
+        // 有页面但缺 DESIGN.md 与 tokens.css。
+        std::fs::write(
+            ws.prototype_dir().join("home.html"),
+            "<!-- @page home | F-1 | AC-1 --><html><body>主页</body></html>",
+        )
+        .unwrap();
+        let report = ws.validate_prototype_pack();
+        assert!(!report.ok);
+        assert!(report.missing_tokens && report.missing_design);
+
+        // 全齐：通过。
+        std::fs::write(
+            ws.prototype_dir().join("index.html"),
+            "<!DOCTYPE html><html><body><h1>主页</h1></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.prototype_dir().join("tokens.css"),
+            ":root{--color-primary:#356AE6}",
+        )
+        .unwrap();
+        std::fs::write(ws.prototype_dir().join("DESIGN.md"), design_md_fixture()).unwrap();
+        let report = ws.validate_prototype_pack();
+        assert!(report.ok, "应通过：{}", report.describe());
+
+        // 缺章节。
+        let broken = design_md_fixture().replace("## 5. 交互与状态矩阵", "## 5. 交互");
+        std::fs::write(ws.prototype_dir().join("DESIGN.md"), broken).unwrap();
+        let report = ws.validate_prototype_pack();
+        assert!(!report.ok);
+        assert!(
+            report
+                .missing_sections
+                .iter()
+                .any(|s| s.contains("交互与状态矩阵"))
+        );
+
+        // 页面缺 @page 机读行。
+        std::fs::write(ws.prototype_dir().join("DESIGN.md"), design_md_fixture()).unwrap();
+        std::fs::write(
+            ws.prototype_dir().join("home.html"),
+            "<html><body>主页</body><p>这里是一些用于撑过最小体量检查的说明文字内容。</p></html>",
+        )
+        .unwrap();
+        let report = ws.validate_prototype_pack();
+        assert!(!report.ok);
+        assert!(report.pages_without_tag.contains(&"home.html".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// prototype_files 追加设计说明与令牌文件，入口排最前、令牌排最后。
+    #[test]
+    fn prototype_files_includes_design_spec_and_tokens() {
+        let base = std::env::temp_dir().join(format!("ai-team-proto-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::create_dir_all(ws.prototype_dir()).unwrap();
+        std::fs::write(
+            ws.prototype_dir().join("index.html"),
+            "<!DOCTYPE html><html><body><h1>主页</h1></body></html>",
+        )
+        .unwrap();
+        std::fs::write(ws.prototype_dir().join("DESIGN.md"), design_md_fixture()).unwrap();
+        std::fs::write(
+            ws.prototype_dir().join("tokens.css"),
+            ":root{--color-primary:#356AE6}",
+        )
+        .unwrap();
+
+        let files = ws.prototype_files_in(&ws.prototype_dir());
+        assert!(files.iter().any(|f| f.ends_with("DESIGN.md")));
+        assert!(files.iter().any(|f| f.ends_with("tokens.css")));
+        assert!(files[0].ends_with("index.html"), "入口在前：{files:?}");
+        assert!(
+            files.last().unwrap().ends_with("tokens.css"),
+            "令牌最后：{files:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 每轮原型独占一个目录：`<yyyyMMdd>-<功能名>`，同日同名追加序号，绝不覆盖。
+    #[test]
+    fn prototype_run_dir_is_per_run_and_deduplicated() {
+        let base = std::env::temp_dir().join(format!("ai-team-proto-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, Some("t")).unwrap();
+
+        let first = ws.new_prototype_dir("首页轮播图");
+        let name = first.file_name().unwrap().to_string_lossy().to_string();
+        let date = &name[..8];
+        assert!(
+            date.chars().all(|c| c.is_ascii_digit()),
+            "目录名以 8 位日期开头：{name}"
+        );
+        assert!(name.ends_with("-首页轮播图"), "目录名带功能名：{name}");
+        assert!(first.starts_with(ws.prototype_dir()), "落在原型根下");
+
+        // 上一轮目录已存在时，本轮换序号，不覆盖。
+        std::fs::create_dir_all(&first).unwrap();
+        let second = ws.new_prototype_dir("首页轮播图");
+        assert_ne!(first, second, "两轮必须是两个目录");
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-首页轮播图-2")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 功能名里的路径分隔符与非法字符会被清理，中文保留。
+    #[test]
+    fn feature_slug_keeps_chinese_and_drops_path_chars() {
+        assert_eq!(feature_slug("首页轮播图"), "首页轮播图");
+        let cleaned = feature_slug("../首页/轮播:图 ");
+        assert!(!cleaned.contains('/') && !cleaned.contains('\\') && !cleaned.contains(':'));
+        assert!(cleaned.contains("首页"), "中文要保留：{cleaned}");
+        assert_eq!(feature_slug("   "), "原型", "空功能名有兜底");
+    }
+
+    /// 校验与文件列表只看传入的那一轮目录，不受同项目其他原型目录影响。
+    #[test]
+    fn prototype_checks_are_scoped_to_one_run_dir() {
+        let base = std::env::temp_dir().join(format!("ai-team-proto-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, Some("t")).unwrap();
+
+        let good = ws.prototype_dir().join("20261111-首页轮播图");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("index.html"),
+            "<!DOCTYPE html><html><body><h1>首页</h1></body></html>",
+        )
+        .unwrap();
+        std::fs::write(good.join("tokens.css"), ":root{--c:#111}").unwrap();
+        std::fs::write(good.join("DESIGN.md"), design_md_fixture()).unwrap();
+
+        // 另一个目录只有半套文件，不该影响上面那一轮的判定。
+        let half = ws.prototype_dir().join("20261111-订单列表");
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join("index.html"), "<html><body>x</body></html>").unwrap();
+
+        let good_report = ws.validate_prototype_pack_in(&good);
+        assert!(good_report.ok, "{}", good_report.describe());
+        let half_report = ws.validate_prototype_pack_in(&half);
+        assert!(!half_report.ok);
+        assert!(half_report.missing_tokens && half_report.missing_design);
+
+        let files = ws.prototype_files_in(&good);
+        assert_eq!(files.len(), 3, "只列本轮三个文件：{files:?}");
+        assert!(files[0].ends_with("index.html"));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

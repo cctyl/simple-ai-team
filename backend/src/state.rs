@@ -156,6 +156,18 @@ pub struct Artifacts {
     pub handoff_doc: Option<String>,
     #[serde(default)]
     pub code_dir: Option<String>,
+    /// 本轮原型目录（如 `docs/prototype/20261111-首页轮播图`）。
+    #[serde(default)]
+    pub prototype_dir: Option<String>,
+    /// 原型入口（`.../<功能目录>/index.html`）绝对路径。
+    #[serde(default)]
+    pub prototype_entry: Option<String>,
+    /// 原型设计说明（`DESIGN.md`）绝对路径。
+    #[serde(default)]
+    pub design_spec: Option<String>,
+    /// 设计令牌（`tokens.css`）绝对路径。
+    #[serde(default)]
+    pub design_tokens: Option<String>,
     #[serde(default)]
     pub dev_report: Option<String>,
     #[serde(default)]

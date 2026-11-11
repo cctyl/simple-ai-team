@@ -121,6 +121,9 @@ enum IntentKind {
 #[derive(Debug, Clone)]
 struct Intent {
     kind: IntentKind,
+    /// `/control/prototype` 独有：本次原型的功能名，用来建
+    /// `docs/prototype/<日期>-<功能名>/` 目录；空则退回原型根目录（旧行为）。
+    feature: String,
     fresh: bool,
     /// PM 的任务书正文，派发开发时落成 `assign/ASSIGN.md`。
     goal: String,
@@ -325,7 +328,8 @@ impl AppState {
                     self.publish_stop_event(id, source, "PM 的长任务");
                     return true;
                 }
-                if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id) {
+                if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id)
+                {
                     let hit = tx.send(Some(source.as_str().to_string())).is_ok();
                     if hit {
                         self.publish_stop_event(id, source, "PM 这一轮回复");
@@ -383,10 +387,12 @@ impl AppState {
     }
 
     /// 登记 PM 的意图；重复登记以最新一次为准。
+    #[allow(clippy::too_many_arguments)]
     fn set_intent(
         &self,
         id: &str,
         kind: IntentKind,
+        feature: &str,
         fresh: bool,
         goal: &str,
         reason: &str,
@@ -397,6 +403,7 @@ impl AppState {
                 id.to_string(),
                 Intent {
                     kind,
+                    feature: feature.to_string(),
                     fresh,
                     goal: goal.to_string(),
                     reason: reason.to_string(),
@@ -1587,6 +1594,7 @@ async fn send_chat(
                     app_bg.set_intent(
                         &task_id,
                         intent.kind,
+                        &intent.feature,
                         intent.fresh,
                         &intent.goal,
                         &intent.reason,
@@ -1611,7 +1619,9 @@ async fn send_chat(
                     let _guard = guard;
                     let result = match intent.kind {
                         IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
-                        IntentKind::Prototype => runner.run_prototype(&intent.goal).await,
+                        IntentKind::Prototype => {
+                            runner.run_prototype(&intent.goal, &intent.feature).await
+                        }
                         IntentKind::Dev => Ok(()), // 上面已分流，不会到这里
                     };
                     if let Err(err) = result {
@@ -2144,6 +2154,10 @@ struct ControlDev {
     reason: String,
     #[serde(default)]
     fresh: bool,
+    /// `/control/prototype` 独有：本次原型改的功能名（如「首页轮播图」）。
+    /// 框架据此建 `docs/prototype/<yyyyMMdd>-<功能名>/`，每轮独占一个目录。
+    #[serde(default)]
+    feature: String,
     /// true = 让开发丢弃旧 CLI 会话，从全新会话执行本次任务书。
     /// PM 在用户明确要求切新会话、或判断新需求与已交付功能完全无关时传。
     #[serde(default)]
@@ -2246,11 +2260,13 @@ async fn control_status(
 ///   开发正在跑时「受理即替换」——停旧、换任务书、立刻重启，零 409。
 /// - `/plan`、`/prototype`：PM 侧长任务，必须等当前聊天轮次结束（释放 PM
 ///   串行锁）后才启动，登记意图由 `send_chat` 收尾接管。
+#[allow(clippy::too_many_arguments)]
 fn register_intent(
     app: &Arc<AppState>,
     id: &str,
     headers: &axum::http::HeaderMap,
     kind: IntentKind,
+    feature: &str,
     fresh: bool,
     goal: &str,
     reason: &str,
@@ -2271,7 +2287,7 @@ fn register_intent(
     let reason = reason.to_string();
 
     // last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
-    app.set_intent(id, kind, fresh, &goal, &reason, new_session);
+    app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session);
 
     if kind == IntentKind::Dev {
         if dev_busy {
@@ -2310,6 +2326,7 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
         app.set_intent(
             id,
             intent.kind,
+            &intent.feature,
             intent.fresh,
             &intent.goal,
             &intent.reason,
@@ -2339,6 +2356,7 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
             app_bg.set_intent(
                 &task_id,
                 intent.kind,
+                &intent.feature,
                 intent.fresh,
                 &intent.goal,
                 &intent.reason,
@@ -2405,6 +2423,7 @@ async fn control_dev(
         &id,
         &headers,
         IntentKind::Dev,
+        "",
         req.fresh,
         &req.goal,
         &req.reason,
@@ -2428,6 +2447,7 @@ async fn control_plan(
         &id,
         &headers,
         IntentKind::Plan,
+        "",
         req.fresh,
         &req.goal,
         &req.reason,
@@ -2451,6 +2471,7 @@ async fn control_prototype(
         &id,
         &headers,
         IntentKind::Prototype,
+        &req.feature,
         false,
         &req.goal,
         &req.reason,
@@ -2832,11 +2853,9 @@ fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
         match Runner::open(cfg, ws, None, "") {
             Ok(mut runner) => {
                 let stage = runner.state.status.label().to_string();
-                if let Err(err) = runner.manual_stop(
-                    "后台执行",
-                    "调度器重启，进程已随上次运行中断",
-                    None,
-                ) {
+                if let Err(err) =
+                    runner.manual_stop("后台执行", "调度器重启，进程已随上次运行中断", None)
+                {
                     eprintln!(
                         "[启动恢复] 任务 {} 转回讨论态失败：{err:#}",
                         runner.state.task_id

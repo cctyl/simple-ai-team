@@ -3279,6 +3279,26 @@ body.panel-resizing {
   border-top: 1px dashed var(--border);
 }
 
+/* 分组小标题：说明下面这组是什么，顺带标出原型目录 */
+.gate-group-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 2px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.gate-group-title .mono {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 文件列表 */
 
 .activity {

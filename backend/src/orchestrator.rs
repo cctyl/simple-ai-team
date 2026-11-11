@@ -728,13 +728,16 @@ impl Runner {
 
     /// 阶段一·五：PM 产出原型图，供用户审核。返回 false 表示已停止。
     /// `goal` 是 PM 派发时写下的页面范围，空则按需求文档与用户最新要求。
-    async fn generate_prototype(&mut self, goal: &str) -> Result<bool> {
+    async fn generate_prototype(&mut self, goal: &str, dir: &std::path::Path) -> Result<bool> {
         self.set_status(StageStatus::Prototyping, "开始产出原型图")?;
         self.state.begin_job("prototype", "pm");
         self.save()?;
         self.reporter.stage("阶段 1.5/3：PM 产出原型图");
 
-        std::fs::create_dir_all(self.ws.prototype_dir()).ok();
+        // 本轮独占一个功能目录：`docs/prototype/<yyyyMMdd>-<功能名>`，历史原型不会被覆盖。
+        std::fs::create_dir_all(dir).ok();
+        let dir_display = display_forward(dir);
+        self.reporter.info(&format!("本次原型目录：{dir_display}"));
 
         let goal = goal.trim();
         let goal_block = if goal.is_empty() {
@@ -742,70 +745,129 @@ impl Runner {
         } else {
             goal
         };
-        let prompt = prompts::render(
-            prompts::PM_PROTOTYPE,
-            &[
-                ("TASK_DIR", &self.ws.display_root()),
-                ("WORK_DIR", &self.ws.code_display()),
-                ("DOCS_DIR", &self.ws.docs_display()),
-                ("PROTOTYPE_DIR", &self.ws.prototype_display()),
-                ("GOAL", goal_block),
-            ],
-        );
-        let full_prompt = prompt;
+        let retries = self.cfg.config.artifact_retry;
+        let mut last_reason = String::new();
+        let mut validated = false;
+        for attempt in 0..=retries {
+            let mut prompt = prompts::render(
+                prompts::PM_PROTOTYPE,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("DOCS_DIR", &self.ws.docs_display()),
+                    ("PROTOTYPE_DIR", &dir_display),
+                    ("GOAL", goal_block),
+                ],
+            );
+            if attempt > 0 {
+                prompt.push_str(&format!(
+                    "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请补齐后重新产出完整交接包（HTML + tokens.css + DESIGN.md）。\n"
+                ));
+            }
 
-        let result = match self.run_pm("prototype", full_prompt).await {
-            Ok(result) => result,
-            Err(err) => {
-                self.state.end_job();
-                self.stop(format!("PM 画原型失败，已停下：{err:#}"))?;
+            let result = match self
+                .run_pm(&format!("prototype-{}", attempt + 1), prompt)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    self.state.end_job();
+                    self.stop(format!("PM 画原型失败，已停下：{err:#}"))?;
+                    return Ok(false);
+                }
+            };
+            if result.cancelled {
+                self.manual_stop("PM 画原型", "", result.cancelled_by.as_deref())?;
                 return Ok(false);
             }
-        };
-        if result.cancelled {
-            self.manual_stop("PM 画原型", "", result.cancelled_by.as_deref())?;
-            return Ok(false);
-        }
-        if let Some(err) = &result.error {
-            self.reporter.warn(err);
-        }
-        if !has_marker(&result.final_text, "PROTOTYPE: DONE") {
+            if let Some(err) = &result.error {
+                self.reporter.warn(err);
+            }
+            if !has_marker(&result.final_text, "PROTOTYPE: DONE") {
+                self.reporter
+                    .warn("PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）");
+            }
+
+            // 旧布局目录（`.ai-team/task-*/prototype/`）维持宽松判定：那时还没有交接包。
+            let validation = if dir.starts_with(self.ws.prototype_dir()) {
+                self.ws.validate_prototype_pack_in(dir)
+            } else {
+                self.ws.validate_prototype_pack()
+            };
+            if validation.ok {
+                self.reporter.info(&validation.describe());
+                self.record_prototype_artifacts(dir);
+                validated = true;
+                break;
+            }
+            last_reason = validation.describe();
             self.reporter
-                .warn("PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）");
+                .warn(&format!("原型交接包校验未通过：{last_reason}"));
+            if attempt == retries {
+                break;
+            }
+            self.reporter.info("向 PM 补发一次更明确的指令");
         }
-        if !self.ws.validate_prototype() {
-            self.state.end_job();
+
+        self.state.end_job();
+        if !validated {
             self.stop(format!(
-                "原型未产出任何 HTML 文件，可重新派发：{}",
-                self.ws.prototype_display()
+                "原型交接包产出失败（已重试 {retries} 次），可重新派发：{dir_display}；原因：{last_reason}"
             ))?;
             return Ok(false);
         }
-        self.state.end_job();
         self.save()?;
-        self.reporter
-            .info(&format!("原型已产出：{}", self.ws.prototype_display()));
+        self.reporter.info(&format!("原型已产出：{dir_display}"));
         Ok(true)
     }
 
+    /// 校验通过后把原型入口、设计说明、令牌路径记入台账（存在才记，兼容旧产物）。
+    /// 路径统一用正斜杠拼接：`PathBuf::join` 出来的反斜杠会和展示路径混在一起，
+    /// 前端拿去做相对路径换算、接口校验都会踩坑。
+    fn record_prototype_artifacts(&mut self, dir: &std::path::Path) {
+        let display = display_forward(dir);
+        self.state.artifacts.prototype_dir = Some(self.ws.project_relative(dir));
+        if let Some(entry) = self.ws.prototype_entry_in(dir) {
+            self.state.artifacts.prototype_entry = Some(format!("{display}/{entry}"));
+        }
+        if dir.join("DESIGN.md").is_file() {
+            self.state.artifacts.design_spec = Some(format!("{display}/DESIGN.md"));
+        }
+        if dir.join("tokens.css").is_file() {
+            self.state.artifacts.design_tokens = Some(format!("{display}/tokens.css"));
+        }
+    }
+
     /// 只画原型（`/control/prototype`）：画完就停，交用户审核，不进入开发。
-    pub async fn run_prototype(&mut self, goal: &str) -> Result<()> {
+    ///
+    /// `feature` 是本次原型改的功能名（PM 派发时给出）：每轮独占
+    /// `docs/prototype/<yyyyMMdd>-<功能名>/` 目录，历史原型原样保留。
+    /// 没给功能名时退回原型根目录（旧行为）。
+    pub async fn run_prototype(&mut self, goal: &str, feature: &str) -> Result<()> {
         self.sync_requirement_from_chat()?;
-        if !self.generate_prototype(goal).await? {
+        let dir = if feature.trim().is_empty() {
+            // 没给功能名：退回旧行为（新位置优先，其次旧布局目录）。
+            self.ws.prototype_root()
+        } else {
+            self.ws.new_prototype_dir(feature)
+        };
+        if !self.generate_prototype(goal, &dir).await? {
             return Ok(());
         }
-        self.finish_prototype()
+        self.finish_prototype(&dir)
     }
 
     /// 原型画完后的收尾：回到讨论态，等人审核，**不自动进开发**。
-    fn finish_prototype(&mut self) -> Result<()> {
+    fn finish_prototype(&mut self, dir: &std::path::Path) -> Result<()> {
         self.set_status(StageStatus::Chatting, "原型已就绪，等待用户审核")?;
-        let dir = self.ws.prototype_display();
-        let files = self.ws.prototype_files();
+        let dir_label = self.ws.project_relative(dir);
+        let files = self.ws.prototype_files_in(dir);
         let text = if files.is_empty() {
-            format!("原型已生成，但没找到可预览的 HTML：`{dir}`。")
+            format!("原型已生成，但没找到可预览的 HTML：`{dir_label}`。")
         } else {
-            "原型已生成。点下面的文件名直接用浏览器打开（地址是 `/api/file/<项目绝对路径>`，不含会话 ID）；确认后告诉 PM「可以开发了」；要改就直接说哪里不对。".to_string()
+            format!(
+                "原型已生成，本次产出在 `{dir_label}`（历次原型各自独立成目录，互不覆盖）。点下面的文件名直接用浏览器打开（地址是 `/api/file/<项目绝对路径>`，不含会话 ID）；其中 `DESIGN.md` 是交给开发的规格说明；确认后告诉 PM「可以开发了」；要改就直接说哪里不对。"
+            )
         };
         self.append_event_with_files(&text, files);
         self.reporter
@@ -1439,6 +1501,54 @@ impl Runner {
             .ws
             .relative_display(&self.ws.dev_report_archive_path().display().to_string());
         let delivery_rel = self.ws.report_relative() + "/DELIVERY.md";
+        // 产物清单：三份文档与原型产物都是「存在才列」，避免交付摘要指向根本没
+        // 产出的文件。字符串字面量里的续行会吃掉前导空白，条目必须自带顶格格式。
+        let mut artifact_lines = String::new();
+        for (label, path) in [
+            ("需求文档", self.ws.requirement_doc()),
+            ("验收标准", self.ws.acceptance_doc()),
+            ("交接说明", self.ws.handoff_doc()),
+        ] {
+            if path.is_file() {
+                artifact_lines.push_str(&format!(
+                    "- {label}：`{}`\n",
+                    self.ws.relative_display(&path.display().to_string())
+                ));
+            }
+        }
+        if let Some(entry) = self.state.artifacts.prototype_entry.as_deref() {
+            artifact_lines.push_str(&format!(
+                "- 原型入口：`{}`\n",
+                self.ws.relative_display(entry)
+            ));
+        }
+        if let Some(spec) = self.state.artifacts.design_spec.as_deref() {
+            artifact_lines.push_str(&format!(
+                "- 设计说明：`{}`\n",
+                self.ws.relative_display(spec)
+            ));
+        }
+        let design_line = self
+            .state
+            .artifacts
+            .design_spec
+            .as_deref()
+            .map(|spec| format!("- 设计说明：`{}`\n", self.ws.relative_display(spec)))
+            .unwrap_or_default();
+        let changelog_acceptance = if self.ws.acceptance_doc().is_file() {
+            format!(
+                "- 验收标准：`{}`\n",
+                self.ws
+                    .relative_display(&self.ws.acceptance_doc().display().to_string())
+            )
+        } else {
+            String::new()
+        };
+        let acceptance_step = if self.ws.acceptance_doc().is_file() {
+            format!("1. 打开 `{docs_dir}/ACCEPTANCE.md`，逐条对照。\n")
+        } else {
+            "1. 按 `assign/ASSIGN.md` 的任务要求逐条对照（本次没有验收标准文档）。\n".to_string()
+        };
         let content = format!(
             "# 交付摘要\n\n\
              - 任务：{}（{}）\n\
@@ -1448,15 +1558,13 @@ impl Runner {
              - 打回次数：{}\n\
              - 完成时间：{}\n\n\
              ## 产物\n\n\
-             - 需求文档：`{docs_dir}/REQUIREMENT.md`\n\
-             - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
-             - 交接说明：`{docs_dir}/HANDOFF.md`\n\
+{artifact_lines}\
              - 代码目录：`{code_dir}`（{} 个文件，{:.1} KB）\n\
              - 开发报告：`{dev_report}`\n\
              - 检查报告：{}\n\
              - 时间线：`logs/timeline.md`\n\n\
              ## 如何验收\n\n\
-             1. 打开 `{docs_dir}/ACCEPTANCE.md`，逐条对照。\n\
+{acceptance_step}\
              2. 在 `{code_dir}` 按 `{dev_report}` 的「如何运行」启动，实际点一遍。\n\n\
              ## 代码文件示例\n\n{}\n",
             self.state.title,
@@ -1487,7 +1595,8 @@ impl Runner {
         let entry = format!(
             "## 需求「{}」\n\n\
              - 完成时间：{}\n\
-             - 验收标准：`{docs_dir}/ACCEPTANCE.md`\n\
+{changelog_acceptance}\
+{design_line}\
              - 交付摘要：`{delivery_rel}`\n\
              - 代码目录：`{code_dir}`（{} 个文件，{:.1} KB）\n\
              - 检查报告：`{}`\n",
@@ -1686,6 +1795,12 @@ fn background_rule(exec_base: &str, token: &str) -> String {
         .replace("{{TOKEN}}", token)
 }
 
+/// 路径转正斜杠展示：Windows 的 `Path::display()` 给反斜杠，
+/// 而前端拼接、`/api/file` 地址、台账展示一律按正斜杠处理。
+fn display_forward(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 /// PM 在讨论阶段可用的控制接口说明（模板替换，避免 format! 的括号转义）。
 const CONTROL_RULE: &str = r#"# 控制接口（你唯一的执行方式）
 
@@ -1709,6 +1824,8 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
 ```
 
 `new_session: true` 让开发丢弃旧 CLI 会话、从全新对话执行本次任务书（旧会话不删除，只是不再续用）；默认不传。什么时候该传，见下方 `# 规则` 里「开发会话的切与不切」。
+
+**有原型时，任务书里必须写明本次原型目录**（`docs/prototype/<日期>-<功能名>/`）：原型按功能分目录存放，历次版本并存，不写清楚开发会读错版本或漏读规格。
 
 需要切新会话时，`new_session` 必须是和 `goal`、`reason` 并列的 JSON 布尔字段：
 
@@ -1735,10 +1852,12 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/plan \
 ```bash
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
   -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"goal":"要画哪些页面","reason":"为什么需要原型"}'
+  -d '{"feature":"首页轮播图","goal":"要画哪些页面","reason":"为什么需要原型"}'
 ```
 
-原型会写进 `{{TASK_DIR}}/prototype/`（静态 HTML，可在浏览器直接打开）。画完会停下等用户审核，用户说「可以开发」再调 `/dev`。
+- `feature` 是**本次原型改的功能名**，必填：短（4~12 字）、不带日期、不带 `/`，例如「首页轮播图」「订单列表」「登录」；
+- 框架据此建独立目录 `docs/prototype/<yyyyMMdd>-<功能名>/`（在项目工作目录下），本次所有页面、`tokens.css`、`DESIGN.md` 都写进这个目录；同一天再画同一个功能会自动加 `-2`、`-3`，**绝不覆盖上一版**；
+- 画完会停下等用户审核，用户说「可以开发」再调 `/dev`。返回给用户的文件按钮就是本次目录里的文件。
 
 ## 5. 起服务（用户说「把项目跑起来」「我要看效果」「打开看看」）
 

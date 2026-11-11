@@ -23,6 +23,14 @@ export interface Artifacts {
   acceptanceDoc?: string | null
   handoffDoc?: string | null
   codeDir?: string | null
+  /** 本轮原型目录（如 `docs/prototype/20261111-首页轮播图`）。 */
+  prototypeDir?: string | null
+  /** 原型入口（本轮目录下的 index.html）。 */
+  prototypeEntry?: string | null
+  /** 原型设计说明（docs/prototype/DESIGN.md）。 */
+  designSpec?: string | null
+  /** 设计令牌（docs/prototype/tokens.css）。 */
+  designTokens?: string | null
   devReport?: string | null
   reviews: string[]
   delivery?: string | null

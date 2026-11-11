@@ -134,6 +134,48 @@ const artifacts = computed(() => {
 
 const reviews = computed(() => props.task?.artifacts.reviews ?? [])
 
+/**
+ * 台账里存的是绝对路径，但「项目」作用域的预览接口只认项目内的相对路径，
+ * 这里统一换算一次。旧会话的台账可能是正反斜杠混用，先归一化再比前缀。
+ */
+function workRelative(path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  const base = (props.workDir ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+  if (base && normalized.toLowerCase().startsWith(base.toLowerCase() + '/')) {
+    return normalized.slice(base.length + 1)
+  }
+  return normalized
+}
+
+/**
+ * 原型交接包：只有走过原型阶段才有值，所以整组按「存在才显示」渲染，
+ * 不像上面五份文档那样常驻并置灰（没有原型的任务不该看到「未产出」）。
+ */
+const prototypeArtifacts = computed(() => {
+  const a = props.task?.artifacts
+  const list = [
+    { label: '原型入口', full: a?.prototypeEntry ?? null, note: '页面入口' },
+    { label: '设计说明', full: a?.designSpec ?? null, note: '规格说明' },
+    { label: '设计令牌', full: a?.designTokens ?? null, note: '令牌定义' },
+  ]
+  return list
+    .filter((item): item is { label: string; full: string; note: string } => Boolean(item.full))
+    .map((item) => ({ label: item.label, note: item.note, full: item.full, path: workRelative(item.full) }))
+})
+
+/** 本轮原型目录（相对项目目录），给「硬证据」里的分组当副标题。 */
+const prototypeDir = computed(() => {
+  // 新台账直接记了本轮功能目录（`docs/prototype/20261111-首页轮播图`）。
+  const stored = props.task?.artifacts.prototypeDir
+  if (stored) return stored.replace(/\\/g, '/')
+  // 旧台账只有入口文件，从它推目录。
+  const entry = props.task?.artifacts.prototypeEntry
+  if (!entry) return ''
+  const rel = workRelative(entry)
+  const cut = rel.lastIndexOf('/')
+  return cut > 0 ? rel.slice(0, cut) : rel
+})
+
 interface AgentRow {
   key: 'pm' | 'dev'
   name: string
@@ -262,6 +304,25 @@ const agents = computed<AgentRow[]>(() => {
             {{ item.label }}
             <span>{{ item.path ? item.note : '未产出' }}</span>
           </button>
+          <!-- 原型交接包：入口 / 设计说明 / 令牌，点开在弹窗里预览 -->
+          <div v-if="prototypeArtifacts.length" class="gate-group">
+            <p class="gate-group-title">
+              原型交接包
+              <span v-if="prototypeDir" class="mono">{{ prototypeDir }}</span>
+            </p>
+            <button
+              v-for="item in prototypeArtifacts"
+              :key="item.label"
+              type="button"
+              class="gate ok clickable"
+              :title="item.full"
+              @click="emit('openCode', item.path)"
+            >
+              <span class="gate-mark">✓</span>
+              {{ item.label }}
+              <span>{{ item.note }}</span>
+            </button>
+          </div>
           <div v-if="reviews.length" class="gate-group">
             <button
               v-for="(review, index) in reviews"
