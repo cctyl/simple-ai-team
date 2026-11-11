@@ -227,7 +227,7 @@ const compactPmTitle = computed(() => {
 const queueHint = computed(() => {
   const queued = props.queued ?? 0
   if (queued > 0) return `已排队 ${queued} 条，当前回复结束后自动发送`
-  if (busy.value) return '执行中：消息会排队，PM 会以只读方式回答'
+  if (busy.value) return 'PM 只回答，不改文件、不派单；说「停下」可以停止开发'
   return ''
 })
 
@@ -987,9 +987,11 @@ function onKeydown(event: KeyboardEvent) {
           :placeholder="
             !task
               ? '先选择或新建会话'
-              : busy
-                ? '执行中：消息会排队，PM 以只读方式回答'
-                : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
+              : sending || task?.chatRunning
+                ? 'PM 正在回复，再发会排队，等这条说完自动发'
+                : busy
+                  ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
+                  : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
           "
           @keydown="onKeydown"
           @paste="onPaste"
