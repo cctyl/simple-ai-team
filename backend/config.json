@@ -9,7 +9,7 @@
   "dev": {
     "cli": "pi",
     "command": null,
-    "timeoutMinutes": 60,
+    "timeoutMinutes": 300,
     "extraArgs": []
   },
   "maxRejectCount": 5,
