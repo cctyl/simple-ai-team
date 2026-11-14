@@ -1,14 +1,16 @@
-//! 项目目录的 git 查询（只读），全部在进程内完成：
-//! 状态用 `gix`（gitoxide），行级 diff 用 `similar`，不启动任何子进程。
+//! 项目目录的 git 查询与受限推送：
+//! 状态/分支/提交/行级 diff 全部在进程内完成（`gix` + `similar`，不启动子进程）；
+//! 唯一的写操作是 `push_current`——走 git CLI 推送当前分支，且只推到已设置的上游。
 //!
-//! 只读，不做 add/commit/reset；路径一律按项目目录解析，拒绝 `..` 和绝对路径。
+//! 路径一律按项目目录解析，拒绝 `..` 和绝对路径。
 
-use anyhow::{Context, Result, bail};
-use gix::bstr::BString;
+use anyhow::{Context, Result, anyhow, bail};
+use gix::bstr::{ByteSlice, BString};
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// 单个改动文件。
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +84,364 @@ pub fn is_repo(dir: &Path) -> bool {
 /// 所属仓库根目录（展示用）；不在仓库里返回 None。
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     Repo::open(dir).map(|repo| repo.workdir())
+}
+
+/// 一条提交的摘要信息（给「改动」页的分支卡用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct GitCommitInfo {
+    /// 短哈希，位数跟仓库的 `core.abbrev` 配置走。
+    pub hash: String,
+    /// 提交说明的第一行。
+    pub subject: String,
+    /// 提交时间（committer time，UNIX 秒）。
+    pub time: i64,
+    /// 作者名。
+    pub author: String,
+}
+
+/// 一个分支的概要。
+#[derive(Debug, Clone, Serialize)]
+pub struct GitBranchInfo {
+    /// 短名：本地分支 `main`，远程分支 `origin/main`。
+    pub name: String,
+    pub is_remote: bool,
+    /// 是不是 HEAD 当前所在的分支（远程分支恒为 false）。
+    pub is_current: bool,
+    /// 分支尖端提交的短哈希。
+    pub hash: String,
+    /// 分支最新一条提交的说明。
+    pub subject: String,
+    /// 分支最新一条提交的时间（UNIX 秒）。
+    pub time: i64,
+}
+
+/// 仓库分支总览。
+#[derive(Debug, Serialize)]
+pub struct GitBranches {
+    /// HEAD 当前分支短名；HEAD 分离（不指向任何分支）时为 None。
+    pub current: Option<String>,
+    /// 当前分支的推送远程名，如 `origin`；没设置上游时为 None。
+    pub push_remote: Option<String>,
+    /// 当前分支在远程上的对应分支短名（不含远程名前缀），如 `main`。
+    pub upstream_branch: Option<String>,
+    /// 本地分支在前、远程分支在后，各按名字排序。
+    pub branches: Vec<GitBranchInfo>,
+}
+
+/// 按分支查看的提交列表（纯预览，不动工作区）。
+#[derive(Debug, Serialize)]
+pub struct GitCommits {
+    /// 查看的分支短名；空串表示 HEAD 当前位置（可能已分离）。
+    pub branch: String,
+    /// 查看的是不是 HEAD 当前所在的分支。
+    pub is_current: bool,
+    /// 当前分支有没有设置上游（推送目标）。
+    pub has_upstream: bool,
+    /// 看的分支相对参照多出的提交数：当前分支比上游多，其他分支比 HEAD 多。
+    pub ahead: u64,
+    /// 看的分支相对参照缺少的提交数。
+    pub behind: u64,
+    pub commits: Vec<GitCommitInfo>,
+}
+
+/// HEAD 当前所在的本地分支短名；HEAD 分离或仓库未提交任何东西时返回 None。
+fn head_branch(repo: &gix::Repository) -> Option<String> {
+    let name = repo.head_name().ok()??;
+    let text = name.as_bstr().to_str_lossy().to_string();
+    text.strip_prefix("refs/heads/").map(str::to_string)
+}
+
+/// 从提交 id 提取展示用的摘要信息；对象损坏时返回 None（跳过即可）。
+fn commit_info(id: gix::Id<'_>) -> Option<GitCommitInfo> {
+    let commit = id.object().ok()?.into_commit();
+    let message = commit.message().ok()?;
+    let time = commit.time().ok()?;
+    let author = commit.author().ok();
+    Some(GitCommitInfo {
+        hash: id.shorten().ok()?.to_string(),
+        subject: String::from_utf8_lossy(message.title).to_string(),
+        time: time.seconds,
+        author: author
+            .map(|a| String::from_utf8_lossy(a.name).to_string())
+            .unwrap_or_default(),
+    })
+}
+
+/// 从 A 能走到、但从 B 走不到的提交数（等价 `git rev-list --count A ^B`）。
+fn count_reachable(repo: &gix::Repository, from: gix::ObjectId, hidden: gix::ObjectId) -> u64 {
+    let walk = repo
+        .rev_walk([from])
+        .with_hidden([hidden])
+        .all();
+    let Ok(walk) = walk else {
+        return 0;
+    };
+    walk.count() as u64
+}
+
+/// 列出仓库所有本地/远程分支，附各自最新提交；HEAD 分离时 `current` 为 None。
+pub fn branches(dir: &Path) -> Result<GitBranches> {
+    let Some(wrapper) = Repo::open(dir) else {
+        bail!("项目目录不是 git 仓库：{}", dir.display());
+    };
+    let repo = &wrapper.repo;
+    let current = head_branch(repo);
+    // 当前分支的推送目标：远程名 + 远程上的分支名（与跟踪分支对应）。
+    let (push_remote, upstream_branch) = if let Some(short) = current.as_deref() {
+        let full = gix::refs::FullName::try_from(format!("refs/heads/{short}").as_str()).ok();
+        let tracking = full
+            .as_ref()
+            .and_then(|f| repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push))
+            .and_then(|r| r.ok())
+            .map(|name| name.as_bstr().to_str_lossy().to_string());
+        let remote = repo
+            .branch_remote_name(short, gix::remote::Direction::Push)
+            .map(|name| name.as_bstr().to_str_lossy().to_string());
+        let branch = tracking
+            .as_deref()
+            .zip(remote.as_deref())
+            .and_then(|(tracking, remote)| {
+                tracking
+                    .strip_prefix(&format!("refs/remotes/{remote}/"))
+                    .map(str::to_string)
+            });
+        (remote, branch)
+    } else {
+        (None, None)
+    };
+
+    let mut locals = Vec::new();
+    let mut remotes = Vec::new();
+    for reference in repo.references()?.all()? {
+        let Ok(mut reference) = reference else {
+            continue;
+        };
+        let full = reference.name().as_bstr().to_str_lossy().to_string();
+        let (is_remote, short) = if let Some(rest) = full.strip_prefix("refs/heads/") {
+            (false, rest.to_string())
+        } else if let Some(rest) = full.strip_prefix("refs/remotes/") {
+            (true, rest.to_string())
+        } else {
+            continue;
+        };
+        // origin/HEAD 这类符号链接别名不算分支。
+        if is_remote && short.ends_with("/HEAD") {
+            continue;
+        }
+        let Ok(id) = reference.peel_to_id() else {
+            continue;
+        };
+        let Some(info) = commit_info(id) else {
+            continue;
+        };
+        let branch = GitBranchInfo {
+            is_current: !is_remote && current.as_deref() == Some(short.as_str()),
+            name: short.clone(),
+            is_remote,
+            hash: info.hash,
+            subject: info.subject,
+            time: info.time,
+        };
+        if is_remote {
+            remotes.push(branch);
+        } else {
+            locals.push(branch);
+        }
+    }
+    locals.sort_by(|a, b| a.name.cmp(&b.name));
+    remotes.sort_by(|a, b| a.name.cmp(&b.name));
+    locals.extend(remotes);
+    Ok(GitBranches {
+        current,
+        push_remote,
+        upstream_branch,
+        branches: locals,
+    })
+}
+
+/// 列出指定分支（或 HEAD）的提交；同时给出它相对参照的领先/落后数。
+///
+/// - 看当前分支：参照是它的上游跟踪分支；
+/// - 看其他分支：参照是当前 HEAD（只读对比，不切换）。
+/// - `branch` 传空串或 `HEAD` 表示 HEAD 当前位置；不认识的分支名返回错误。
+pub fn branch_commits(dir: &Path, branch: &str, limit: usize) -> Result<GitCommits> {
+    let Some(wrapper) = Repo::open(dir) else {
+        bail!("项目目录不是 git 仓库：{}", dir.display());
+    };
+    let repo = &wrapper.repo;
+    let current = head_branch(repo);
+    let head_id = repo.head_id().ok().map(|id| id.detach());
+
+    let requested = branch.trim();
+    if requested.contains("..") || requested.starts_with('-') || requested.len() > 300 {
+        bail!("非法的分支名：{branch}");
+    }
+
+    let (spec, is_current) = if requested.is_empty() || requested == "HEAD" {
+        ("HEAD".to_string(), true)
+    } else if current.as_deref() == Some(requested) {
+        (format!("refs/heads/{requested}"), true)
+    } else {
+        (format!("refs/heads/{requested}"), false)
+    };
+    let Ok(tip) = repo.rev_parse_single(spec.as_str()) else {
+        // 本地分支不存在时再试远程跟踪分支（如 origin/xxx）。
+        let alt = format!("refs/remotes/{requested}");
+        let Ok(tip) = repo.rev_parse_single(alt.as_str()) else {
+            bail!("找不到分支：{branch}");
+        };
+        return Ok(commits_for(repo, requested, tip.detach(), head_id, limit));
+    };
+    let tip = tip.detach();
+
+    if is_current {
+        // 当前分支：参照上游；上游没设置就如实告诉前端。
+        if let Some(short) = current.as_deref() {
+            let full = gix::refs::FullName::try_from(format!("refs/heads/{short}").as_str()).ok();
+            let tracking = full
+                .as_ref()
+                .and_then(|f| repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push))
+                .and_then(|r| r.ok())
+                .map(|name| name.as_bstr().to_str_lossy().to_string());
+            if let Some(tracking) = tracking {
+                if let Ok(upstream) = repo.rev_parse_single(tracking.as_str()) {
+                    let ahead = count_reachable(repo, tip, upstream.detach());
+                    let behind = count_reachable(repo, upstream.detach(), tip);
+                    return Ok(GitCommits {
+                        branch: short.to_string(),
+                        is_current: true,
+                        has_upstream: true,
+                        ahead,
+                        behind,
+                        commits: list_commits(repo, tip, limit),
+                    });
+                }
+            }
+        }
+        return Ok(GitCommits {
+            branch: current.unwrap_or_else(|| requested.to_string()),
+            is_current: true,
+            has_upstream: false,
+            ahead: 0,
+            behind: 0,
+            commits: list_commits(repo, tip, limit),
+        });
+    }
+    Ok(commits_for(repo, requested, tip, head_id, limit))
+}
+
+/// 组装「看其他分支」的结果：领先/落后相对当前 HEAD。
+fn commits_for(
+    repo: &gix::Repository,
+    branch: &str,
+    tip: gix::ObjectId,
+    head_id: Option<gix::ObjectId>,
+    limit: usize,
+) -> GitCommits {
+    let Some(head) = head_id else {
+        // 没有任何提交（空仓库），只列提交本身。
+        return GitCommits {
+            branch: branch.to_string(),
+            is_current: false,
+            has_upstream: false,
+            ahead: 0,
+            behind: 0,
+            commits: list_commits(repo, tip, limit),
+        };
+    };
+    let ahead = count_reachable(repo, tip, head);
+    let behind = count_reachable(repo, head, tip);
+    GitCommits {
+        branch: branch.to_string(),
+        is_current: false,
+        has_upstream: false,
+        ahead,
+        behind,
+        commits: list_commits(repo, tip, limit),
+    }
+}
+
+/// 从 `tip` 往回取最多 `limit` 条提交（时间近似从新到旧）。
+fn list_commits(repo: &gix::Repository, tip: gix::ObjectId, limit: usize) -> Vec<GitCommitInfo> {
+    let Ok(walk) = repo.rev_walk([tip]).all() else {
+        return Vec::new();
+    };
+    walk.filter_map(|info| info.ok())
+        .filter_map(|info| commit_info(info.id()))
+        .take(limit)
+        .collect()
+}
+
+/// 一次成功推送的结果。
+#[derive(Debug, Serialize)]
+pub struct PushOutcome {
+    /// 推送的本地分支。
+    pub branch: String,
+    /// 推到的远程名（如 `origin`）。
+    pub remote: String,
+    /// 远程上的目标分支。
+    pub upstream_branch: String,
+    /// 本次推上去的提交数。
+    pub pushed: u64,
+}
+
+/// 把当前分支推送到它自己的上游（走 git CLI 子进程）。
+///
+/// 限制：
+/// - 只推 HEAD 所在的分支，且只推到该分支已设置的上游，绝不另起目标；
+/// - 不加 `--force`，拒绝时如实报错；
+/// - 不修改任何 git 配置；
+/// - `GIT_TERMINAL_PROMPT=0` 禁用交互式凭据提示，需要输密码的认证会直接失败而不是卡死。
+pub async fn push_current(dir: &Path, timeout_secs: u64) -> Result<PushOutcome> {
+    let current = branches(dir)?;
+    let Some(branch) = current.current.clone() else {
+        bail!("HEAD 处于分离状态（不在任何分支上），无法推送");
+    };
+    let (Some(remote), Some(upstream)) = (current.push_remote.clone(), current.upstream_branch.clone())
+    else {
+        bail!("分支 {branch} 没有设置推送目标，请先在终端里执行一次 git push -u");
+    };
+    let commits = branch_commits(dir, &branch, 1)?;
+    let pushed = commits.ahead;
+    if pushed == 0 {
+        bail!("分支 {branch} 没有需要推送的提交");
+    }
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["push", "--no-progress"])
+        .arg(&remote)
+        .arg(format!("refs/heads/{branch}:refs/heads/{upstream}"))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| anyhow!("推送超时（{timeout_secs} 秒），进程已终止"))?
+        .context("启动 git push 失败（没找到 git 命令）")?;
+    if !output.status.success() {
+        let mut detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if detail.is_empty() {
+            detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        }
+        let mut detail = detail.lines().take(6).collect::<Vec<_>>().join("\n");
+        if detail.is_empty() {
+            detail = "git push 失败（没有输出）".to_string();
+        }
+        bail!("推送失败：{detail}");
+    }
+    Ok(PushOutcome {
+        branch,
+        remote,
+        upstream_branch: upstream,
+        pushed,
+    })
 }
 
 /// 列出项目目录里所有改动（含未跟踪）。
@@ -376,5 +736,25 @@ mod tests {
         assert!(ops.contains(&"add"));
         assert!(ops.contains(&"del"));
         assert!(ops.contains(&"ctx"));
+    }
+
+    /// 用本仓库自己（cargo test 的 cwd 是 backend/，上级就是仓库根）冒烟：
+    /// 分支列表、当前分支、提交预览必须能读出来；没有仓库时跳过。
+    #[test]
+    fn branches_and_commits_read_real_repo() {
+        let dir = Path::new("..");
+        if !is_repo(dir) {
+            return;
+        }
+        let info = branches(dir).expect("分支列表");
+        assert!(!info.branches.is_empty(), "至少要有本地分支");
+        let current = info.current.clone().unwrap_or_default();
+        let commits = branch_commits(dir, &current, 5).expect("提交预览");
+        assert!(!commits.commits.is_empty(), "当前分支至少有一条提交");
+        assert!(commits.commits.len() <= 5);
+        // 不存在的分支要报错，而不是给出空结果。
+        assert!(branch_commits(dir, "no-such-branch-xyz", 5).is_err());
+        // 非法分支名要被拦住。
+        assert!(branch_commits(dir, "../escape", 5).is_err());
     }
 }

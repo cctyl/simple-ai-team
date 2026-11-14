@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, type CodeFileEntry, type FileEntry, type GitChange, type Task } from '../api'
+import {
+  api,
+  type CodeFileEntry,
+  type FileEntry,
+  type GitBranchInfo,
+  type GitBranches,
+  type GitChange,
+  type GitCommits,
+  type Task,
+} from '../api'
 import FileTree from './FileTree.vue'
 
 type PanelTab = 'tele' | 'files' | 'code' | 'diff'
@@ -55,13 +64,146 @@ async function loadCode() {
   }
 }
 
-/* ---- 改动 tab：项目目录的 git 状态（只读）；diff 在弹窗里看 ---- */
+/* ---- 改动 tab：项目目录的 git 状态；diff 在弹窗里看 ---- */
 
 const gitFiles = ref<GitChange[]>([])
 const gitRepo = ref(true)
 const gitRepoRoot = ref<string | null>(null)
 const gitLoading = ref(false)
 const gitError = ref('')
+
+/* ---- 分支卡：分支列表 + 提交预览（只读，不切换）+ 受限推送 ---- */
+
+const branchInfo = ref<GitBranches | null>(null)
+/** 正在预览的分支短名；空串表示 HEAD 当前位置。 */
+const viewingBranch = ref('')
+const branchPop = ref(false)
+const branchCommits = ref<GitCommits | null>(null)
+const commitsLoading = ref(false)
+const commitsError = ref('')
+const pushOpen = ref(false)
+const pushing = ref(false)
+const pushError = ref('')
+const pushDone = ref('')
+
+const currentBranch = computed(() => branchInfo.value?.current ?? '')
+/** 预览的分支不是 HEAD 所在分支时，进入「预览模式」。 */
+const isPreview = computed(
+  () => Boolean(viewingBranch.value) && viewingBranch.value !== currentBranch.value,
+)
+const canPush = computed(
+  () =>
+    !isPreview.value &&
+    Boolean(branchCommits.value?.isCurrent) &&
+    (branchCommits.value?.ahead ?? 0) > 0,
+)
+const localBranches = computed<GitBranchInfo[]>(
+  () => branchInfo.value?.branches.filter((b) => !b.isRemote) ?? [],
+)
+const remoteBranches = computed<GitBranchInfo[]>(
+  () => branchInfo.value?.branches.filter((b) => b.isRemote) ?? [],
+)
+
+/** 差异条文案：当前分支比上游，其他分支比当前 HEAD。 */
+const diffChips = computed(() => {
+  const data = branchCommits.value
+  if (!data) return []
+  const chips: Array<{ cls: string; text: string }> = []
+  if (!data.isCurrent) {
+    if (data.ahead) chips.push({ cls: 'ab-ahead', text: `↑ ${data.ahead} 比当前分支多` })
+    if (data.behind) chips.push({ cls: 'ab-behind', text: `↓ ${data.behind} 当前分支多` })
+    if (!data.ahead && !data.behind) chips.push({ cls: 'ab-even', text: '与当前分支一致' })
+  } else if (data.hasUpstream) {
+    if (data.ahead) chips.push({ cls: 'ab-ahead', text: `↑ ${data.ahead} 本地领先` })
+    if (data.behind) chips.push({ cls: 'ab-behind', text: `↓ ${data.behind} 远程领先` })
+    if (!data.ahead && !data.behind) chips.push({ cls: 'ab-even', text: '与远程同步' })
+  }
+  return chips
+})
+
+const diffNote = computed(() => {
+  const data = branchCommits.value
+  if (isPreview.value) return '预览模式：只看该分支的提交记录，工作区文件没有变。'
+  if (!data) return ''
+  if (!data.isCurrent) return ''
+  if (!data.hasUpstream) return '⚠ 该分支没有设置推送目标，需先在终端里 git push -u 一次'
+  if (data.ahead && data.behind) return '⚠ 本地和远程都有新提交，建议先 pull --rebase 再推送'
+  if (data.ahead) return '↑ 有未推送的提交，点「推送」同步到远程'
+  if (data.behind) return '↓ 远程有新提交，建议先 pull 再继续开发'
+  return '✓ 本地与远程同步，无需处理'
+})
+
+function pushLabel(): string {
+  const ahead = branchCommits.value?.ahead ?? 0
+  return ahead > 0 ? `推送 ↑${ahead}` : '已推送'
+}
+
+async function loadBranches() {
+  if (!props.task?.id) return
+  try {
+    const res = await api.gitBranches(props.task.id)
+    branchInfo.value = res.isRepo ? res : null
+    if (res.isRepo && !viewingBranch.value) viewingBranch.value = res.current ?? ''
+  } catch {
+    branchInfo.value = null
+  }
+}
+
+async function loadViewingCommits() {
+  if (!props.task?.id || !branchInfo.value) return
+  commitsLoading.value = true
+  commitsError.value = ''
+  try {
+    branchCommits.value = await api.gitBranchCommits(props.task.id, viewingBranch.value)
+  } catch (err) {
+    commitsError.value = err instanceof Error ? err.message : '读取提交失败'
+    branchCommits.value = null
+  } finally {
+    commitsLoading.value = false
+  }
+}
+
+/** 预览某个分支的提交；回到空串就是回到当前分支。 */
+function pickBranch(name: string) {
+  viewingBranch.value = name
+  branchPop.value = false
+  void loadViewingCommits()
+}
+
+/** 重新检查分支与远程的差距（只读刷新，不影响工作区）。 */
+async function syncBranch() {
+  await Promise.allSettled([loadBranches(), loadViewingCommits()])
+}
+
+async function confirmPush() {
+  if (!props.task?.id || pushing.value) return
+  pushing.value = true
+  pushError.value = ''
+  try {
+    const res = await api.gitPush(props.task.id)
+    pushOpen.value = false
+    pushDone.value = `已推送 ${res.pushed} 个提交到 ${res.remote}/${res.upstreamBranch}`
+    setTimeout(() => {
+      pushDone.value = ''
+    }, 6000)
+    await syncBranch()
+  } catch (err) {
+    pushError.value = err instanceof Error ? err.message : '推送失败'
+  } finally {
+    pushing.value = false
+  }
+}
+
+/** UNIX 秒 → 「3小时前」这类相对时间。 */
+function timeLabel(seconds: number): string {
+  if (!seconds) return ''
+  const diff = Date.now() / 1000 - seconds
+  if (diff < 60) return '刚刚'
+  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`
+  if (diff < 30 * 86400) return `${Math.floor(diff / 86400)}天前`
+  return new Date(seconds * 1000).toLocaleDateString()
+}
 
 async function loadGit() {
   if (!props.task?.id || gitLoading.value) return
@@ -77,6 +219,8 @@ async function loadGit() {
   } finally {
     gitLoading.value = false
   }
+  // 分支信息独立加载：失败不影响改动列表。
+  void loadBranches().then(loadViewingCommits)
 }
 
 watch(
@@ -93,6 +237,11 @@ watch(
   () => {
     gitFiles.value = []
     gitError.value = ''
+    branchInfo.value = null
+    viewingBranch.value = ''
+    branchCommits.value = null
+    branchPop.value = false
+    pushOpen.value = false
     codeFiles.value = []
     codeLoaded.value = false
     codeError.value = ''
@@ -413,6 +562,115 @@ const agents = computed<AgentRow[]>(() => {
       <p v-if="gitError" class="empty">{{ gitError }}</p>
       <p v-else-if="!gitRepo" class="empty">这个目录不是 git 仓库，改动对比不可用。</p>
       <template v-else>
+        <!-- 分支卡：当前分支 / 与远程差距 / 其他分支预览 / 受限推送 -->
+        <div v-if="branchInfo" class="branch-card">
+          <div class="branch-line">
+            <span class="branch-icon">⎇</span>
+            <span class="branch-name mono" :title="isPreview ? viewingBranch : currentBranch">
+              {{ isPreview ? viewingBranch : currentBranch || '（HEAD 已分离）' }}
+            </span>
+            <button
+              type="button"
+              class="branch-caret"
+              :title="'查看仓库里的其他分支（只预览提交，不切换）'"
+              @click="branchPop = !branchPop"
+            >
+              其他分支 ▾
+            </button>
+            <button
+              type="button"
+              class="sync-btn"
+              :disabled="commitsLoading"
+              title="重新检查分支与远程的差距"
+              @click="syncBranch"
+            >
+              {{ commitsLoading ? '检查中…' : '同步状态 ↻' }}
+            </button>
+            <button
+              v-if="!isPreview"
+              type="button"
+              class="push-btn"
+              :disabled="!canPush"
+              :title="canPush ? `推送 ${branchCommits?.ahead} 个未推送提交` : '没有待推送的提交'"
+              @click="canPush && (pushOpen = true)"
+            >
+              {{ pushLabel() }}
+            </button>
+          </div>
+
+          <div v-if="diffChips.length" class="ahead-behind">
+            <span v-for="chip in diffChips" :key="chip.text" class="ab-chip" :class="chip.cls">
+              {{ chip.text }}
+            </span>
+          </div>
+          <p v-if="pushDone" class="branch-note safe">{{ pushDone }}</p>
+          <p v-else-if="diffNote" class="branch-note" :class="{ safe: !diffNote.startsWith('⚠') }">
+            {{ diffNote }}
+          </p>
+
+          <!-- 分支下拉：本地在前远程在后，各带最新提交；点了只是预览 -->
+          <div v-if="branchPop" class="branch-pop">
+            <template v-if="localBranches.length">
+              <p class="pop-title">本地分支（{{ localBranches.length }}）</p>
+              <button
+                v-for="b in localBranches"
+                :key="b.name"
+                type="button"
+                class="branch-opt"
+                :class="{ current: b.isCurrent }"
+                @click="pickBranch(b.isCurrent ? '' : b.name)"
+              >
+                <span class="bo-name mono">{{ b.name }}</span>
+                <span v-if="b.isCurrent" class="bo-cur">当前</span>
+                <span class="bo-msg" :title="b.subject">{{ b.subject }}</span>
+                <span class="bo-info">{{ timeLabel(b.time) }}</span>
+              </button>
+            </template>
+            <template v-if="remoteBranches.length">
+              <p class="pop-title">远程分支（{{ remoteBranches.length }}）</p>
+              <button
+                v-for="b in remoteBranches"
+                :key="b.name"
+                type="button"
+                class="branch-opt"
+                @click="pickBranch(b.name)"
+              >
+                <span class="bo-name mono">{{ b.name }}</span>
+                <span class="bo-msg" :title="b.subject">{{ b.subject }}</span>
+                <span class="bo-info">{{ timeLabel(b.time) }}</span>
+              </button>
+            </template>
+            <p class="pop-hint">选择分支只是预览它的提交记录，不会真的切换，你的工作区文件不动。</p>
+          </div>
+        </div>
+
+        <!-- 提交预览：看当前分支或任何其他分支 -->
+        <div class="commit-section">
+          <p class="section-title">
+            最近提交（<span class="mono">
+              {{ isPreview ? viewingBranch : currentBranch || 'HEAD' }}
+            </span>）
+            <span v-if="isPreview" class="preview-tag">预览 · 未切换</span>
+          </p>
+          <p v-if="commitsError" class="empty">{{ commitsError }}</p>
+          <p v-else-if="commitsLoading && !branchCommits" class="empty">读取中…</p>
+          <template v-else-if="branchCommits">
+            <button
+              v-for="c in branchCommits.commits"
+              :key="c.hash"
+              type="button"
+              class="commit"
+              :title="`${c.hash} ${c.author}：${c.subject}`"
+            >
+              <span class="commit-dot" :class="{ dim: isPreview }"></span>
+              <span class="commit-hash mono">{{ c.hash }}</span>
+              <span class="commit-msg">{{ c.subject }}</span>
+              <span class="commit-time">{{ timeLabel(c.time) }}</span>
+            </button>
+            <p v-if="!branchCommits.commits.length" class="empty">这个分支还没有提交。</p>
+          </template>
+        </div>
+
         <div class="git-list">
           <button
             v-for="file in gitFiles"
@@ -435,5 +693,25 @@ const agents = computed<AgentRow[]>(() => {
         <p class="git-tip">点任意文件，在弹出的窗口里看逐行对比。</p>
       </template>
     </section>
+
+    <!-- 推送确认弹窗：写操作必须先确认，且只推当前分支 -->
+    <div v-if="pushOpen" class="push-mask" @click.self="pushOpen = false">
+      <div class="push-modal">
+        <h3>推送到远程</h3>
+        <p>
+          将把 <span class="mono">{{ currentBranch }}</span> 的
+          <strong>{{ branchCommits?.ahead }}</strong> 个提交推送到
+          <span class="mono">{{ branchInfo?.pushRemote }}/{{ branchInfo?.upstreamBranch }}</span>。
+        </p>
+        <p class="push-sub">推送只上传已提交的内容，未提交的改动不受影响。</p>
+        <p v-if="pushError" class="push-error">{{ pushError }}</p>
+        <div class="push-btns">
+          <button type="button" :disabled="pushing" @click="pushOpen = false">取消</button>
+          <button type="button" class="ok" :disabled="pushing" @click="confirmPush">
+            {{ pushing ? '推送中…' : '确认推送' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </aside>
 </template>

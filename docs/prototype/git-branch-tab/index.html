@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>原型：改动 Tab 增加 Git 分支信息（可切换预览）</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: #eceef1;
+    padding: 32px;
+    display: flex;
+    gap: 40px;
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+  .wrap { width: 380px; }
+  .wrap h2 {
+    font-size: 14px;
+    color: #444;
+    margin-bottom: 10px;
+    text-align: center;
+    font-weight: 600;
+  }
+  .wrap h2 em { font-style: normal; color: #c00; }
+  .wrap p.note {
+    font-size: 12px; color: #888; text-align: center;
+    margin-top: 10px; line-height: 1.7;
+  }
+
+  /* ====== 右侧面板整体 ====== */
+  .panel {
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.08);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 660px;
+  }
+  .panel-tabs {
+    display: flex;
+    border-bottom: 1px solid #e4e6ea;
+    padding: 0 6px;
+  }
+  .panel-tabs button {
+    border: 0; background: none; cursor: pointer;
+    font-size: 13px; color: #666; padding: 10px 10px;
+  }
+  .panel-tabs .active { color: #1a66ff; font-weight: 600; }
+  .count {
+    background: #edf1f7; border-radius: 8px;
+    font-size: 11px; padding: 1px 6px; color: #555;
+  }
+  .count.hot { background: #1a66ff; color: #fff; }
+
+  .body { padding: 12px; overflow-y: auto; flex: 1; position: relative; }
+
+  .hint {
+    font-size: 11px; color: #999; margin-bottom: 10px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .hint .mono { font-family: Consolas, monospace; color: #777; }
+
+  /* ====== 分支信息卡 ====== */
+  .branch-card {
+    border: 1px solid #e4e6ea;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    background: #fafbfc;
+  }
+  .branch-line {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .branch-icon { color: #1a66ff; font-size: 14px; }
+  .branch-name {
+    font-family: Consolas, monospace;
+    font-size: 13px; font-weight: 600; color: #222;
+  }
+  .branch-caret {
+    border: 1px solid #d7dbe0; border-radius: 6px;
+    background: #fff; color: #555; cursor: pointer;
+    font-size: 11px; padding: 3px 8px;
+  }
+  .sync-btn {
+    border: 1px solid #d7dbe0; border-radius: 6px;
+    background: #fff; color: #555;
+    font-size: 11px; padding: 3px 8px; cursor: pointer;
+  }
+  .push-btn {
+    margin-left: auto;
+    border: 1px solid #1a66ff; border-radius: 6px;
+    background: #1a66ff; color: #fff;
+    font-size: 11px; padding: 3px 10px; cursor: pointer;
+    font-weight: 600;
+  }
+  .push-btn:disabled {
+    background: #edf1f7; border-color: #d7dbe0; color: #aaa;
+    cursor: default; font-weight: 400;
+  }
+  .push-btn.pushing { background: #6b93ff; }
+  /* 确认弹窗 */
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.35);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 99;
+  }
+  .modal {
+    background: #fff; border-radius: 10px;
+    padding: 18px 20px; width: 320px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.25);
+  }
+  .modal h3 { font-size: 14px; color: #222; margin-bottom: 10px; }
+  .modal p { font-size: 12px; color: #555; line-height: 1.8; }
+  .modal .mono { font-family: Consolas, monospace; color: #1a66ff; }
+  .modal-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+  .modal-btns button {
+    border-radius: 6px; font-size: 12px; padding: 6px 14px; cursor: pointer;
+    border: 1px solid #d7dbe0; background: #fff; color: #555;
+  }
+  .modal-btns .ok { background: #1a66ff; border-color: #1a66ff; color: #fff; }
+  .ahead-behind { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .ab-chip {
+    font-size: 11px; border-radius: 6px; padding: 2px 8px;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .ab-ahead { background: #e8f3ec; color: #1d7a3d; }
+  .ab-behind { background: #fdf1e3; color: #b06a00; }
+  .ab-even { background: #edf1f7; color: #666; }
+  .branch-note {
+    margin-top: 8px; font-size: 11px; color: #b06a00;
+    display: flex; align-items: center; gap: 5px;
+  }
+  .branch-note.safe { color: #999; }
+
+  /* ====== 分支下拉列表 ====== */
+  .branch-pop {
+    margin-top: 10px;
+    border: 1px solid #dfe3e8;
+    border-radius: 8px;
+    background: #fff;
+    box-shadow: 0 4px 14px rgba(0,0,0,.10);
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .pop-title {
+    font-size: 11px; color: #999;
+    padding: 6px 10px 2px;
+  }
+  .branch-opt {
+    display: flex; align-items: center; gap: 8px;
+    width: 100%; text-align: left;
+    border: 0; background: none; cursor: pointer;
+    padding: 7px 10px; font-size: 12px;
+  }
+  .branch-opt:hover { background: #f4f6f9; }
+  .branch-opt.current { background: #f0f5ff; }
+  .bo-name {
+    font-family: Consolas, monospace; color: #222; flex-shrink: 0;
+  }
+  .bo-cur {
+    font-size: 10px; color: #1a66ff; border: 1px solid #1a66ff55;
+    border-radius: 4px; padding: 0 4px; flex-shrink: 0;
+  }
+  .bo-info { color: #aaa; font-size: 11px; margin-left: auto; flex-shrink: 0; }
+  .bo-msg {
+    color: #888; font-size: 11px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pop-hint { font-size: 11px; color: #999; padding: 6px 10px; border-top: 1px solid #f0f0f0; }
+
+  /* ====== 最近提交 ====== */
+  .section-title {
+    font-size: 12px; font-weight: 600; color: #444;
+    margin: 14px 0 6px;
+  }
+  .section-title .mono { font-family: Consolas, monospace; }
+  .preview-tag {
+    font-size: 10px; color: #8a6d00; background: #fdf6df;
+    border: 1px solid #e9d98a; border-radius: 4px;
+    padding: 1px 5px; margin-left: 6px; font-weight: 400;
+  }
+  .commit {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 4px; border-radius: 6px;
+    font-size: 12px; cursor: pointer;
+  }
+  .commit:hover { background: #f4f6f9; }
+  .commit-hash {
+    font-family: Consolas, monospace;
+    color: #1a66ff; font-size: 11px; flex-shrink: 0;
+  }
+  .commit-msg {
+    color: #333;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    flex: 1;
+  }
+  .commit-time { color: #aaa; font-size: 11px; flex-shrink: 0; }
+  .commit-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #1a66ff; flex-shrink: 0;
+    box-shadow: 0 0 0 3px #e6eeff;
+  }
+  .commit-dot.dim { background: #bbb; box-shadow: 0 0 0 3px #eceef1; }
+
+  /* ====== 改动列表 ====== */
+  .git-head {
+    display: flex; align-items: center; margin-top: 14px;
+    font-size: 12px; color: #666;
+  }
+  .git-head .link-btn {
+    margin-left: auto; border: 0; background: none;
+    color: #1a66ff; cursor: pointer; font-size: 12px;
+  }
+  .git-item {
+    display: flex; align-items: center; gap: 8px;
+    width: 100%; text-align: left;
+    border: 0; background: none; cursor: pointer;
+    padding: 6px 8px; border-radius: 6px; font-size: 12px;
+  }
+  .git-item:hover { background: #f4f6f9; }
+  .git-item.active { background: #e6eeff; }
+  .git-badge {
+    font-size: 10px; border-radius: 4px; padding: 1px 5px;
+    background: #f0c53d33; color: #9c6f00; flex-shrink: 0;
+  }
+  .git-badge.add { background: #1d7a3d22; color: #1d7a3d; }
+  .git-path {
+    font-family: Consolas, monospace; color: #333;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .clean-tip { font-size: 12px; color: #666; margin-top: 4px; }
+</style>
+</head>
+<body>
+
+<!-- ========== 左：可交互原型 ========== -->
+<div class="wrap">
+  <h2>点 <em>「其他分支 ▾」</em> 展开分支列表，选一个即可预览该分支的提交</h2>
+  <div class="panel">
+    <div class="panel-tabs">
+      <button>遥测</button>
+      <button>产物 <span class="count">7</span></button>
+      <button>项目</button>
+      <button class="active">改动 <span class="count hot">4</span></button>
+    </div>
+    <div class="body">
+      <p class="hint">项目目录：<span class="mono">F:/Project/keydroid-ecosystem/keydroidx-launcher</span>（只读对比，不会提交）</p>
+
+      <!-- 分支信息卡 -->
+      <div class="branch-card">
+        <div class="branch-line">
+          <span class="branch-icon">⎇</span>
+          <span class="branch-name" id="curBranch">feature/login</span>
+          <button class="branch-caret" onclick="togglePop()">其他分支 ▾</button>
+          <button class="sync-btn">同步状态 ↻</button>
+          <button class="push-btn" id="pushBtn" onclick="askPush()">推送 ↑2</button>
+        </div>
+        <div class="ahead-behind" id="abRow">
+          <span class="ab-chip ab-ahead">↑ 2 本地领先</span>
+          <span class="ab-chip ab-behind">↓ 1 远程领先</span>
+        </div>
+        <div class="branch-note" id="abNote">⚠ 本地和远程都有新提交，建议先 pull --rebase 再推送</div>
+
+        <!-- 分支下拉列表 -->
+        <div class="branch-pop" id="pop" style="display:none">
+          <div class="pop-title">本地分支（3）</div>
+          <button class="branch-opt current" data-b="feature/login" onclick="pickBranch(this, true)">
+            <span class="bo-name">feature/login</span>
+            <span class="bo-cur">当前</span>
+            <span class="bo-info">2小时前</span>
+          </button>
+          <button class="branch-opt" data-b="main" onclick="pickBranch(this, false)">
+            <span class="bo-name">main</span>
+            <span class="bo-msg">release: v2.3.0</span>
+            <span class="bo-info">1天前</span>
+          </button>
+          <button class="branch-opt" data-b="experiment/rust-port" onclick="pickBranch(this, false)">
+            <span class="bo-name">experiment/rust-port</span>
+            <span class="bo-msg">wip: 尝试核心模块迁移到 rust</span>
+            <span class="bo-info">2周前</span>
+          </button>
+          <div class="pop-title">远程分支（2）</div>
+          <button class="branch-opt" data-b="origin/feature/payment" onclick="pickBranch(this, false)">
+            <span class="bo-name">origin/feature/payment</span>
+            <span class="bo-msg">feat: 接入支付宝支付</span>
+            <span class="bo-info">3天前</span>
+          </button>
+          <button class="branch-opt" data-b="origin/release/2.2" onclick="pickBranch(this, false)">
+            <span class="bo-name">origin/release/2.2</span>
+            <span class="bo-msg">release: v2.2.1</span>
+            <span class="bo-info">1个月前</span>
+          </button>
+          <div class="pop-hint">选择分支只是预览它的提交记录，不会真的切换，你的工作区文件不动。</div>
+        </div>
+      </div>
+
+      <!-- 最近提交 -->
+      <div class="section-title">
+        最近提交（<span class="mono" id="commitBranch">feature/login</span>）
+        <span class="preview-tag" id="previewTag" style="display:none">预览 · 未切换</span>
+      </div>
+      <div id="commitList"></div>
+
+      <!-- 改动文件列表（始终是当前工作区的实际状态） -->
+      <div class="git-head">
+        <span>4 个改动：已暂存 1 · 未暂存 2 · 未跟踪 1</span>
+        <button class="link-btn">刷新</button>
+      </div>
+      <div>
+        <button class="git-item"><span class="git-badge">M</span><span class="git-path">src/api/login.ts</span></button>
+        <button class="git-item"><span class="git-badge">M</span><span class="git-path">src/pages/Login.vue</span></button>
+        <button class="git-item active"><span class="git-badge add">A</span><span class="git-path">src/components/OtpInput.vue</span></button>
+        <button class="git-item"><span class="git-badge add">??</span><span class="git-path">src/utils/sms.ts</span></button>
+      </div>
+      <p class="clean-tip">点任意文件，在弹出的窗口里看逐行对比。</p>
+    </div>
+  </div>
+  <p class="note">预览其他分支时：分支卡显示该分支与当前分支的差异（领先/落后），<br>提交列表换成该分支的记录；下方改动文件列表<strong>永远显示真实工作区</strong>，不跟着变。</p>
+</div>
+
+<!-- ========== 右：干净状态静态示意 ========== -->
+<div class="wrap">
+  <h2>状态二：工作区干净（对应上一张截图的场景）</h2>
+  <div class="panel">
+    <div class="panel-tabs">
+      <button>遥测</button>
+      <button>产物 <span class="count">7</span></button>
+      <button>项目</button>
+      <button class="active">改动 <span class="count">0</span></button>
+    </div>
+    <div class="body">
+      <p class="hint">项目目录：<span class="mono">F:/Project/keydroid-ecosystem/keydroidx-launcher</span>（只读对比，不会提交）</p>
+
+      <div class="branch-card">
+        <div class="branch-line">
+          <span class="branch-icon">⎇</span>
+          <span class="branch-name">main</span>
+          <button class="branch-caret">其他分支 ▾</button>
+          <button class="sync-btn">同步状态 ↻</button>
+        </div>
+        <div class="ahead-behind">
+          <span class="ab-chip ab-even">与 origin/main 一致</span>
+        </div>
+        <div class="branch-note safe">✓ 本地与远程同步，无需处理</div>
+      </div>
+
+      <div class="section-title">最近提交（main）</div>
+      <div class="commit"><span class="commit-dot"></span><span class="commit-hash">9z8y7xw</span><span class="commit-msg">release: v2.3.0</span><span class="commit-time">1天前</span></div>
+      <div class="commit"><span class="commit-dot"></span><span class="commit-hash">0p1o2i3</span><span class="commit-msg">docs: 更新 README 部署说明</span><span class="commit-time">2天前</span></div>
+      <div class="commit"><span class="commit-dot"></span><span class="commit-hash">4u5t6s7r</span><span class="commit-msg">perf: 首页列表虚拟滚动</span><span class="commit-time">5天前</span></div>
+
+      <div class="git-head">
+        <span>0 个改动</span>
+        <button class="link-btn">刷新</button>
+      </div>
+      <p class="clean-tip">工作区很干净，没有未提交的改动。</p>
+    </div>
+  </div>
+</div>
+
+<script>
+/* 模拟数据：每个分支的提交预览 */
+const commits = {
+  'feature/login': [
+    { hash: 'a1b2c3d', msg: 'feat: 登录页支持手机号验证码', time: '2小时前' },
+    { hash: 'e4f5g6h', msg: 'fix: 修复 token 过期后死循环刷新', time: '昨天' },
+    { hash: 'i7j8k9l', msg: 'chore: 升级依赖版本', time: '3天前' },
+  ],
+  'main': [
+    { hash: '9z8y7xw', msg: 'release: v2.3.0', time: '1天前' },
+    { hash: '0p1o2i3', msg: 'docs: 更新 README 部署说明', time: '2天前' },
+    { hash: '4u5t6s7r', msg: 'perf: 首页列表虚拟滚动', time: '5天前' },
+  ],
+  'experiment/rust-port': [
+    { hash: 'aa11bb2', msg: 'wip: 尝试核心模块迁移到 rust', time: '2周前' },
+    { hash: 'cc33dd4', msg: 'wip: 搭建 cargo 工程骨架', time: '2周前' },
+    { hash: 'ee55ff6', msg: 'chore: 基线同步', time: '3周前' },
+  ],
+  'origin/feature/payment': [
+    { hash: 'pp77qq8', msg: 'feat: 接入支付宝支付', time: '3天前' },
+    { hash: 'rr99ss0', msg: 'feat: 支付结果回调页', time: '3天前' },
+    { hash: 'tt11uu2', msg: 'chore: 同步 main', time: '4天前' },
+  ],
+  'origin/release/2.2': [
+    { hash: 'vv33ww4', msg: 'release: v2.2.1', time: '1个月前' },
+    { hash: 'xx55yy6', msg: 'fix: 2.2 紧急修复打包脚本', time: '1个月前' },
+    { hash: 'zz77ab8', msg: 'release: v2.2.0', time: '2个月前' },
+  ],
+};
+
+/* 分支之间相对当前分支的差异（模拟数据） */
+const diffToCurrent = {
+  'feature/login': null,
+  'main':         { ahead: 0, behind: 2 },  /* 当前分支领先 main 2，落后 0 */
+  'experiment/rust-port': { ahead: 1, behind: 6 },
+  'origin/feature/payment': { ahead: 3, behind: 4 },
+  'origin/release/2.2': { ahead: 0, behind: 18 },
+};
+
+const currentBranch = 'feature/login';
+let viewing = currentBranch;
+/* 当前分支与远程的差距（推送成功后 ahead 归零） */
+let curAhead = 2;
+let curBehind = 1;
+
+function renderCommits() {
+  const list = document.getElementById('commitList');
+  const isPreview = viewing !== currentBranch;
+  document.getElementById('commitBranch').textContent = viewing;
+  document.getElementById('previewTag').style.display = isPreview ? '' : 'none';
+  list.innerHTML = commits[viewing].map((c) => `
+    <div class="commit">
+      <span class="commit-dot ${isPreview ? 'dim' : ''}"></span>
+      <span class="commit-hash">${c.hash}</span>
+      <span class="commit-msg">${c.msg}</span>
+      <span class="commit-time">${c.time}</span>
+    </div>`).join('');
+
+  /* 推送按钮：只在当前分支、且有未推送提交时可用 */
+  const pushBtn = document.getElementById('pushBtn');
+  pushBtn.style.display = isPreview ? 'none' : '';
+  if (curAhead > 0) {
+    pushBtn.disabled = false;
+    pushBtn.textContent = `推送 ↑${curAhead}`;
+  } else {
+    pushBtn.disabled = true;
+    pushBtn.textContent = '已推送';
+  }
+
+  /* 预览时更新差异条；回到当前分支恢复远程对比 */
+  const ab = document.getElementById('abRow');
+  const note = document.getElementById('abNote');
+  const d = diffToCurrent[viewing];
+  if (isPreview) {
+    const chips = [];
+    if (d.ahead) chips.push(`<span class="ab-chip ab-ahead">↑ ${d.ahead} 比当前分支多</span>`);
+    if (d.behind) chips.push(`<span class="ab-chip ab-behind">↓ ${d.behind} 当前分支多</span>`);
+    if (!d.ahead && !d.behind) chips.push('<span class="ab-chip ab-even">与当前分支一致</span>');
+    ab.innerHTML = chips.join('');
+    note.className = 'branch-note safe';
+    note.textContent = '预览模式：只是查看该分支的提交记录，工作区文件没有变。';
+  } else {
+    const chips = [];
+    if (curAhead > 0) chips.push(`<span class="ab-chip ab-ahead">↑ ${curAhead} 本地领先</span>`);
+    if (curBehind > 0) chips.push(`<span class="ab-chip ab-behind">↓ ${curBehind} 远程领先</span>`);
+    if (!curAhead && !curBehind) chips.push('<span class="ab-chip ab-even">与 origin/main 一致</span>');
+    ab.innerHTML = chips.join('');
+    if (curAhead && curBehind) {
+      note.className = 'branch-note';
+      note.textContent = '⚠ 本地和远程都有新提交，建议先 pull --rebase 再推送';
+    } else if (curAhead) {
+      note.className = 'branch-note';
+      note.textContent = '↑ 有未推送的提交，点右侧「推送」同步到远程';
+    } else if (curBehind) {
+      note.className = 'branch-note';
+      note.textContent = '↓ 远程有新提交，建议先 pull 再继续开发';
+    } else {
+      note.className = 'branch-note safe';
+      note.textContent = '✓ 本地与远程同步，无需处理';
+    }
+  }
+}
+
+function togglePop() {
+  const pop = document.getElementById('pop');
+  pop.style.display = pop.style.display === 'none' ? '' : 'none';
+}
+
+function pickBranch(btn, isCurrent) {
+  viewing = btn.dataset.b;
+  document.getElementById('pop').style.display = 'none';
+  renderCommits();
+}
+
+/* ---- 推送流程：确认 → 推送中 → 完成 ---- */
+function askPush() {
+  if (curAhead <= 0) return;
+  document.getElementById('pushMsg').innerHTML =
+    `将把 <span class="mono">${currentBranch}</span> 的 <strong>${curAhead}</strong> 个提交推送到 <span class="mono">origin/${currentBranch}</span>。`;
+  document.getElementById('pushModal').style.display = '';
+}
+
+function closeModal() {
+  document.getElementById('pushModal').style.display = 'none';
+}
+
+function doPush() {
+  const btn = document.getElementById('pushOk');
+  btn.disabled = true;
+  btn.textContent = '推送中…';
+  /* 真实现是调后端接口；原型里 1 秒后模拟成功 */
+  setTimeout(() => {
+    curAhead = 0;
+    btn.disabled = false;
+    btn.textContent = '确认推送';
+    closeModal();
+    renderCommits();
+  }, 1000);
+}
+
+renderCommits();
+</script>
+
+<!-- 推送确认弹窗 -->
+<div class="modal-mask" id="pushModal" style="display:none" onclick="if(event.target===this) closeModal()">
+  <div class="modal">
+    <h3>推送到远程</h3>
+    <p id="pushMsg"></p>
+    <p style="color:#999">推送只上传已提交的内容，未提交的改动不受影响。</p>
+    <div class="modal-btns">
+      <button onclick="closeModal()">取消</button>
+      <button class="ok" id="pushOk" onclick="doPush()">确认推送</button>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

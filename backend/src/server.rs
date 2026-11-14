@@ -2063,6 +2063,85 @@ async fn git_file_diff(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct BranchQuery {
+    /// 分支短名；空表示 HEAD 当前位置。
+    #[serde(default)]
+    branch: String,
+}
+
+/// `GET /api/tasks/{id}/git/branches`：仓库的所有分支 + 当前分支的推送目标。
+async fn git_branches(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    let display = workspace::display_path(&dir);
+    if !crate::git::is_repo(&dir) {
+        return Ok(Json(json!({ "isRepo": false, "workDir": display })));
+    }
+    let info = tokio::task::spawn_blocking(move || crate::git::branches(&dir))
+        .await
+        .map_err(|err| ApiError::internal(format!("分支查询任务失败：{err}")))?
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(json!({
+        "isRepo": true,
+        "workDir": display,
+        "current": info.current,
+        "pushRemote": info.push_remote,
+        "upstreamBranch": info.upstream_branch,
+        "branches": info.branches,
+    })))
+}
+
+/// `GET /api/tasks/{id}/git/commits?branch=`：按分支预览提交（不切换）。
+async fn git_branch_commits(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<BranchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    if !crate::git::is_repo(&dir) {
+        return Err(ApiError::bad_request(format!(
+            "项目目录不是 git 仓库：{}",
+            workspace::display_path(&dir)
+        )));
+    }
+    let branch = query.branch;
+    let commits = tokio::task::spawn_blocking(move || crate::git::branch_commits(&dir, &branch, 30))
+        .await
+        .map_err(|err| ApiError::internal(format!("提交查询任务失败：{err}")))?
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(json!({
+        "branch": commits.branch,
+        "isCurrent": commits.is_current,
+        "hasUpstream": commits.has_upstream,
+        "ahead": commits.ahead,
+        "behind": commits.behind,
+        "commits": commits.commits,
+    })))
+}
+
+/// `POST /api/tasks/{id}/git/push`：把当前分支推送到它已设置的上游。
+async fn git_push(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let dir = ws.code_dir();
+    let outcome = crate::git::push_current(&dir, 120)
+        .await
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(json!({
+        "branch": outcome.branch,
+        "remote": outcome.remote,
+        "upstreamBranch": outcome.upstream_branch,
+        "pushed": outcome.pushed,
+    })))
+}
+
 /// `GET /api/tasks/{id}/code`：项目目录里的文件列表（「目录」页签）。
 async fn list_code_files(
     State(app): State<Arc<AppState>>,
@@ -2965,6 +3044,9 @@ pub async fn serve(
         .route("/tasks/{id}/open", post(open_task_dir))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
+        .route("/tasks/{id}/git/branches", get(git_branches))
+        .route("/tasks/{id}/git/commits", get(git_branch_commits))
+        .route("/tasks/{id}/git/push", post(git_push))
         .route("/tasks/{id}/code", get(list_code_files))
         .route("/tasks/{id}/code/file", get(read_code_file))
         .route("/tasks/{id}/code/raw", get(read_code_image))

@@ -81,4 +81,4 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 - **cwd 分工是硬耦合**：PM 的 cwd 是元数据目录 `ws.root`，开发的 cwd 是用户真实项目 `ws.code_dir()`；提示词里 `WORK_DIR` 与 `TASK_DIR` 严格区分，开发模板明令不许改 `docs/` / `input/`。
 - **路径与鉴权层层设防**：任务 ID 拒绝路径分隔符与 `..`，`resolve_inside` / `resolve_under` 一律 canonicalize 后 `starts_with(root)`；`/api/file/{*path}` 的绝对路径必须落在已登记工作区内；`/control/*` 校验每会话令牌，UI 侧 `/tasks/{id}/pause|resume` 不需要；服务只监听 127.0.0.1。读取有容量上限（文本 512KB、资源 12MB、diff 4000 行）。
 - **软删除**：`deleteTask` / `removeWorkspace` 只置 `state.hidden` 或移注册记录，文件、日志、代码全部保留。
-- **git 边界**：`git.rs` 只读，用 `gix` + `similar` 不起子进程；唯一写操作是 `workspace.rs::commit_paths`，只暂存实际改动、排除 `.ai-team/`、不自动 `git init`。PM 被明令不许自己执行 git。
+- **git 边界**：`git.rs` 的查询（状态/分支/提交/diff）全在进程内用 `gix` + `similar` 完成，不起子进程；写操作只有两处——`workspace.rs::commit_paths`（只暂存实际改动、排除 `.ai-team/`、不自动 `git init`）和 `git.rs::push_current`（走 git CLI，只推 HEAD 所在分支到它已设置的上游，不加 force、不改配置、`GIT_TERMINAL_PROMPT=0` 禁交互凭据）。PM 被明令不许自己执行 git。

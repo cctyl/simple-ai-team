@@ -231,6 +231,68 @@ export interface GitChanges {
   files: GitChange[]
 }
 
+/** 一条提交的摘要。 */
+export interface GitCommitInfo {
+  /** 短哈希。 */
+  hash: string
+  /** 提交说明的第一行。 */
+  subject: string
+  /** 提交时间（UNIX 秒）。 */
+  time: number
+  /** 作者名。 */
+  author: string
+}
+
+/** 一个分支的概要。 */
+export interface GitBranchInfo {
+  /** 短名：本地 `main`，远程 `origin/main`。 */
+  name: string
+  isRemote: boolean
+  /** 是不是 HEAD 当前所在分支。 */
+  isCurrent: boolean
+  hash: string
+  /** 分支最新一条提交的说明。 */
+  subject: string
+  /** 分支最新一条提交的时间（UNIX 秒）。 */
+  time: number
+}
+
+/** 仓库分支总览。 */
+export interface GitBranches {
+  isRepo: boolean
+  workDir: string
+  /** HEAD 当前分支短名；HEAD 分离时为 null。 */
+  current: string | null
+  /** 当前分支的推送远程名（如 origin）；没设置上游时为 null。 */
+  pushRemote: string | null
+  /** 当前分支在远程上的对应分支名（不含远程前缀）。 */
+  upstreamBranch: string | null
+  /** 本地分支在前、远程分支在后。 */
+  branches: GitBranchInfo[]
+}
+
+/** 按分支预览的提交列表。 */
+export interface GitCommits {
+  branch: string
+  /** 看的是不是当前分支。 */
+  isCurrent: boolean
+  /** 当前分支有没有设置上游。 */
+  hasUpstream: boolean
+  /** 相对参照（上游或 HEAD）多出/缺少的提交数。 */
+  ahead: number
+  behind: number
+  commits: GitCommitInfo[]
+}
+
+/** 一次成功推送的结果。 */
+export interface GitPushOutcome {
+  branch: string
+  remote: string
+  upstreamBranch: string
+  /** 本次推上去的提交数。 */
+  pushed: number
+}
+
 /**
  * 统一的请求错误：`status` 是 HTTP 状态码，`0` 表示压根没连上（fetch 直接抛错）。
  *
@@ -403,6 +465,14 @@ export const api = {
       lines: Array<{ op: 'add' | 'del' | 'ctx'; text: string }>
       truncated: boolean
     }>(`/tasks/${id}/git/diff?path=${encodeURIComponent(path)}`),
+  /** 仓库所有分支概览（只读）。 */
+  gitBranches: (id: string) => request<GitBranches>(`/tasks/${id}/git/branches`),
+  /** 预览某个分支的提交（不切换，只读）；branch 传空串看当前 HEAD。 */
+  gitBranchCommits: (id: string, branch: string) =>
+    request<GitCommits>(`/tasks/${id}/git/commits?branch=${encodeURIComponent(branch)}`),
+  /** 把当前分支推送到它已设置的上游（写操作）。 */
+  gitPush: (id: string) =>
+    request<GitPushOutcome>(`/tasks/${id}/git/push`, { method: 'POST' }),
   /**
    * 按角色停止：`target: 'pm'` 停 PM 名下正在跑的事（聊天回复，或写文档/
    * 画原型/检查/说明书这类 PM 侧长任务；聊天框旁与遥测面板 PM 行共用），

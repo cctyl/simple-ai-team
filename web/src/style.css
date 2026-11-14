@@ -2955,6 +2955,357 @@ body.panel-resizing {
   line-height: 1.6;
 }
 
+/* ====== 分支卡：当前分支 / 远程差距 / 其他分支预览 / 推送 ====== */
+
+.branch-card {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #e4e6ea);
+  border-radius: 10px;
+  background: var(--panel-soft, #fafbfc);
+}
+
+.branch-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.branch-icon {
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.branch-name {
+  max-width: 40%;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.branch-caret {
+  padding: 3px 8px;
+  border: 1px solid var(--line, #d7dbe0);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.branch-caret:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sync-btn {
+  padding: 3px 8px;
+  border: 1px solid var(--line, #d7dbe0);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sync-btn:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
+.push-btn {
+  margin-left: auto;
+  padding: 3px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.push-btn:disabled {
+  border-color: var(--line, #d7dbe0);
+  background: var(--panel-soft, #edf1f7);
+  color: var(--faint);
+  font-weight: 400;
+  cursor: default;
+}
+
+.ahead-behind {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ab-chip {
+  display: inline-flex;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.ab-ahead {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.ab-behind {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ab-even {
+  background: var(--accent-soft);
+  color: var(--dim);
+}
+
+.branch-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 8px 0 0;
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.branch-note.safe {
+  color: var(--dim);
+}
+
+.branch-pop {
+  max-height: 220px;
+  margin-top: 10px;
+  overflow-y: auto;
+  border: 1px solid var(--line, #dfe3e8);
+  border-radius: 8px;
+  background: var(--panel, #fff);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+}
+
+.pop-title {
+  padding: 6px 10px 2px;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.branch-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.branch-opt:hover {
+  background: var(--accent-soft);
+}
+
+.branch-opt.current {
+  background: var(--accent-soft);
+}
+
+.bo-name {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bo-cur {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  color: var(--accent);
+  font-size: 10px;
+}
+
+.bo-msg {
+  flex: 1;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bo-info {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.pop-hint {
+  padding: 6px 10px;
+  border-top: 1px solid var(--line, #f0f0f0);
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/* ====== 提交预览列表 ====== */
+
+.commit-section {
+  min-height: 0;
+  margin-bottom: 10px;
+  overflow-y: auto;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 2px 6px;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.preview-tag {
+  padding: 1px 5px;
+  border: 1px solid var(--warn);
+  border-radius: 4px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.commit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  font-size: 12px;
+  text-align: left;
+  cursor: default;
+}
+
+.commit:hover {
+  background: var(--accent-soft);
+}
+
+.commit-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.commit-dot.dim {
+  background: var(--faint);
+  box-shadow: none;
+}
+
+.commit-hash {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.commit-msg {
+  flex: 1;
+  overflow: hidden;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-time {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+/* ====== 推送确认弹窗 ====== */
+
+.push-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.push-modal {
+  width: 320px;
+  padding: 18px 20px;
+  border-radius: 10px;
+  background: var(--panel, #fff);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+}
+
+.push-modal h3 {
+  margin-bottom: 10px;
+  color: var(--fg);
+  font-size: 14px;
+}
+
+.push-modal p {
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.push-modal .push-sub {
+  color: var(--dim);
+}
+
+.push-modal .push-error {
+  color: var(--danger, #c0392b);
+  font-size: 12px;
+}
+
+.push-btns {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.push-btns button {
+  padding: 6px 14px;
+  border: 1px solid var(--line, #d7dbe0);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.push-btns button.ok {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.push-btns button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 /* 改动弹窗 */
 
 .diff-modal-body {
