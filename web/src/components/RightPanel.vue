@@ -78,6 +78,8 @@ const branchInfo = ref<GitBranches | null>(null)
 /** 正在预览的分支短名；空串表示 HEAD 当前位置。 */
 const viewingBranch = ref('')
 const branchPop = ref(false)
+/** 「最近提交」默认折叠：改动列表才是这个页签的主角。 */
+const commitsOpen = ref(false)
 const branchCommits = ref<GitCommits | null>(null)
 const commitsLoading = ref(false)
 const commitsError = ref('')
@@ -241,6 +243,7 @@ watch(
     viewingBranch.value = ''
     branchCommits.value = null
     branchPop.value = false
+    commitsOpen.value = false
     pushOpen.value = false
     codeFiles.value = []
     codeLoaded.value = false
@@ -644,30 +647,39 @@ const agents = computed<AgentRow[]>(() => {
           </div>
         </div>
 
-        <!-- 提交预览：看当前分支或任何其他分支 -->
+        <!-- 提交预览：默认折叠，点标题展开；看当前分支或任何其他分支 -->
         <div class="commit-section">
-          <p class="section-title">
+          <button
+            type="button"
+            class="section-title"
+            :title="commitsOpen ? '收起提交列表' : '展开提交列表'"
+            @click="commitsOpen = !commitsOpen"
+          >
+            <span class="section-caret">{{ commitsOpen ? '▾' : '▸' }}</span>
             最近提交（<span class="mono">
               {{ isPreview ? viewingBranch : currentBranch || 'HEAD' }}
             </span>）
             <span v-if="isPreview" class="preview-tag">预览 · 未切换</span>
-          </p>
-          <p v-if="commitsError" class="empty">{{ commitsError }}</p>
-          <p v-else-if="commitsLoading && !branchCommits" class="empty">读取中…</p>
-          <template v-else-if="branchCommits">
-            <button
-              v-for="c in branchCommits.commits"
-              :key="c.hash"
-              type="button"
-              class="commit"
-              :title="`${c.hash} ${c.author}：${c.subject}`"
-            >
-              <span class="commit-dot" :class="{ dim: isPreview }"></span>
-              <span class="commit-hash mono">{{ c.hash }}</span>
-              <span class="commit-msg">{{ c.subject }}</span>
-              <span class="commit-time">{{ timeLabel(c.time) }}</span>
-            </button>
-            <p v-if="!branchCommits.commits.length" class="empty">这个分支还没有提交。</p>
+            <span class="section-count">{{ branchCommits?.commits.length ?? 0 }}</span>
+          </button>
+          <template v-if="commitsOpen">
+            <p v-if="commitsError" class="empty">{{ commitsError }}</p>
+            <p v-else-if="commitsLoading && !branchCommits" class="empty">读取中…</p>
+            <template v-else-if="branchCommits">
+              <button
+                v-for="c in branchCommits.commits"
+                :key="c.hash"
+                type="button"
+                class="commit"
+                :title="`${c.hash} ${c.author}：${c.subject}`"
+              >
+                <span class="commit-dot" :class="{ dim: isPreview }"></span>
+                <span class="commit-hash mono">{{ c.hash }}</span>
+                <span class="commit-msg">{{ c.subject }}</span>
+                <span class="commit-time">{{ timeLabel(c.time) }}</span>
+              </button>
+              <p v-if="!branchCommits.commits.length" class="empty">这个分支还没有提交。</p>
+            </template>
           </template>
         </div>
 

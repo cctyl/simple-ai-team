@@ -3159,20 +3159,55 @@ body.panel-resizing {
 
 /* ====== 提交预览列表 ====== */
 
+/* 和上方分支卡同一套卡片外观：有底色、有边框，才不会跟下面的文件列表混成一片。 */
 .commit-section {
+  box-sizing: border-box;
   min-height: 0;
   margin-bottom: 10px;
+  padding: 6px;
+  overflow-x: hidden;
   overflow-y: auto;
+  border: 1px solid var(--line, #e4e6ea);
+  border-radius: 10px;
+  background: var(--panel-soft, #fafbfc);
 }
 
 .section-title {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 2px 6px;
+  /* 块级 flex 自己撑满父容器：再写 width:100% 会连同左右外边距一起超出，横出滚动条。 */
+  margin: 0 0 4px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
   color: var(--fg);
   font-size: 12px;
   font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.section-title:hover {
+  background: var(--accent-soft);
+}
+
+.section-caret {
+  flex-shrink: 0;
+  width: 10px;
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.section-count {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 400;
 }
 
 .preview-tag {
