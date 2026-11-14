@@ -109,6 +109,24 @@ impl StopSource {
     }
 }
 
+/// 按角色停止时要依次尝试的任务登记名。
+///
+/// 一个会话在 jobs 表里最多登记一个长任务，登记名是**启动**它的角色。开发整链
+/// （开发 → PM 检查 → 开发修复 → PM 交付汇报）是连续跑在同一个句柄里的，登记名
+/// 永远是 `dev`；轮到 PM 检查时，PM 的停止键必须能停下这个登记名为 `dev` 的句柄，
+/// 所以这时把两个登记名都列为候选。`stage_agent` 取自 state.json 的 `job.agent`。
+fn stop_labels(target: &str, stage_agent: Option<&str>) -> &'static [&'static str] {
+    const PM_ONLY: &[&str] = &["pm"];
+    const DEV_ONLY: &[&str] = &["dev"];
+    // 整链任务：先试 PM 自己的登记（写文档/画原型/说明书），再试正处在 PM 阶段的整链。
+    const PM_OR_CHAIN: &[&str] = &["pm", "dev"];
+    match target {
+        "dev" => DEV_ONLY,
+        "pm" if stage_agent == Some("pm") => PM_OR_CHAIN,
+        _ => PM_ONLY,
+    }
+}
+
 /// PM 通过控制接口登记的意图：直接开发，或先整理文档等用户审核。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntentKind {
@@ -304,42 +322,50 @@ impl AppState {
     /// 按角色停止：`target` 指明停谁——
     /// - `"dev"`：只停开发长任务（遥测面板的开发者停止键）；
     /// - `"pm"`：PM 聊天回复 + PM 侧长任务（写文档/画原型/检查/说明书），
-    ///   两者都在「PM 名下」，用户按键时按当前实际在跑的那个停。
+    ///   都在「PM 名下」，用户按键时按当前实际在跑的那个停。
+    ///
+    /// `stage_agent` 是台账里当前子阶段属于谁（state.json 的 `job.agent`）：
+    /// 开发整链（开发 → PM 检查 → 开发修复 → PM 交付汇报）在 jobs 表里只登记
+    /// 一次、登记名永远是启动它的 dev，轮到 PM 检查时只有它能说明「此刻是 PM
+    /// 在跑」。没有它，PM 检查期间按 PM 的停止键会被误判成「PM 没在做事」。
     ///
     /// 停止来源（user/pm）随信号送进取消通道，agent 收尾时按它写归因。
-    fn signal_stop_targeted(&self, id: &str, source: &str, target: &str) -> bool {
+    fn signal_stop_targeted(
+        &self,
+        id: &str,
+        source: &str,
+        target: &str,
+        stage_agent: Option<&str>,
+    ) -> bool {
         let source = StopSource::from_str(source);
-        match target {
-            "dev" => {
-                // 只停 dev 长任务；PM 长任务/聊天都不碰。
-                let Some(_seq) = self.signal_stop_job(id, source, "dev") else {
-                    return false;
-                };
-                self.publish_stop_event(id, source, "开发");
-                true
+        // 长任务在 jobs 表（按登记名找），聊天回复在 chats 表。
+        // 用户按键时两者可能只有一个在跑，优先停长任务，再停聊天。
+        for label in stop_labels(target, stage_agent) {
+            if self.job_seq_for(id, label).is_none() {
+                continue;
             }
-            "pm" => {
-                // PM 长任务在 jobs 表（agent=pm），聊天回复在 chats 表。
-                // 用户按键时两者可能只有一个在跑，优先停长任务，再停聊天。
-                if self.job_seq_for(id, "pm").is_some() {
-                    let Some(_seq) = self.signal_stop_job(id, source, "pm") else {
-                        return false;
-                    };
-                    self.publish_stop_event(id, source, "PM 的长任务");
+            let Some(_seq) = self.signal_stop_job(id, source, label) else {
+                continue;
+            };
+            let what = if *label == "dev" && target == "dev" {
+                "开发"
+            } else {
+                "PM 的长任务"
+            };
+            self.publish_stop_event(id, source, what);
+            return true;
+        }
+        // 聊天只属于 PM：开发停止键不碰它。
+        if target == "pm" {
+            if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id) {
+                let hit = tx.send(Some(source.as_str().to_string())).is_ok();
+                if hit {
+                    self.publish_stop_event(id, source, "PM 这一轮回复");
                     return true;
                 }
-                if let Some(tx) = self.chats.lock().expect("聊天信号锁不应中毒").remove(id)
-                {
-                    let hit = tx.send(Some(source.as_str().to_string())).is_ok();
-                    if hit {
-                        self.publish_stop_event(id, source, "PM 这一轮回复");
-                        return true;
-                    }
-                }
-                false
             }
-            _ => false,
         }
+        false
     }
 
     /// 停止的即时受理回执（只发总线、不落盘）。
@@ -1646,7 +1672,8 @@ struct StopRequest {
 /// `POST /tasks/{id}/stop`：按角色停止。
 ///
 /// 请求体 `{"target":"dev"|"pm"}`，缺省 `pm`——按钮挂在谁的名下就停谁：
-/// 聊天框旁的停止键只停 PM 这一轮回复，遥测面板开发者卡片上的停止键只停开发。
+/// 聊天框旁（以及遥测面板 PM 行）的停止键停 PM 名下的聊天回复和 PM 侧长任务，
+/// 遥测面板开发者卡片上的停止键只停开发。
 /// 没有「暂停档」：停止即回空闲，想继续就重新派单。
 async fn stop_task(
     State(app): State<Arc<AppState>>,
@@ -1661,10 +1688,16 @@ async fn stop_task(
             "target 只能是 pm（停 PM 回复）或 dev（停开发）",
         ));
     }
-    if !app.signal_stop_targeted(&id, "user", &target) {
+    // 台账里当前子阶段属于谁：开发整链在 jobs 表里登记名是 dev，但轮到 PM
+    // 检查/交付汇报时是 PM 在跑，必须让 PM 的停止键认得出来。
+    let ws = open_ws(&app, &id)?;
+    let stage_agent = load_state(&ws)
+        .ok()
+        .and_then(|state| state.job.map(|job| job.agent));
+    if !app.signal_stop_targeted(&id, "user", &target, stage_agent.as_deref()) {
         return Err(ApiError::conflict(match target.as_str() {
             "dev" => "开发当前没有在执行",
-            _ => "PM 当前没有正在回复的消息",
+            _ => "PM 当前没有正在执行的任务（回复、写文档、画原型、检查都算）",
         }));
     }
     Ok(StatusCode::ACCEPTED)
@@ -2371,7 +2404,7 @@ fn register_intent(
     if kind == IntentKind::Dev {
         if dev_busy {
             // 受理即替换：先停旧开发（归因 PM），事件写「替换旧任务」。
-            app.signal_stop_targeted(id, "pm", "dev");
+            app.signal_stop_targeted(id, "pm", "dev", None);
             let text = "PM 派发了新任务书，替换了执行中的旧任务";
             // 落进对话文件：刷新页面后仍可追溯，不只活在 SSE 总线里。
             let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
@@ -2574,7 +2607,7 @@ async fn control_stop(
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
     // PM 的控制接口只停开发：停自己的聊天没有意义（一轮回复结束了就是结束了）。
-    if !app.signal_stop_targeted(&id, "pm", "dev") {
+    if !app.signal_stop_targeted(&id, "pm", "dev", None) {
         return Err(ApiError::conflict("当前没有正在执行的开发，无需停止"));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
@@ -3144,6 +3177,19 @@ mod tests {
         // 空闲态（讨论/交付）不是只读；旧「暂停」档已不存在。
         assert!(!chat_is_readonly(StageStatus::Delivered,));
         assert!(!chat_is_readonly(StageStatus::Chatting));
+    }
+
+    /// 回归：PM 检查/交付汇报跑在登记名为 dev 的整链句柄里，PM 的停止键要够得着它。
+    #[test]
+    fn pm_stop_reaches_chain_job_while_stage_is_pm() {
+        // PM 检查中：jobs 表里登记的是 dev，但台账写着 pm，PM 的停止键要能停下它。
+        assert_eq!(stop_labels("pm", Some("pm")).to_vec(), vec!["pm", "dev"]);
+        // 开发在跑：PM 的停止键不越权停开发。
+        assert_eq!(stop_labels("pm", Some("dev")).to_vec(), vec!["pm"]);
+        assert_eq!(stop_labels("pm", None).to_vec(), vec!["pm"]);
+        // 开发的停止键永远只认 dev 这一个登记名。
+        assert_eq!(stop_labels("dev", Some("dev")).to_vec(), vec!["dev"]);
+        assert_eq!(stop_labels("dev", Some("pm")).to_vec(), vec!["dev"]);
     }
 
     /// 回归：`X-AiTeam-Token` 规范化后是 `x-aiteam-token`，别写成 `x-ai-team-token`。
