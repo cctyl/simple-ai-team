@@ -164,10 +164,33 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .unwrap_or(false)
                 || subtype != "success";
             if is_error {
+                // CLI 报错时 `result` 字段常为空，真实原因在 `errors`
+                // （字符串数组）或 `errors_info[].details` 里，例如
+                // 429 额度限制。按 errors_info → errors → result → subtype
+                // 的顺序取第一个非空信息。
                 let detail = value
-                    .get("result")
-                    .and_then(|v| v.as_str())
-                    .map(|s| one_line(s, 160))
+                    .get("errors_info")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|info| {
+                            info.get("details")
+                                .and_then(|d| d.as_str())
+                                .map(str::to_string)
+                        })
+                    })
+                    .or_else(|| {
+                        value.get("errors").and_then(|v| v.as_array()).and_then(|arr| {
+                            arr.iter().find_map(|e| e.as_str().map(str::to_string))
+                        })
+                    })
+                    .or_else(|| {
+                        value
+                            .get("result")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| one_line(&s, 200))
                     .unwrap_or_else(|| subtype.to_string());
                 acc.error = Some(format!("开发执行失败：{detail}"));
             }

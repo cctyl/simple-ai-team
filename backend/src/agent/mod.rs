@@ -586,4 +586,64 @@ mod tests {
         let summary = summarize_tool_input(&json!({ "command": command }));
         assert!(summary.contains(&command), "命令被截断：{summary}");
     }
+
+    /// CLI 额度超限（429）时 `result` 字段为空，真实原因在
+    /// `errors` / `errors_info[].details`，必须提取出来而不是只报
+    /// 通用的 error_during_execution。
+    #[test]
+    fn extracts_quota_error_from_result_event() {
+        let event = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "session_id": "s1",
+            "result": "",
+            "errors": ["429 您的使用量已超出频率限制，将在 2026-11-15 11:05:26 UTC+8 重置"],
+            "errors_info": [{
+                "status": 429,
+                "code": 6004,
+                "category": "quota",
+                "details": "429 您的使用量已超出频率限制，将在 2026-11-15 11:05:26 UTC+8 重置"
+            }]
+        });
+        let mut acc = RunAccumulator::default();
+        let actions = crate::agent::codebuddy::parse_event(&event, &mut acc);
+        let error = acc.error.expect("应解析出错误信息");
+        assert!(error.contains("429"), "错误详情应包含真实原因：{error}");
+        assert!(error.contains("频率限制"), "错误详情应包含真实原因：{error}");
+        assert!(!actions.is_empty(), "result 事件应产生动作摘要");
+    }
+
+    /// 没有 errors/errors_info 时仍要退回 result 文本，再退回 subtype。
+    #[test]
+    fn falls_back_to_result_text_then_subtype() {
+        let mut acc = RunAccumulator::default();
+        let event = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "模型返回了无效内容"
+        });
+        crate::agent::codebuddy::parse_event(&event, &mut acc);
+        assert!(
+            acc.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("模型返回了无效内容"),
+            "应退回到 result 文本：{:?}",
+            acc.error
+        );
+
+        let mut acc = RunAccumulator::default();
+        let event = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true
+        });
+        crate::agent::codebuddy::parse_event(&event, &mut acc);
+        assert_eq!(
+            acc.error.as_deref(),
+            Some("开发执行失败：error_during_execution")
+        );
+    }
 }
