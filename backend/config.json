@@ -3,7 +3,7 @@
   "pm": {
     "cli": "pi",
     "command": null,
-    "timeoutMinutes": 20,
+    "timeoutMinutes": 120,
     "extraArgs": []
   },
   "dev": {
