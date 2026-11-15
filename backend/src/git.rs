@@ -445,15 +445,44 @@ pub async fn push_current(dir: &Path, timeout_secs: u64) -> Result<PushOutcome> 
 }
 
 /// 列出项目目录里所有改动（含未跟踪）。
+///
+/// 子模块默认按仓库配置算（和 git 行为一致），但只要有**一个**子模块处于
+/// 「工作区目录还在、`.git` 指过去的仓库打不开」的半装状态，整个状态计算就会
+/// 失败、一条改动都拿不到——改动页 500、`/commit` 409 都是它导致的。
+/// 因此失败后退一步：完全不进入子模块重算，至少让主仓库的改动可读可提交。
 pub fn changes(dir: &Path) -> Result<Vec<GitChange>> {
     let Some(wrapper) = Repo::open(dir) else {
         return Ok(Vec::new());
     };
+    let configured = gix::status::Submodule::AsConfigured { check_dirty: false };
+    match collect_changes(&wrapper, dir, configured) {
+        Ok(items) => Ok(items),
+        Err(err) => {
+            eprintln!("[git] 读到半装的子模块，改为不进入子模块重算：{err:#}");
+            collect_changes(
+                &wrapper,
+                dir,
+                gix::status::Submodule::Given {
+                    ignore: gix::submodule::config::Ignore::All,
+                    check_dirty: false,
+                },
+            )
+        }
+    }
+}
+
+/// 按指定的子模块策略收集一次改动；`submodules` 决定要不要钻进子模块算状态。
+fn collect_changes(
+    wrapper: &Repo,
+    dir: &Path,
+    submodules: gix::status::Submodule,
+) -> Result<Vec<GitChange>> {
     let platform = wrapper
         .repo
         .status(gix::progress::Discard)
         .context("读取 git 状态失败")?;
     let items = platform
+        .index_worktree_submodules(submodules)
         .into_iter(Vec::<BString>::new())
         .context("读取 git 状态失败")?;
 
