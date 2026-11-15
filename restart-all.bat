@@ -5,7 +5,7 @@ cd /d "%~dp0"
 echo [all] restarting backend
 call "%~dp0restart-backend.bat"
 if errorlevel 1 (
-    echo [all] backend restart failed, see logs\backend.log
+    echo [all] backend restart failed, see logs\build.log
     exit /b 1
 )
 
