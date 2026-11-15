@@ -143,8 +143,48 @@ impl AgentRunResult {
     }
 }
 
+/// 解析器产出的一条动作。
+///
+/// `text` 是轨迹上那一行（尽量短、尽量是人话），`detail` 是点开弹窗才看的东西
+/// （工具调用的原始命令）。两者分开放：塞进一个字符串，要么标题被命令挤掉，
+/// 要么弹窗里只剩标题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAction {
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+impl AgentAction {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(text: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+/// 绝大多数动作只有一行文字，让各 CLI 解析器继续 `actions.push("…".into())`。
+impl From<&str> for AgentAction {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<String> for AgentAction {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
 enum AgentEvent {
-    Action(String),
+    Action(AgentAction),
 }
 
 /// 执行一次 agent 调用。`cancel` 收到 `Some(来源)` 时终止进程树并
@@ -271,7 +311,11 @@ pub async fn run(
         tokio::select! {
             message = rx.recv() => {
                 match message {
-                    Some(AgentEvent::Action(line)) => reporter.action(invocation.kind.id(), &line),
+                    Some(AgentEvent::Action(action)) => reporter.action_with_detail(
+                        invocation.kind.id(),
+                        &action.text,
+                        action.detail.as_deref(),
+                    ),
                     None => break,
                 }
             }
@@ -422,7 +466,7 @@ async fn parse_stdout(
                     let snippet = one_line(line, 240);
                     if !snippet.is_empty() {
                         let _ = tx
-                            .send(AgentEvent::Action(format!("输出：{snippet}")))
+                            .send(AgentEvent::Action(format!("输出：{snippet}").into()))
                             .await;
                     }
                 }
@@ -557,6 +601,58 @@ pub fn summarize_tool_input(input: &Value) -> String {
     }
 }
 
+/// 把一次工具调用压成轨迹上的一行。
+///
+/// 优先用 `description`：codebuddy 的 Bash / PowerShell 每次都会带一句模型自己
+/// 写的人话（「编译 APK」「阅读补丁」），而命令本身动辄上百字符、开头还都是
+/// `cd "F:/…" &&`，一行根本看不出这一步在干什么。命令没有丢——完整参数仍在
+/// 事件里，由前端的轨迹详情弹窗展示。
+///
+/// 没有描述时（pi 的工具参数里没有这个字段）退回「工具名 + 参数摘要」的老格式，
+/// 两家 CLI 各按各的能力展示，不需要分别配置。
+pub fn describe_tool_call(label: &str, input: &Value) -> AgentAction {
+    let described = input
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|text| one_line(text, TOOL_INPUT_CHARS))
+        .filter(|text| !text.is_empty());
+    match described {
+        Some(text) => match tool_input_detail(input) {
+            Some(detail) => AgentAction::with_detail(text, detail),
+            None => AgentAction::text(text),
+        },
+        None => AgentAction::text(format!("{label}{}", summarize_tool_input(input))),
+    }
+}
+
+/// 详情弹窗里要补看的原始参数：命令最有用，没有命令就看改的是哪个文件。
+///
+/// 刻意不带上 `description`：它已经在标题里了，再进弹窗就是重复。
+pub fn tool_input_detail(input: &Value) -> Option<String> {
+    const KEYS: [&str; 8] = [
+        "command",
+        "file_path",
+        "path",
+        "notebook_path",
+        "url",
+        "pattern",
+        "query",
+        "prompt",
+    ];
+    let Value::Object(map) = input else {
+        return None;
+    };
+    for key in KEYS {
+        if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+            let shown = one_line(text, TOOL_INPUT_CHARS);
+            if !shown.is_empty() {
+                return Some(shown);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +670,47 @@ mod tests {
         let input = json!({"file_path": "code/index.html"});
         let summary = summarize_tool_input(&input);
         assert!(summary.contains("code/index.html"));
+    }
+
+    /// codebuddy 的 Bash 每次都带 `description`：轨迹行直接用这句人话当标题，
+    /// 不再把上百字符的 `cd "…" && …` 摆在最前面。
+    #[test]
+    fn description_becomes_the_trace_title() {
+        let input = json!({
+            "command": "cd \"F:/Project/demo\" && grep -n \"STATIC_LIBS\" sdk/GCCE.mk | head -20",
+            "description": "查 STATIC_LIBS 在 GCCE 配置里的写法"
+        });
+        let action = describe_tool_call("运行命令", &input);
+        assert_eq!(action.text, "查 STATIC_LIBS 在 GCCE 配置里的写法");
+        assert!(
+            action
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("cd \"F:/Project/demo\"")),
+            "原始命令要带进详情：{:?}",
+            action.detail
+        );
+    }
+
+    /// pi 的工具参数里没有 `description`：原样退回「工具名 + 参数摘要」，
+    /// 不能因为拿不到描述就让这一行变空。空白描述同样按缺失处理。
+    #[test]
+    fn falls_back_when_description_is_missing() {
+        let input = json!({ "command": "cargo test" });
+        let action = describe_tool_call("调用 bash", &input);
+        assert_eq!(action.text, "调用 bash（command=cargo test）");
+        assert!(
+            action.detail.is_none(),
+            "老格式里参数已经在行内，详情不重复"
+        );
+
+        let blank = json!({ "command": "ls", "description": "   " });
+        assert!(
+            describe_tool_call("运行命令", &blank)
+                .text
+                .starts_with("运行命令（command=ls"),
+            "空白描述应当退回老格式"
+        );
     }
 
     /// 长命令不能被截断，否则轨迹详情弹窗里看到的还是半截。

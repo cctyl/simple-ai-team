@@ -1732,6 +1732,27 @@ body.panel-resizing {
   user-select: text;
 }
 
+/* 有描述时弹窗分「描述 / 命令」两块：描述是给人看的一句话，用正文字体 */
+.trace-modal-label {
+  margin: 0 0 6px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.trace-modal-label + pre {
+  margin-bottom: 18px;
+}
+
+.trace-modal-body > pre.trace-modal-human {
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+
 @media (max-width: 720px) {
   .trace-modal-mask {
     padding: 0;

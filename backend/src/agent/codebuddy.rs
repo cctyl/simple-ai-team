@@ -1,8 +1,8 @@
 //! CodeBuddy CLI 的参数构造与 stream-json 事件解析。
 
 use super::{
-    AgentCommandPlan, RunAccumulator, Session, command, extract_content_text, json_str,
-    summarize_tool_input,
+    AgentAction, AgentCommandPlan, RunAccumulator, Session, command, describe_tool_call,
+    extract_content_text, json_str,
 };
 use crate::config::{AgentConfig, CliKind};
 use crate::protocol::one_line;
@@ -75,7 +75,7 @@ pub fn compact_plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandP
     Ok(AgentCommandPlan { resolved, args })
 }
 
-pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
+pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> {
     acc.event_count += 1;
     let mut actions = Vec::new();
 
@@ -86,17 +86,17 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 "init" => {
                     if let Some(id) = json_str(value, &["session_id", "sessionId"]) {
                         acc.session_id = Some(id.to_string());
-                        actions.push(format!("会话已建立（{id}）"));
+                        actions.push(format!("会话已建立（{id}）").into());
                     }
                 }
                 "task_started" => {
                     let description =
                         json_str(value, &["description", "name"]).unwrap_or("后台任务");
-                    actions.push(format!("启动后台任务：{description}"));
+                    actions.push(format!("启动后台任务：{description}").into());
                 }
                 "task_notification" => {
                     let status = json_str(value, &["status"]).unwrap_or("完成");
-                    actions.push(format!("后台任务{status}"));
+                    actions.push(format!("后台任务{status}").into());
                 }
                 "task_progress" | "task_updated" => {}
                 _ => {}
@@ -140,7 +140,7 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                             .get("content")
                             .and_then(extract_content_text)
                             .unwrap_or_default();
-                        actions.push(format!("工具返回错误：{}", one_line(&content, 160)));
+                        actions.push(format!("工具返回错误：{}", one_line(&content, 160)).into());
                     }
                 }
             }
@@ -204,7 +204,7 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 }
                 summary.push('）');
             }
-            actions.push(summary);
+            actions.push(summary.into());
         }
         _ => {}
     }
@@ -212,7 +212,7 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
     actions
 }
 
-fn describe_tool(name: &str, input: &Value) -> String {
+fn describe_tool(name: &str, input: &Value) -> AgentAction {
     let label = match name {
         "Read" => "读取文件",
         "Write" => "写入文件",
@@ -226,10 +226,72 @@ fn describe_tool(name: &str, input: &Value) -> String {
         "WebSearch" => "联网搜索",
         other => other,
     };
-    let detail = summarize_tool_input(input);
-    if label == name {
-        format!("使用工具 {name}{detail}")
+    let label = if label == name {
+        format!("使用工具 {name}")
     } else {
-        format!("{label}{detail}")
+        label.to_string()
+    };
+    // `Bash` / `PowerShell` 的工具名对轨迹没有信息量（开发全程都是它），
+    // 真正有意义的是那句 `description`，直接拿来当这一行的标题。
+    describe_tool_call(&label, input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Bash 的轨迹行要用 `description` 当标题，而不是「运行命令（command=cd …）」。
+    #[test]
+    fn bash_action_shows_description_instead_of_command() {
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "Bash",
+                    "input": {
+                        "command": "cd \"F:/Project/keydroid\" && ls -la .ai-team/runtime",
+                        "description": "看运行目录里有什么"
+                    }
+                }]
+            }
+        });
+        let mut acc = RunAccumulator::default();
+        let actions = parse_event(&event, &mut acc);
+        assert_eq!(actions.len(), 1, "一条工具调用只该产生一行轨迹");
+        assert_eq!(actions[0].text, "看运行目录里有什么");
+        assert_eq!(
+            actions[0].detail.as_deref(),
+            Some("cd \"F:/Project/keydroid\" && ls -la .ai-team/runtime"),
+            "完整命令要留在详情里，不能因为标题变人话就丢掉"
+        );
+    }
+
+    /// 不带描述的工具保持原格式，参数摘要不能丢。
+    #[test]
+    fn tools_without_description_keep_their_args() {
+        let event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "name": "Read",
+                    "input": { "file_path": "src/main.rs" }
+                }]
+            }
+        });
+        let mut acc = RunAccumulator::default();
+        let actions = parse_event(&event, &mut acc);
+        assert!(
+            actions
+                .first()
+                .is_some_and(|line| line.text.contains("src/main.rs")),
+            "实际输出：{actions:?}"
+        );
+        assert!(
+            actions[0].detail.is_none(),
+            "没有描述时整行就是参数摘要，详情里不该再重复一遍"
+        );
     }
 }

@@ -293,7 +293,10 @@ function previewUrl(file: string): string {
 interface TraceRow {
   key: string
   time: string
+  /** 行内那一句话：工具调用有描述时就是描述。 */
   text: string
+  /** 弹窗里才看的完整命令，没有就是 null。 */
+  detail: string | null
   agent: 'pm' | 'dev' | 'frame'
   kind: string
 }
@@ -326,7 +329,8 @@ function closeTrace() {
 }
 
 async function copyTrace() {
-  const text = traceDetail.value?.text
+  // 有命令就复制命令：点开弹窗的人通常是要把这条命令拿去重跑或核对。
+  const text = traceDetail.value?.detail ?? traceDetail.value?.text
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
@@ -363,6 +367,7 @@ const traceRows = computed<TraceRow[]>(() =>
     key: `s${props.traceStart + index}`,
     time: fmtTime(event.at),
     text: event.text,
+    detail: event.detail ?? null,
     agent: eventRole(event),
     kind: event.kind,
   })),
@@ -948,7 +953,13 @@ function onKeydown(event: KeyboardEvent) {
           </div>
         </header>
         <div class="trace-modal-body">
-          <pre>{{ traceDetail.text }}</pre>
+          <template v-if="traceDetail.detail">
+            <p class="trace-modal-label">描述</p>
+            <pre class="trace-modal-human">{{ traceDetail.text }}</pre>
+            <p class="trace-modal-label">命令</p>
+            <pre>{{ traceDetail.detail }}</pre>
+          </template>
+          <pre v-else>{{ traceDetail.text }}</pre>
         </div>
       </section>
     </div>

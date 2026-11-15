@@ -136,7 +136,14 @@ export interface ActivityEvent {
   /** `sync` 是「对话文件有新消息，重读一次」的纯同步信号，不进轨迹面板。 */
   kind: 'stage' | 'info' | 'warn' | 'error' | 'action' | 'chat' | 'sync' | 'event'
   agent?: string | null
+  /** 轨迹行上那一句话。工具调用带 `description` 时就是它，否则是「工具名 + 参数」。 */
   text: string
+  /**
+   * 弹窗里补看的完整内容（目前是工具调用的原始命令）。
+   *
+   * 行内只放得下一句话，长命令放这里；没有值时弹窗只显示 `text`。
+   */
+  detail?: string | null
   /**
    * 该事件在会话 `timeline.md` 里的绝对序号（从 0 起）。
    *

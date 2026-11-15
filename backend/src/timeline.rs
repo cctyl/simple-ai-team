@@ -27,6 +27,30 @@ pub struct TimelineEvent {
     /// 纯信号没有序号。前端据此把它们排除在轨迹条数之外，也用它定位分页窗口。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    /// 弹窗里补看的完整内容（目前只有工具调用的原始命令）。
+    ///
+    /// 行内只留一句人话标题，长命令放这里：混进 `text` 就会被撑满、把标题挤没，
+    /// 直接丢掉又会让排查失败的现场没了依据。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 详情在两处格式里的分隔标记：`timeline.md` 事件行尾、解析时按最后一个切分。
+///
+/// 用成对的书名括号而不是 `|`、`;` 之类：命令里本来就带引号、括号和竖线，
+/// 挑一个不可能出现在命令行里的符号，才不会把命令切坏。
+const DETAIL_OPEN: &str = " ⟪";
+const DETAIL_CLOSE: &str = "⟫";
+
+/// 把「标题 ⟪详情⟫」拆成两段；没有尾部标记就原样返回。
+fn split_detail(body: &str) -> (&str, Option<&str>) {
+    let Some(start) = body.rfind(DETAIL_OPEN) else {
+        return (body, None);
+    };
+    let Some(detail) = body[start + DETAIL_OPEN.len()..].strip_suffix(DETAIL_CLOSE) else {
+        return (body, None);
+    };
+    (body[..start].trim_end(), Some(detail.trim()))
 }
 
 /// 解析 `timeline.md` 的一行，返回 `None` 表示这行不是事件（文件头、空行等）。
@@ -43,6 +67,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
             agent: None,
             text: title.to_string(),
             seq: None,
+            detail: None,
         });
     }
     let rest = line.strip_prefix("- ")?;
@@ -51,7 +76,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
     }
     let at = rest[11..19].to_string();
     let body = &rest[20..];
-    let (tag, text) = match body.strip_prefix('[').and_then(|s| s.split_once("] ")) {
+    let (tag, body) = match body.strip_prefix('[').and_then(|s| s.split_once("] ")) {
         Some((tag, text)) => (tag, text),
         None => ("调度器", body),
     };
@@ -61,6 +86,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
         "错误" => ("error", None),
         other => ("action", Some(other.to_string())),
     };
+    let (text, detail) = split_detail(body);
     Some(TimelineEvent {
         task_id: task_id.to_string(),
         at,
@@ -68,6 +94,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
         agent,
         text: text.to_string(),
         seq: None,
+        detail: detail.map(str::to_string),
     })
 }
 
@@ -222,7 +249,7 @@ impl Reporter {
         })
     }
 
-    fn emit(&self, kind: &str, agent: Option<&str>, text: &str) {
+    fn emit(&self, kind: &str, agent: Option<&str>, text: &str, detail: Option<&str>) {
         let (Some(bus), Some(task_id)) = (&self.bus, &self.task_id) else {
             return;
         };
@@ -233,6 +260,7 @@ impl Reporter {
             agent: agent.map(str::to_string),
             text: text.to_string(),
             seq: Some(bus.next_timeline_seq(task_id, self.seq_base)),
+            detail: detail.map(str::to_string),
         });
     }
 
@@ -271,7 +299,7 @@ impl Reporter {
             &format!("\n## {title}\n\n"),
             &format!("\n[{now}] {title}\n"),
         );
-        self.emit("stage", None, title);
+        self.emit("stage", None, title, None);
     }
 
     /// 调度器的一般信息。
@@ -282,7 +310,7 @@ impl Reporter {
             &format!("- {now} [调度器] {msg}\n"),
             &format!("[{now}] [调度器] {msg}\n"),
         );
-        self.emit("info", None, msg);
+        self.emit("info", None, msg, None);
     }
 
     pub fn warn(&self, msg: &str) {
@@ -292,7 +320,7 @@ impl Reporter {
             &format!("- {now} [警告] {msg}\n"),
             &format!("[{now}] [警告] {msg}\n"),
         );
-        self.emit("warn", None, msg);
+        self.emit("warn", None, msg, None);
     }
 
     pub fn error(&self, msg: &str) {
@@ -302,21 +330,35 @@ impl Reporter {
             &format!("- {now} [错误] {msg}\n"),
             &format!("[{now}] [错误] {msg}\n"),
         );
-        self.emit("error", None, msg);
+        self.emit("error", None, msg, None);
     }
 
     /// agent 的动作流水（读取文件、写代码、跑命令……）。
     ///
     /// `agent` 只能是英文 id（`pm` / `dev`）：事件流与 `timeline.md` 一律存英文，
     /// 中文标签由前端映射，避免同一字段两套写法。
-    pub fn action(&self, agent: &str, detail: &str) {
+    pub fn action(&self, agent: &str, text: &str) {
+        self.action_with_detail(agent, text, None);
+    }
+
+    /// 带补充内容的动作：`text` 是轨迹上那一行，`detail` 只进详情弹窗。
+    ///
+    /// `detail` 会以 `⟪…⟫` 缀在 `timeline.md` 的事件行尾（同一行，不新增行），
+    /// 这样刷新页面后 `/activity` 反解析出来的内容与实时 SSE 完全一致。
+    pub fn action_with_detail(&self, agent: &str, text: &str, detail: Option<&str>) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        self.console_line(&format!("[{agent}] {detail}"));
+        let extra = detail
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| format!("{DETAIL_OPEN}{detail}{DETAIL_CLOSE}"))
+            .unwrap_or_default();
+        let line = format!("{text}{extra}");
+        self.console_line(&format!("[{agent}] {line}"));
         self.record(
-            &format!("- {now} [{agent}] {detail}\n"),
-            &format!("[{now}] [{agent}] {detail}\n"),
+            &format!("- {now} [{agent}] {line}\n"),
+            &format!("[{now}] [{agent}] {line}\n"),
         );
-        self.emit("action", Some(agent), detail);
+        self.emit("action", Some(agent), text, detail);
     }
 
     /// 对话文件（`chat.jsonl`）刚被追加了一条消息。
@@ -340,6 +382,7 @@ impl Reporter {
             agent: None,
             text: "对话已更新".to_string(),
             seq: None,
+            detail: None,
         });
     }
 }
@@ -433,6 +476,36 @@ mod tests {
         let interleaved: Vec<Option<u64>> = (0..2).map(|_| rx.try_recv().unwrap().seq).collect();
         assert_eq!(interleaved, vec![Some(4), Some(5)]);
         assert_eq!(event_count(&path), 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 详情（原始命令）写在同一条事件的行尾，刷新后 `/activity` 必须原样拆回来：
+    /// 既不能多出一个事件把轨迹条数顶歪，也不能把命令弄丢或切坏。
+    #[test]
+    fn action_detail_round_trips_within_one_event() {
+        let dir = temp_dir("detail");
+        let bus = EventBus::new();
+        let reporter = Reporter::with_bus(&dir, "task-2", bus.clone()).unwrap();
+
+        let command = "cd \"F:/Project/demo\" && grep -n \"(x|y)\" sdk/GCCE.mk | head -20";
+        reporter.action_with_detail("dev", "查 GCCE 配置", Some(command));
+        reporter.action("dev", "普通的动作");
+
+        let path = dir.join("timeline.md");
+        assert_eq!(event_count(&path), 2, "带详情的一条仍然只算一个事件");
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<TimelineEvent> = raw
+            .lines()
+            .filter_map(|line| parse_line(line, "task-2"))
+            .collect();
+        assert_eq!(events.len(), 2);
+
+        assert_eq!(events[0].text, "查 GCCE 配置");
+        assert_eq!(events[0].detail.as_deref(), Some(command));
+        assert_eq!(events[1].text, "普通的动作");
+        assert!(events[1].detail.is_none(), "没有详情的事件不能凭空多出一块");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

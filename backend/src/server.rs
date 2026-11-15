@@ -263,6 +263,7 @@ impl AppState {
             agent: Some("pm".to_string()),
             text,
             seq: None,
+            detail: None,
         });
     }
 
@@ -279,6 +280,7 @@ impl AppState {
             agent: None,
             text: "对话已更新".to_string(),
             seq: None,
+            detail: None,
         });
     }
 
@@ -316,6 +318,7 @@ impl AppState {
             agent: None,
             text,
             seq: None,
+            detail: None,
         });
     }
 
@@ -385,6 +388,7 @@ impl AppState {
             agent: None,
             text: format!("已受理{by}的停止请求（{target}），进程正在安全终止"),
             seq: None,
+            detail: None,
         });
     }
 
@@ -2416,6 +2420,7 @@ fn register_intent(
                 agent: Some("pm".to_string()),
                 text: text.to_string(),
                 seq: None,
+                detail: None,
             });
         }
         spawn_dev_now(app, id);

@@ -1,8 +1,8 @@
 //! Pi CLI 的参数构造与 JSON 事件解析。
 
 use super::{
-    AgentCommandPlan, RunAccumulator, Session, command, extract_content_text, json_str,
-    summarize_tool_input,
+    AgentAction, AgentCommandPlan, RunAccumulator, Session, command, describe_tool_call,
+    extract_content_text, json_str,
 };
 use crate::config::{AgentConfig, CliKind};
 use crate::protocol::{one_line, truncate};
@@ -59,7 +59,7 @@ pub fn rpc_plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandPlan>
     Ok(AgentCommandPlan { resolved, args })
 }
 
-pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
+pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> {
     acc.event_count += 1;
     let mut actions = Vec::new();
 
@@ -67,7 +67,7 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
         "session" => {
             if let Some(id) = json_str(value, &["id", "sessionId", "session_id"]) {
                 acc.session_id = Some(id.to_string());
-                actions.push(format!("会话已建立（{id}）"));
+                actions.push(format!("会话已建立（{id}）").into());
             }
         }
         "tool_execution_start" => {
@@ -80,7 +80,9 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .or_else(|| value.get("input"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            actions.push(format!("调用 {name}{}", summarize_tool_input(&input)));
+            // pi 的工具参数里一般没有 `description`，这里会退回「调用 bash（command=…）」，
+            // 与改动前完全一致；哪天 pi 也带上描述，轨迹自动跟着变成人话。
+            actions.push(describe_tool_call(&format!("调用 {name}"), &input));
         }
         "tool_execution_end" => {
             let call_id = json_str(value, &["toolCallId", "tool_call_id", "id"]).unwrap_or("");
@@ -100,10 +102,13 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .and_then(|v| v.as_f64())
                 .map(|ms| format!("（{} ms）", ms.round() as i64))
                 .unwrap_or_default();
-            actions.push(format!(
-                "{name} {}{duration}",
-                if is_error { "失败" } else { "完成" }
-            ));
+            actions.push(
+                format!(
+                    "{name} {}{duration}",
+                    if is_error { "失败" } else { "完成" }
+                )
+                .into(),
+            );
         }
         "message_end" => {
             if let Some(message) = value.get("message") {
@@ -125,8 +130,8 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 }
             }
         }
-        "compaction_start" => actions.push("上下文压缩开始".to_string()),
-        "compaction_end" => actions.push("上下文压缩结束".to_string()),
+        "compaction_start" => actions.push("上下文压缩开始".into()),
+        "compaction_end" => actions.push("上下文压缩结束".into()),
         "auto_retry_start" => {
             let attempt = value.get("attempt").and_then(|a| a.as_u64()).unwrap_or(0);
             let message = value
@@ -134,9 +139,9 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .and_then(|m| m.as_str())
                 .map(|m| one_line(m, 120))
                 .unwrap_or_default();
-            actions.push(format!(
-                "模型调用失败，自动重试（第 {attempt} 次）{message}"
-            ));
+            actions.push(
+                format!("模型调用失败，自动重试（第 {attempt} 次）{message}").into(),
+            );
         }
         "agent_settled" => {
             let aborted = value
@@ -145,9 +150,9 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<String> {
                 .unwrap_or(false);
             if aborted {
                 acc.error = Some("会话被中止".to_string());
-                actions.push("会话被中止".to_string());
+                actions.push("会话被中止".into());
             } else {
-                actions.push("会话结束".to_string());
+                actions.push("会话结束".into());
             }
         }
         _ => {}
