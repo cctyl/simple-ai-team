@@ -33,9 +33,11 @@ interface Group {
   activeToday: boolean
   /** 是否有会话正在跑（PM 或开发在干活）。 */
   running: boolean
+  /** 最后一回来消息的时间（毫秒），没有会话时用打开目录的时间兜底。 */
+  lastMessageAt: number
   /** 没有会话时用打开目录的时间兜底判断。 */
   openedAt: string | null
-  /** 工作区创建序号（`ws-3` → 3），同一天活跃的按它排，先建的在前。 */
+  /** 工作区创建序号（`ws-3` → 3），正在跑的那一档按它排，先建的在前。 */
   seq: number
 }
 
@@ -123,6 +125,7 @@ const groups = computed<Group[]>(() => {
       tasks: [],
       activeToday: false,
       running: false,
+      lastMessageAt: 0,
       openedAt: workspace.lastOpenedAt ?? null,
       seq: workspaceSeq(workspace.id),
     })
@@ -141,6 +144,7 @@ const groups = computed<Group[]>(() => {
         tasks: [],
         activeToday: false,
         running: false,
+        lastMessageAt: 0,
         openedAt: null,
         seq: workspaceSeq(task.workspaceId),
       }
@@ -158,12 +162,17 @@ const groups = computed<Group[]>(() => {
       const tone = statusTone(task)
       return tone === 'pm' || tone === 'dev' || tone === 'busy'
     })
+    // 停下来之后才比「谁最后收到消息」；空工作区用打开目录的时间兜底。
+    group.lastMessageAt = group.tasks.length
+      ? Math.max(...group.tasks.map((task) => parseTime(task.updatedAt)))
+      : parseTime(group.openedAt)
   }
-  // 正在干活的一档 → 今天活跃过的一档 → 其余；每档内按工作区创建顺序排。
+  // 正在干活的一档按创建顺序钉住；其余两档都是最后收到消息的排前面。
   return [...byId.values()].sort((a, b) => {
     if (a.running !== b.running) return a.running ? -1 : 1
+    if (a.running) return a.seq - b.seq
     if (a.activeToday !== b.activeToday) return a.activeToday ? -1 : 1
-    return a.seq - b.seq
+    return b.lastMessageAt - a.lastMessageAt
   })
 })
 
