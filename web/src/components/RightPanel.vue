@@ -8,6 +8,7 @@ import {
   type GitBranches,
   type GitChange,
   type GitCommits,
+  type ProcessInfo,
   type Task,
 } from '../api'
 import FileTree from './FileTree.vue'
@@ -229,6 +230,8 @@ watch(
   () => props.tab,
   (value) => {
     if (value === 'diff') loadGit()
+    // 遥测页签每次切回来都重拉：期间进程可能起来/退出了。
+    if (value === 'tele') loadProcesses()
     // 「项目」页签不随切换重扫：首次进入才加载，之后交给后台定时任务与手动「刷新」。
     if (value === 'code' && !codeLoaded.value) loadCode()
   },
@@ -248,7 +251,11 @@ watch(
     codeFiles.value = []
     codeLoaded.value = false
     codeError.value = ''
+    processes.value = []
+    procsError.value = ''
+    stoppingProc.value = ''
     if (props.tab === 'code') loadCode()
+    if (props.tab === 'tele') loadProcesses()
     loadGit()
   },
 )
@@ -257,21 +264,118 @@ watch(
 const CODE_REFRESH_MS = 10 * 60 * 1000
 let codeRefreshTimer: number | undefined
 
+/** 托管进程的状态会自己变（起来、退出、被别的会话停掉），停在遥测页签时轮询。 */
+const PROC_REFRESH_MS = 4000
+let procTimer: number | undefined
+
 // 打开会话就先数一次改动，页签上的角标不用切换过去才准。
 // 面板隐藏后再显示会重新挂载，此时如果停在「项目」页签要自己补一次加载。
 onMounted(() => {
   loadGit()
   if (props.tab === 'code') loadCode()
+  if (props.tab === 'tele') loadProcesses()
   codeRefreshTimer = window.setInterval(() => {
     // 页面在后台时不扫：浏览器本来就会节流定时器，省掉一次目录遍历。
     // 还没加载过（从没打开过「项目」页签）也不用扫，等用户第一次切过去再说。
     if (codeLoaded.value && !document.hidden) loadCode()
   }, CODE_REFRESH_MS)
+  procTimer = window.setInterval(() => {
+    // 只在遥测页签可见时轮询：读一份小台账 + 逐个探活，代价很低但没必要后台跑。
+    if (props.tab === 'tele' && props.task?.id && !document.hidden) loadProcesses()
+  }, PROC_REFRESH_MS)
 })
 
 onUnmounted(() => {
   if (codeRefreshTimer) window.clearInterval(codeRefreshTimer)
+  if (procTimer) window.clearInterval(procTimer)
 })
+
+/* ---- 遥测卡片：托管进程（本会话交给框架跑的长跑进程） ---- */
+
+const processes = ref<ProcessInfo[]>([])
+const procsLoading = ref(false)
+const procsError = ref('')
+/** 正在停止的进程名：按钮期间禁用，避免连点。 */
+const stoppingProc = ref('')
+
+/** 存活时长：几秒 / 几分钟 / 几小时，面板上一眼能判断新鲜度。 */
+function aliveLabel(seconds: number): string {
+  if (seconds < 60) return `${seconds} 秒`
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时`
+  return `${Math.floor(seconds / 86400)} 天`
+}
+
+interface ProcessRow {
+  name: string
+  running: boolean
+  cmd: string
+  cwd: string
+  pid: number
+  port: number | null
+  statusLabel: string
+}
+
+/** 列表视图模型：把「运行中/存活时长/退出码」拼成一句话，模板只负责渲染。 */
+const processRows = computed<ProcessRow[]>(() =>
+  processes.value.map((proc) => ({
+    name: proc.name,
+    running: proc.running,
+    cmd: proc.command,
+    cwd: proc.cwd,
+    pid: proc.pid,
+    port: proc.port ?? null,
+    statusLabel: proc.running
+      ? `运行 ${aliveLabel(proc.aliveSeconds)}`
+      : proc.exitCode === null || proc.exitCode === undefined
+        ? '已退出'
+        : `已退出（码 ${proc.exitCode}）`,
+  })),
+)
+
+async function loadProcesses() {
+  const id = props.task?.id
+  if (!id || procsLoading.value) return
+  procsLoading.value = true
+  procsError.value = ''
+  try {
+    const res = await api.processes(id)
+    // 切会话时旧请求可能后到：只认当前会话的结果，防串台。
+    if (props.task?.id !== id) return
+    processes.value = res.processes
+  } catch (err) {
+    if (props.task?.id !== id) return
+    procsError.value = err instanceof Error ? err.message : '读取托管进程失败'
+  } finally {
+    procsLoading.value = false
+  }
+}
+
+async function stopProcess(name: string) {
+  const id = props.task?.id
+  if (!id || stoppingProc.value) return
+  stoppingProc.value = name
+  procsError.value = ''
+  try {
+    await api.stopProcess(id, name)
+    if (props.task?.id === id) await loadProcesses()
+  } catch (err) {
+    procsError.value = err instanceof Error ? err.message : '停止进程失败'
+  } finally {
+    stoppingProc.value = ''
+  }
+}
+
+/** 点工作目录：交给后端用资源管理器打开（只允许项目目录内的路径）。 */
+async function openProcessDir(path: string) {
+  const id = props.task?.id
+  if (!id) return
+  try {
+    await api.openProcessDir(id, path)
+  } catch (err) {
+    procsError.value = err instanceof Error ? err.message : '打开目录失败'
+  }
+}
 
 const artifacts = computed(() => {
   const a = props.task?.artifacts
@@ -436,6 +540,78 @@ const agents = computed<AgentRow[]>(() => {
                 <rect x="7" y="7" width="10" height="10" rx="1.5" />
               </svg>
             </button>
+          </div>
+        </div>
+
+        <!-- 托管进程：本会话交给框架跑的长跑进程（dev server / 预览 / 数据库） -->
+        <div class="tele-card">
+          <p class="tele-title">
+            托管进程
+            <span class="tele-sub">
+              {{ procsLoading && !processRows.length ? '读取中…' : '框架托管' }}
+            </span>
+            <button
+              type="button"
+              class="proc-refresh"
+              :disabled="procsLoading"
+              title="重新读取本会话的托管进程"
+              @click="loadProcesses"
+            >
+              刷新
+            </button>
+          </p>
+          <p v-if="procsError" class="proc-error">{{ procsError }}</p>
+          <p v-if="!processRows.length" class="empty proc-empty">
+            本会话没有交给框架托管的长跑进程。需要常驻的服务由 AI 通过托管接口启动，起来后在这里可见。
+          </p>
+          <div
+            v-for="proc in processRows"
+            :key="proc.name"
+            class="proc-row"
+            :class="{ off: !proc.running }"
+          >
+            <div class="proc-main">
+              <p class="proc-name">
+                <span class="proc-dot" :class="{ on: proc.running }"></span>
+                <span class="proc-label">{{ proc.name }}</span>
+                <span class="proc-st" :class="{ on: proc.running }">{{ proc.statusLabel }}</span>
+              </p>
+              <p class="proc-cmd" :title="proc.cmd">{{ proc.cmd }}</p>
+              <button
+                type="button"
+                class="proc-cwd mono"
+                :title="`用资源管理器打开：${proc.cwd}`"
+                @click="openProcessDir(proc.cwd)"
+              >
+                {{ proc.cwd }}
+              </button>
+            </div>
+            <div class="proc-side">
+              <a
+                v-if="proc.port"
+                class="proc-port"
+                :href="`http://127.0.0.1:${proc.port}`"
+                target="_blank"
+                rel="noopener"
+                :title="`在浏览器打开 127.0.0.1:${proc.port}`"
+              >
+                :{{ proc.port }}
+              </a>
+              <span v-else class="proc-noport">无端口</span>
+              <span class="proc-pid">PID {{ proc.pid }}</span>
+              <button
+                v-if="proc.running"
+                type="button"
+                class="agent-stop"
+                :disabled="stoppingProc === proc.name"
+                :title="stoppingProc === proc.name ? '正在停止…' : `停止 ${proc.name}`"
+                @click="stopProcess(proc.name)"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                  <rect x="7" y="7" width="10" height="10" rx="1.5" />
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
 

@@ -2889,6 +2889,10 @@ struct ControlExecStart {
     /// 工作目录，缺省是项目代码目录；显式指定时必须落在项目目录内。
     #[serde(default)]
     cwd: String,
+    /// 预期监听端口：**仅用于网页遥测面板展示与点击访问**，框架不会拿它启动进程，
+    /// `cmd` 里该写端口照样要写。
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2917,7 +2921,7 @@ async fn control_exec_start(
             existing.record.name, existing.record.pid
         )));
     }
-    let record = crate::procs::start(&ws, &req.cmd, &req.name, &req.cwd)
+    let record = crate::procs::start(&ws, &req.cmd, &req.name, &req.cwd, Some(&id), req.port)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     let log = crate::procs::log_display(&ws, &record.name);
     let _ = chat::append(
@@ -2938,6 +2942,7 @@ async fn control_exec_start(
             "name": record.name,
             "pid": record.pid,
             "cwd": record.cwd,
+            "port": record.port,
             "log": log,
             "hint": "进程由框架托管，agent 退出不影响它；用 GET 同一地址查状态，POST .../exec/stop 停止",
         })),
@@ -2978,6 +2983,82 @@ async fn control_exec_stop(
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "stopped": stopped })),
     ))
+}
+
+/// 停止按钮的请求体：`name` 必填，只能停本会话拉起的进程。
+#[derive(Debug, Deserialize)]
+struct StopTaskProcess {
+    name: String,
+}
+
+/// `GET /api/tasks/{id}/processes`：遥测面板用——只看本会话拉起的长跑进程。
+///
+/// 与 `/control/exec` 的区别：不校验会话令牌（网页拿不到令牌），按 `taskId`
+/// 过滤；agent 侧那份列表仍按项目全量返回，两者互不影响。
+async fn list_task_processes(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let processes = crate::procs::list_for_task(&ws, &id).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "processes": processes })))
+}
+
+/// `POST /api/tasks/{id}/processes/stop`：遥测面板上的停止键（只停本会话的进程）。
+async fn stop_task_process(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<StopTaskProcess>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let stopped = crate::procs::stop_for_task(&ws, &id, &req.name)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    if !stopped.is_empty() {
+        let _ = chat::append(
+            &ws.chat_path(),
+            &ChatMessage::new("event", &format!("后台进程已停止：{}", stopped.join("、"))),
+        );
+        app.publish_sync_event(&id);
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "stopped": stopped })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenTaskPath {
+    /// 要打开的目录绝对路径（进程工作目录）。
+    path: String,
+}
+
+/// `POST /api/tasks/{id}/open-dir`：用资源管理器打开项目目录内的某个子目录。
+///
+/// 遥测面板里点进程的工作目录会走到这里。只认项目目录内的**已存在目录**：
+/// canonicalize 之后再判 `starts_with(项目目录)`，越界与 `..` 一律 400。
+async fn open_task_path(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenTaskPath>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let project = std::fs::canonicalize(ws.code_dir())
+        .map_err(|err| ApiError::bad_request(format!("项目目录不存在或无法访问：{err}")))?;
+    let raw = req.path.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("path 不能为空"));
+    }
+    let target = std::fs::canonicalize(raw)
+        .map_err(|err| ApiError::bad_request(format!("目录不存在或无法访问：{err}")))?;
+    if !target.starts_with(&project) {
+        return Err(ApiError::bad_request("只能打开项目目录内的位置"));
+    }
+    if !target.is_dir() {
+        return Err(ApiError::bad_request("只能打开目录"));
+    }
+    opener::open_path(&target, opener::OpenTarget::Explorer)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/tasks/{id}/context`：让 PM 通读项目目录，在项目根生成 `AGENTS.md`。
@@ -3281,6 +3362,10 @@ pub async fn serve(
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/file/raw", get(read_task_asset))
         .route("/tasks/{id}/open", post(open_task_dir))
+        // 遥测面板：本会话拉起的托管进程（查看 / 停止 / 打开工作目录）。
+        .route("/tasks/{id}/processes", get(list_task_processes))
+        .route("/tasks/{id}/processes/stop", post(stop_task_process))
+        .route("/tasks/{id}/open-dir", post(open_task_path))
         .route("/tasks/{id}/git", get(git_changes))
         .route("/tasks/{id}/git/diff", get(git_file_diff))
         .route("/tasks/{id}/git/branches", get(git_branches))

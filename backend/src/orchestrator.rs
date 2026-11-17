@@ -1791,10 +1791,11 @@ const BACKGROUND_RULE: &str = r#"**判定标准只有一条：本轮结束之后
 ```bash
 curl -s -o - -w '\n%{http_code}' -X POST {{EXEC_BASE}} \
   -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"cmd":"npm run dev","name":"dev-server"}'
+  -d '{"cmd":"npm run dev","name":"dev-server","port":5173}'
 ```
 
 - `cmd` 是完整命令行；`name` 决定日志文件名（同名只能有一个，要重启先 stop）；`cwd` 省略时就是项目目录，显式指定必须落在项目目录内；
+- `port` 填这个服务最终要访问的端口（数字）。**它只用于网页遥测面板展示成可点链接，框架不会拿它启动进程**——真实监听端口仍由 `cmd` 决定，`cmd` 里该写端口照样写；不知道端口就不填，面板上不显示；
 - **台账按项目共享**：同一项目的所有会话查 `/exec` 看到的是同一份列表，能互相停掉对方的进程。不要去排查、也不要向用户解释「这是哪个会话启动的」——进程属于项目，不属于会话；
 - **Windows 的 `cmd` 不认 `./` 这种前缀**（会报「'.' 不是内部或外部命令」）：要么写完整路径 `F:/proj/server/target/debug/app.exe`，要么写 `.\\target\\debug\\app.exe`；
 - 要指定端口就写在 cmd 里：`{"cmd":"set PORT=8082&& F:/proj/server/target/debug/app.exe"}`。框架不会替项目设 `PORT`（启动前会把它清掉），所以不写就是项目自己的默认端口；
@@ -1974,6 +1975,10 @@ mod tests {
         assert!(rule.contains("http://127.0.0.1:8787/api/tasks/t-1/control/exec/stop"));
         assert!(rule.contains("X-AiTeam-Token: tok"));
         assert!(rule.contains("npm run dev"));
+        assert!(
+            rule.contains("\"port\""),
+            "启动示例要带 port，否则 agent 不会传"
+        );
         assert!(!rule.contains("{{"));
     }
 

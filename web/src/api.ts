@@ -173,6 +173,29 @@ export interface ActivityPage {
   events: ActivityEvent[]
 }
 
+/** 遥测面板里的托管进程：本会话交给框架跑的长跑进程（如 dev server）。 */
+export interface ProcessInfo {
+  name: string
+  /** 完整启动命令行。 */
+  command: string
+  /** 启动时的工作目录（项目目录内的绝对路径）。 */
+  cwd: string
+  pid: number
+  /** 日志相对会话目录的路径与绝对路径。 */
+  log: string
+  logPath: string
+  startedAt: string
+  stoppedAt?: string | null
+  /** 进程自己退出的退出码；被框架停掉时可能为空。 */
+  exitCode?: number | null
+  /** agent 启动时上报的预期端口，仅用于展示与点击访问。 */
+  port?: number | null
+  /** 拉起它的会话 ID；旧台账没有该字段。 */
+  taskId?: string | null
+  running: boolean
+  aliveSeconds: number
+}
+
 export interface FileEntry {
   path: string
   size: number
@@ -482,6 +505,21 @@ export const api = {
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
   /** 用系统默认文件管理器打开本会话的产物目录（`.ai-team/task-*`）。 */
   openArtifactDir: (id: string) => request<void>(`/tasks/${id}/open`, { method: 'POST' }),
+  /** 本会话交给框架托管的长跑进程（遥测面板的「托管进程」卡片）。 */
+  processes: (id: string) =>
+    request<{ processes: ProcessInfo[] }>(`/tasks/${id}/processes`),
+  /** 停掉本会话名下的某个托管进程；只能停自己会话拉起的那些。 */
+  stopProcess: (id: string, name: string) =>
+    request<{ accepted: boolean; stopped: string[] }>(`/tasks/${id}/processes/stop`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  /** 用系统文件管理器打开项目目录内的某个子目录（进程工作目录）。 */
+  openProcessDir: (id: string, path: string) =>
+    request<void>(`/tasks/${id}/open-dir`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
   file: (id: string, path: string) =>
     request<{ path: string; content: string; truncated: boolean }>(
       `/tasks/${id}/file?path=${encodeURIComponent(path)}`,

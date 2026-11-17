@@ -75,7 +75,7 @@ npm run dev        # 8788，/api 代理到 8787
 | POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
 | POST | `/commit` | 受控 git 提交；body 必填 `comment`（一句话说明改了什么，原样作为 commit message） |
 | GET | `/exec` | 列出框架托管的后台进程（`running` + 日志路径） |
-| POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd` 可选；同名在跑 409 |
+| POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd`/`port` 可选；同名在跑 409 |
 | POST | `/exec/stop` | 停止指定（`name`）或全部后台进程 |
 
 接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev`、`/plan`、`/prototype`
@@ -97,6 +97,10 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 202 返回 `pid` 与 `log`；`GET /exec` 每项带 `running`、`exitCode`、`aliveSeconds`。
 判断“起来了没有”看这两项 + 日志里的监听证据，而不是“日志有没有字”。
 
+`POST /exec` 还可以带 `port`（数字）：**它只用于网页遥测面板展示成可点链接，框架不会拿它
+启动进程**，真实监听端口仍由 `cmd` 决定（该写端口照样写）。台账里的每条记录还带 `taskId`，
+记录是哪个会话拉起的——只给网页按会话筛选，agent 侧 `GET /exec` 仍是项目全量。
+
 > Windows 注意：**不要**在 `cmd /C` 外面套 `DETACHED_PROCESS`——实测该组合会让 cmd 丢掉子进程的 stdout，日志恒为 0 字节。
 
 另有一个**用户按钮接口**（不由 PM 调用）：`POST /api/tasks/{id}/context`。
@@ -106,6 +110,17 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 
 同属用户按钮类接口的还有 `POST /api/tasks/{id}/open`：用系统默认文件管理器打开本会话的
 产物目录（`.ai-team/task-*/`，即 docs / report / logs 所在处），无请求体，成功返回 204。
+
+遥测面板的「托管进程」卡片走三个同级的用户接口（不需要控制令牌）：
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| GET | `/api/tasks/{id}/processes` | 只列**本会话**拉起的托管进程（按记录里的 `taskId` 过滤），带 `running`/`exitCode`/`aliveSeconds`/`port`/`cwd` |
+| POST | `/api/tasks/{id}/processes/stop` | body `{"name":"..."}`，只允许停本会话名下的进程，越权 400 |
+| POST | `/api/tasks/{id}/open-dir` | body `{"path":"..."}`，用资源管理器打开项目目录内的某个**已存在目录**；越界、非目录一律 400 |
+
+打开目录只做展示用途，路径 `canonicalize` 之后必须 `starts_with(项目目录)`，不会变成任意路径的
+打开入口。
 
 `PUT /api/tasks/{id}/agents` 改**本会话**的 agent 与模型（聊天输入框右侧的按钮）：
 请求体形如 `{"pm":{"cli":"pi","model":"shangtang/glm-5.2"},"dev":{"model":""}}`，

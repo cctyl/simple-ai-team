@@ -9,7 +9,8 @@
 //! - 由框架直接 spawn，Windows 上带 `CREATE_NO_WINDOW`，不在 agent 的树里；
 //! - stdout / stderr 追加写入 `<项目>/.ai-team/runtime/<name>.log`，不占用任何管道；
 //! - PID、命令行、退出码落 `<项目>/.ai-team/runtime/processes.json`——**台账按项目共享**，
-//!   同一项目的任何会话都能查、能停，不关心进程最初是哪个会话启动的；
+//!   同一项目的任何会话都能查、能停；记录里额外带一条 `taskId`（谁拉的），
+//!   只给网页遥测面板按会话筛选用，agent 侧看到的仍是项目全量；
 //! - 启动前清掉框架自身的 `PORT`，不让项目进程被框架的端口带偏。
 //!
 //! 注意：**不要**在 `cmd /C` 外面套 `DETACHED_PROCESS`。实测（Windows 11）
@@ -42,6 +43,13 @@ pub struct ProcessRecord {
     /// 进程自己退出时的退出码。为 `None` 表示还没退出过（或被框架停掉后没拿到）。
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// 界面展示用的端口：agent 调接口时顺带传入，框架**不用它**启动进程，
+    /// 真实端口以进程日志为准。没有就是 `None`。
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// 拉起这个进程的会话 ID。旧台账没有该字段，界面按会话过滤时就看不见它。
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 /// 列表视图：多一个「现在还活着吗」的判断。
@@ -106,7 +114,17 @@ fn save(ws: &TaskWorkspace, registry: &Registry) -> Result<()> {
 }
 
 /// 拉起一个后台进程。`name` 为空时从命令里猜一个；`cwd` 为空时用项目代码目录。
-pub fn start(ws: &TaskWorkspace, cmd: &str, name: &str, cwd: &str) -> Result<ProcessRecord> {
+///
+/// `task_id` 记下是哪个会话拉的（界面按会话展示用）；`port` 只是给界面看的
+/// 预期端口，不参与启动。两者都可缺省。
+pub fn start(
+    ws: &TaskWorkspace,
+    cmd: &str,
+    name: &str,
+    cwd: &str,
+    task_id: Option<&str>,
+    port: Option<u16>,
+) -> Result<ProcessRecord> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let command = cmd.trim().to_string();
     if command.is_empty() {
@@ -176,6 +194,11 @@ pub fn start(ws: &TaskWorkspace, cmd: &str, name: &str, cwd: &str) -> Result<Pro
         started_at: crate::state::timestamp(),
         stopped_at: None,
         exit_code: None,
+        port,
+        task_id: task_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
     };
     registry.processes.retain(|p| p.name != name);
     registry.processes.push(record.clone());
@@ -274,6 +297,37 @@ pub fn list(ws: &TaskWorkspace) -> Result<Vec<ProcessView>> {
             record: record.clone(),
         })
         .collect())
+}
+
+/// 只看某个会话拉起的进程（界面遥测面板用）。旧台账没有 `task_id` 的记录不出现。
+pub fn list_for_task(ws: &TaskWorkspace, task_id: &str) -> Result<Vec<ProcessView>> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut views = list(ws)?;
+    views.retain(|view| view.record.task_id.as_deref() == Some(target));
+    Ok(views)
+}
+
+/// 只停当前会话名下的进程（界面按钮用）：先校验归属，再走 `stop`。
+pub fn stop_for_task(ws: &TaskWorkspace, task_id: &str, name: &str) -> Result<Vec<String>> {
+    let target_task = task_id.trim();
+    let target_name = name.trim();
+    if target_task.is_empty() {
+        bail!("会话 ID 不能为空");
+    }
+    if target_name.is_empty() {
+        bail!("name 不能为空：请指明要停哪个进程");
+    }
+    let owned = load(ws)?
+        .processes
+        .iter()
+        .any(|record| record.name == target_name && record.task_id.as_deref() == Some(target_task));
+    if !owned {
+        bail!("当前会话下没有名为 `{target_name}` 的后台进程");
+    }
+    stop(ws, target_name)
 }
 
 fn alive_seconds(started_at: &str) -> u64 {
@@ -473,14 +527,16 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let ws = TaskWorkspace::create_in(&base, 1, None, None).unwrap();
 
-        let record = start(&ws, LONG_RUNNING, "sleeper", "").unwrap();
+        let record = start(&ws, LONG_RUNNING, "sleeper", "", Some("task-a"), Some(5173)).unwrap();
         assert_eq!(record.name, "sleeper");
+        assert_eq!(record.port, Some(5173), "展示端口应当落进台账");
+        assert_eq!(record.task_id.as_deref(), Some("task-a"));
         assert!(record.pid > 0, "应当拿到 PID");
         assert!(process_alive(record.pid), "刚拉起的进程应当是活的");
         assert!(log_abs(&ws, &record.log).is_file(), "日志文件应当已创建");
 
         // 同名重复启动必须被拒绝，避免端口被占两次。
-        assert!(start(&ws, LONG_RUNNING, "sleeper", "").is_err());
+        assert!(start(&ws, LONG_RUNNING, "sleeper", "", None, None).is_err());
 
         let views = list(&ws).unwrap();
         assert!(
@@ -489,7 +545,18 @@ mod tests {
                 .any(|p| p.record.name == "sleeper" && p.running)
         );
 
-        let stopped = stop(&ws, "sleeper").unwrap();
+        // 按会话过滤：别的会话看不到，本会话的停止接口也不许停别人的进程。
+        assert!(
+            list_for_task(&ws, "task-a")
+                .unwrap()
+                .iter()
+                .any(|p| p.record.name == "sleeper")
+        );
+        assert!(list_for_task(&ws, "task-b").unwrap().is_empty());
+        assert!(stop_for_task(&ws, "task-b", "sleeper").is_err());
+        assert!(stop_for_task(&ws, "task-a", "").is_err());
+
+        let stopped = stop_for_task(&ws, "task-a", "sleeper").unwrap();
         assert_eq!(stopped, vec!["sleeper".to_string()]);
         std::thread::sleep(std::time::Duration::from_millis(800));
         assert!(!process_alive(record.pid), "停止后进程不应还活着");
@@ -507,7 +574,7 @@ mod tests {
 
         // 不安全的进程级环境变量：只在本用例里临时设置，结束时清掉。
         unsafe { std::env::set_var("PORT", "8787") };
-        let record = start(&ws, "echo PORT=[%PORT%]", "echo-port", "").unwrap();
+        let record = start(&ws, "echo PORT=[%PORT%]", "echo-port", "", None, None).unwrap();
         assert_eq!(record.exit_code, None);
 
         let mut exit_code = None;
@@ -541,5 +608,29 @@ mod tests {
         assert!(process_name("a b", "x").is_err());
         assert!(process_name(".hidden", "x").is_err());
         assert!(process_name("", "&&&").is_err());
+    }
+
+    /// 旧版台账没有 `port` / `taskId`：必须能读，且按会话过滤时看不见。
+    #[test]
+    fn legacy_registry_without_new_fields_still_loads() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-procs-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, None).unwrap();
+
+        let legacy = r#"{"processes":[{"name":"old","command":"npm run dev","cwd":"D:/p","pid":999999,"log":"runtime/old.log","startedAt":"2025-01-01 00:00:00"}]}"#;
+        let dir = runtime_dir(&ws);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("processes.json"), legacy).unwrap();
+
+        let registry = load(&ws).unwrap();
+        assert_eq!(registry.processes.len(), 1);
+        assert_eq!(registry.processes[0].port, None);
+        assert_eq!(registry.processes[0].task_id, None);
+        assert!(list_for_task(&ws, "task-a").unwrap().is_empty());
+        assert!(stop_for_task(&ws, "task-a", "old").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
