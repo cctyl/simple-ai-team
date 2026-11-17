@@ -1260,6 +1260,8 @@ async fn delete_task(
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
     // 会话删掉后没人再管这些托管进程，顺手停掉，避免残留监听端口。
     let _ = crate::procs::stop(&ws, "");
+    // 草稿离开列表就没意义了，顺手删行，避免孤儿数据越攒越多。
+    let _ = app.store.clear_draft(&id);
     let _ = chat::append(
         &ws.chat_path(),
         &ChatMessage::new("event", "会话已从列表删除（文件仍保留在 .ai-team 下）"),
@@ -1573,6 +1575,93 @@ fn urlencoding(path: &str) -> String {
         }
     }
     out
+}
+
+/// 宽松版图片校验：规则与 `normalize_chat_images` 一致，但坏路径/失效文件只跳过。
+///
+/// 草稿是「尽力保留」的数据：会话目录被手工清理过时，用户仍该看到文字与剩下的图，
+/// 而不是整份草稿因为一张图 400。
+fn filter_chat_images(ws: &TaskWorkspace, images: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(images.len());
+    for path in images.iter().take(MAX_CHAT_IMAGES) {
+        let path = path.trim().replace('\\', "/");
+        let has_parent = path.split('/').any(|seg| seg == ".." || seg == ".");
+        if !path.starts_with("input/images/") || has_parent {
+            continue;
+        }
+        let Ok(absolute) = ws.resolve_inside(&path) else {
+            continue;
+        };
+        let Ok(head) = std::fs::read(&absolute) else {
+            continue;
+        };
+        if crate::workspace::detect_image(&head).is_none() {
+            continue;
+        }
+        if !out.iter().any(|item| item == &path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// 草稿里的图片：路径回传给发消息接口，`url` 直接给 `<img src>`，与粘贴上传的返回一致。
+fn draft_images_json(id: &str, images: &[String]) -> Vec<serde_json::Value> {
+    images
+        .iter()
+        .map(|path| {
+            json!({
+                "path": path,
+                "name": path.rsplit('/').next().unwrap_or(path.as_str()),
+                "url": format!("/api/tasks/{}/file/raw?path={}", id, urlencoding(path)),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatDraftRequest {
+    #[serde(default)]
+    text: String,
+    /// 与其他写操作一致：只收 `POST /chat/image` 返回过的相对路径。
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+/// `GET /api/tasks/{id}/draft`：取这个会话没发出去的输入内容（没存过就是空的）。
+async fn get_chat_draft(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let draft = app
+        .store
+        .load_draft(&id)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    // 图可能已经被手工删掉：读的时候过滤一遍，缩略图不至于显示成破图。
+    let images = filter_chat_images(&ws, &draft.images);
+    Ok(Json(json!({
+        "text": draft.text,
+        "images": draft_images_json(&id, &images),
+    })))
+}
+
+/// `PUT /api/tasks/{id}/draft`：保存草稿。文字与图片都空时删掉这一行。
+async fn put_chat_draft(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ChatDraftRequest>,
+) -> Result<StatusCode, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    if req.text.chars().count() > 8000 {
+        return Err(ApiError::bad_request("草稿太长（上限 8000 字）"));
+    }
+    let images = filter_chat_images(&ws, &req.images);
+    app.store
+        .save_draft(&id, &req.text, &images)
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/tasks/{id}/file/raw?path=`：会话目录里的图片/资源，给缩略图与预览用。
@@ -3184,6 +3273,7 @@ pub async fn serve(
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_PASTE_BYTES + 1024)),
         )
         .route("/tasks/{id}/chat/retry", post(retry_chat))
+        .route("/tasks/{id}/draft", get(get_chat_draft).put(put_chat_draft))
         .route("/tasks/{id}/compact", post(compact_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))

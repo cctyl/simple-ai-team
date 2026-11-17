@@ -130,6 +130,19 @@ export interface UploadedImage {
   url: string
 }
 
+/** 草稿里挂着的一张图：后端已经把路径换算成可直接预览的地址。 */
+export interface ChatDraftImage {
+  path: string
+  name: string
+  url: string
+}
+
+/** 一个会话没发出去的输入内容。 */
+export interface ChatDraft {
+  text: string
+  images: ChatDraftImage[]
+}
+
 export interface ActivityEvent {
   taskId: string
   at: string
@@ -423,6 +436,31 @@ export const api = {
     }),
   retryChat: (id: string) =>
     request<{ started: boolean }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
+  /** 取会话草稿（没存过时是空的 text 与 images）。 */
+  getChatDraft: (id: string) => request<ChatDraft>(`/tasks/${id}/draft`),
+  /**
+   * 保存草稿。不用 `request()`：它在失败时会抛错，而草稿是尽力而为的数据，
+   * 打字过程中弹个错误框只会打断输入，存不上就等下一次输入再存。
+   *
+   * `keepalive` 给页面关闭/刷新时的最后一冲：普通请求会随卸载被取消。
+   */
+  saveChatDraft: async (
+    id: string,
+    text: string,
+    images: string[],
+    keepalive = false,
+  ): Promise<void> => {
+    try {
+      await fetch(`/api/tasks/${id}/draft`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, images }),
+        keepalive,
+      })
+    } catch {
+      /* 后端没起来就算了，草稿丢了不影响别的 */
+    }
+  },
   /**
    * 手动压缩某个角色的会话上下文（pi / codebuddy 均支持）。
    * 202 立即返回，结果通过 SSE 的 `info` 事件回来。

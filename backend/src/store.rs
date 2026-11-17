@@ -14,7 +14,17 @@ pub const DB_DIR: &str = "data";
 /// 设置库默认文件名。
 pub const DB_FILE: &str = "ai-team.db";
 /// 当前 schema 版本，写在 SQLite 的 `user_version` 里，升版时按序号递增做迁移。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// 一个会话的聊天草稿：输入框里还没发出去的文字与待发图片路径。
+///
+/// 图片只存相对会话目录的路径（`input/images/...`），预览地址与文件名都能从
+/// 路径推导，少一份会过期的一致性问题。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatDraft {
+    pub text: String,
+    pub images: Vec<String>,
+}
 
 /// 工作区 ID 前缀：`ws-1`、`ws-2`，会话 ID 里也会带上这个序号。
 pub const WORKSPACE_ID_PREFIX: &str = "ws-";
@@ -208,6 +218,50 @@ impl SettingsStore {
         let affected = conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
+
+    /// 读一个会话的草稿；没存过返回 `None`。
+    pub fn load_draft(&self, task_id: &str) -> Result<Option<ChatDraft>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT text, images FROM chat_drafts WHERE task_id = ?1")?;
+        let mut rows = stmt.query_map(params![task_id], |row| {
+            let text: String = row.get(0)?;
+            let images: String = row.get(1)?;
+            Ok((text, images))
+        })?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        let (text, images) = row?;
+        // 图片列表是我们自己写的 JSON；解析失败只当作没有图，不连累文字。
+        let images = serde_json::from_str::<Vec<String>>(&images).unwrap_or_default();
+        Ok(Some(ChatDraft { text, images }))
+    }
+
+    /// 存草稿（覆盖写）。文字与图片都为空时等价于 `clear_draft`，不留空行。
+    pub fn save_draft(&self, task_id: &str, text: &str, images: &[String]) -> Result<()> {
+        if text.trim().is_empty() && images.is_empty() {
+            return self.clear_draft(task_id);
+        }
+        let images = serde_json::to_string(images)?;
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO chat_drafts (task_id, text, images, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 text = excluded.text,
+                 images = excluded.images,
+                 updated_at = excluded.updated_at",
+            params![task_id, text, images, crate::state::timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// 清掉一个会话的草稿（发送成功、或会话被删除时）。
+    pub fn clear_draft(&self, task_id: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM chat_drafts WHERE task_id = ?1", params![task_id])?;
+        Ok(())
+    }
 }
 
 /// 读工作区表（连接由调用方管理，便于在同一个事务/连接里复用）。
@@ -254,6 +308,17 @@ fn migrate(conn: &Connection) -> Result<()> {
                  path           TEXT NOT NULL UNIQUE,
                  created_at     TEXT NOT NULL,
                  last_opened_at TEXT NOT NULL
+             );",
+        )?;
+    }
+    if version < 3 {
+        // 聊天草稿：一个会话一行，存还没发出去的文字与待发图片路径。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat_drafts (
+                 task_id    TEXT PRIMARY KEY NOT NULL,
+                 text       TEXT NOT NULL,
+                 images     TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
              );",
         )?;
     }
@@ -326,6 +391,46 @@ mod tests {
             .upsert_workspace("D:/projects/third", "third")
             .unwrap();
         assert_eq!(third.id, "ws-3");
+    }
+
+    #[test]
+    fn drafts_round_trip_overwrite_and_clear() {
+        let store = temp_store("drafts");
+        assert!(store.load_draft("task-ws-1-1").unwrap().is_none());
+
+        store
+            .save_draft("task-ws-1-1", "写到一半的话", &["input/images/a.png".to_string()])
+            .unwrap();
+        let draft = store.load_draft("task-ws-1-1").unwrap().unwrap();
+        assert_eq!(draft.text, "写到一半的话");
+        assert_eq!(draft.images, vec!["input/images/a.png".to_string()]);
+
+        // 会话之间互不影响。
+        assert!(store.load_draft("task-ws-1-2").unwrap().is_none());
+
+        // 再存是覆盖：文字变了、图没了。
+        store.save_draft("task-ws-1-1", "改过的文字", &[]).unwrap();
+        let draft = store.load_draft("task-ws-1-1").unwrap().unwrap();
+        assert_eq!(draft.text, "改过的文字");
+        assert!(draft.images.is_empty());
+
+        // 全空等于清空：不留空行。
+        store
+            .save_draft("task-ws-1-1", "  ", &[])
+            .unwrap();
+        assert!(store.load_draft("task-ws-1-1").unwrap().is_none());
+
+        // 只有图没有字也是有效草稿。
+        store
+            .save_draft("task-ws-1-2", "", &["input/images/b.png".to_string()])
+            .unwrap();
+        assert_eq!(
+            store.load_draft("task-ws-1-2").unwrap().unwrap().images,
+            vec!["input/images/b.png".to_string()]
+        );
+
+        store.clear_draft("task-ws-1-2").unwrap();
+        assert!(store.load_draft("task-ws-1-2").unwrap().is_none());
     }
 
     #[test]

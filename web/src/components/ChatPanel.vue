@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { api, type ActivityEvent, type ChatMessage, type Task } from '../api'
+import { api, type ActivityEvent, type ChatDraftImage, type ChatMessage, type Task } from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
@@ -77,6 +77,131 @@ const uploading = ref(0)
 
 function removeDraftImage(key: string) {
   draftImages.value = draftImages.value.filter((item) => item.key !== key)
+}
+
+/**
+ * 草稿：每个会话各存各的未发送内容（文字 + 待发图片）。
+ *
+ * 输入框只有一个实例，切会话时 `draft` 不会自己换内容，所以这层是必须的：
+ * 切走前把当前内容冲给对方，切进来再按会话读回来。
+ */
+let draftTaskId: string | null = null
+let draftTimer: number | null = null
+/** 本地编辑次数：读草稿返回时用它判断「这期间用户是不是又打了字」。 */
+let draftEdits = 0
+/** 已落库的内容基线：内容没变就不重复写库（切会话、发送后清空都会走到）。 */
+let savedTaskId: string | null = null
+let savedText = ''
+let savedImages = ''
+
+/** 切回某个会话先填这份缓存，等后端内容回来再覆盖，输入框不会闪一下空。 */
+const draftCache = new Map<string, { text: string; images: DraftImage[] }>()
+
+function imagesKeyOf(images: DraftImage[]): string {
+  return images.map((item) => item.path).join('\n')
+}
+
+/** 后端只存相对路径，预览地址在这里现拼，规则与上传接口的返回保持一致。 */
+function draftImageUrl(taskId: string, path: string): string {
+  const encoded = path
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/')
+  return `/api/tasks/${taskId}/file/raw?path=${encoded}`
+}
+
+function setDraftContent(text: string, images: DraftImage[]) {
+  draft.value = text
+  draftImages.value = images
+}
+
+/**
+ * 把当前输入框内容落库；`taskId` 是这份内容的主人（切会话时必须先给旧会话）。
+ *
+ * 失败不影响使用：`saveChatDraft` 自己静默，下次输入还会再存。
+ */
+function flushDraft(taskId: string | null, keepalive = false) {
+  if (!taskId) return
+  if (draftTimer) {
+    window.clearTimeout(draftTimer)
+    draftTimer = null
+  }
+  const text = draft.value
+  const images = draftImages.value.map((item) => ({ ...item }))
+  draftCache.set(taskId, { text, images })
+  const key = imagesKeyOf(images)
+  if (savedTaskId === taskId && savedText === text && savedImages === key) return
+  savedTaskId = taskId
+  savedText = text
+  savedImages = key
+  void api.saveChatDraft(
+    taskId,
+    text,
+    images.map((item) => item.path),
+    keepalive,
+  )
+}
+
+/** 输入变化后 500ms 落库：每敲一个字都发一次请求没必要。 */
+function scheduleDraftSave() {
+  draftEdits += 1
+  const id = draftTaskId
+  if (!id) return
+  if (draftTimer) window.clearTimeout(draftTimer)
+  draftTimer = window.setTimeout(() => {
+    draftTimer = null
+    // 防抖期间切了会话：这份内容已经不归当前输入框了，交给切走时那次冲保存。
+    if (draftTaskId !== id) return
+    flushDraft(id)
+  }, 500)
+}
+
+watch([draft, draftImages], scheduleDraftSave, { flush: 'sync' })
+
+/**
+ * 读某个会话的草稿并回填。
+ *
+ * 缓存先顶上，后端返回时再比一次：期间切了会话、或者用户已经接着打字，
+ * 都不能拿旧数据把输入框冲掉。
+ */
+async function loadDraft(taskId: string | null) {
+  if (!taskId) {
+    setDraftContent('', [])
+    savedTaskId = null
+    savedText = ''
+    savedImages = ''
+    return
+  }
+  const cached = draftCache.get(taskId)
+  setDraftContent(cached?.text ?? '', cached?.images ?? [])
+  savedTaskId = taskId
+  savedText = cached?.text ?? ''
+  savedImages = imagesKeyOf(cached?.images ?? [])
+
+  const editsAtStart = draftEdits
+  const remote = await api.getChatDraft(taskId).catch(() => null)
+  if (!remote) return
+  if (draftTaskId !== taskId || props.task?.id !== taskId) return
+  if (draftEdits !== editsAtStart) return
+  const images: DraftImage[] = remote.images.map((image: ChatDraftImage) => ({
+    key: image.path,
+    path: image.path,
+    name: image.name,
+    url: image.url || draftImageUrl(taskId, image.path),
+  }))
+  savedTaskId = taskId
+  savedText = remote.text
+  savedImages = imagesKeyOf(images)
+  draftCache.set(taskId, { text: remote.text, images })
+  // 内容没变就别赋值，免得把光标顶到末尾。
+  if (remote.text !== draft.value || imagesKeyOf(images) !== imagesKeyOf(draftImages.value)) {
+    setDraftContent(remote.text, images)
+  }
+}
+
+/** 刷新/关页：防抖窗口里的输入还在内存里，必须趁卸载前发出去。 */
+function onPageHide() {
+  flushDraft(draftTaskId, true)
 }
 
 /**
@@ -424,12 +549,19 @@ onMounted(() => {
     now.value = Date.now()
   }, 1000)
   window.addEventListener('keydown', onKeydownEsc)
+  // 刷新/关页/切到后台：先把草稿冲一次，别让防抖窗口里的字白打了。
+  window.addEventListener('pagehide', onPageHide)
+  // 打开页面时如果已经有选中的会话，直接读它的草稿（watch 只在变化时才触发）。
+  draftTaskId = props.task?.id ?? null
+  void loadDraft(draftTaskId)
 })
 
 onUnmounted(() => {
   if (ticker) window.clearInterval(ticker)
   if (copyTimer) window.clearTimeout(copyTimer)
   window.removeEventListener('keydown', onKeydownEsc)
+  window.removeEventListener('pagehide', onPageHide)
+  flushDraft(draftTaskId, true)
 })
 
 watch(running, (on, was) => {
@@ -661,7 +793,11 @@ watch(
 )
 watch(
   () => props.task?.id,
-  () => {
+  (next) => {
+    // 切走先把旧会话没落库的内容冲掉（防抖窗口里可能还有字），再换成新会话的草稿。
+    flushDraft(draftTaskId)
+    draftTaskId = next ?? null
+    void loadDraft(draftTaskId)
     tab.value = 'chat'
     traceDetail.value = null
     pendingPage = null
@@ -673,9 +809,7 @@ watch(
     unseen.trace = 0
     savedTop.chat = 0
     savedTop.trace = 0
-    // 待发送的图片属于上一个会话（路径是那边的 input/images/），
-    // 带过去发给新会话会被后端按「非法路径」拒掉，这里直接清空。
-    draftImages.value = []
+    // 待发送的图片跟着各自会话的草稿走，由 `loadDraft` 还原，这里不再统一清空。
     // 轨迹基线归零：切过来的会话如果本来就在跑，直接显示它最后一条动作。
     liveBaseline.value = 0
     busySince.value = Date.now()
@@ -704,8 +838,21 @@ function send() {
   // 纯图片消息是合法的：有图就允许发送。
   if ((!text && !images.length) || !props.task) return
   emit('send', text, images)
+  // 发出去了：输入框与库里那份草稿同步清空，重开页面不该再冒出来。
+  const id = draftTaskId
   draft.value = ''
   draftImages.value = []
+  if (id) {
+    draftCache.delete(id)
+    if (draftTimer) {
+      window.clearTimeout(draftTimer)
+      draftTimer = null
+    }
+    savedTaskId = id
+    savedText = ''
+    savedImages = ''
+    void api.saveChatDraft(id, '', [])
+  }
 }
 
 function onKeydown(event: KeyboardEvent) {
