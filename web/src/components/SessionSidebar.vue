@@ -150,9 +150,19 @@ function relTime(value: string): string {
   return `${Math.floor(diff / (30 * day))} 个月`
 }
 
+/**
+ * 圆点色调：谁在干活就亮谁的颜色（PM 紫、开发绿）。
+ *
+ * 「忙」不只等于长任务：PM 在后台回复聊天（`chatRunning`）和手动压缩会话
+ * 期间也没有 job，但确实有进程在为这个会话跑，圆点必须亮起来。
+ * `busy` 但没有 job 是阶段切换的一瞬间，保守用绿色表示「有进程在跑」。
+ */
 function statusTone(task: Task): string {
-  if (task.status === 'delivered') return 'done'
+  const agent = task.job?.agent
+  if (task.chatRunning || task.compactingPm || (task.busy && agent === 'pm')) return 'pm'
+  if (task.compactingDev || (task.busy && agent === 'dev')) return 'dev'
   if (task.busy) return 'busy'
+  if (task.status === 'delivered') return 'done'
   return 'idle'
 }
 

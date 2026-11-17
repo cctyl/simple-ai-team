@@ -505,6 +505,14 @@ body.panel-resizing {
   background: var(--faint);
 }
 
+/* 谁在干活亮谁的颜色：PM 紫、开发绿；`.busy` 留给「有进程在跑但 stage 还没落定」的瞬间 */
+.dot.pm {
+  background: var(--pm);
+  box-shadow: 0 0 0 3px var(--pm-soft);
+  animation: pulse 2s ease-in-out infinite;
+}
+
+.dot.dev,
 .dot.busy {
   background: var(--dev);
   box-shadow: 0 0 0 3px var(--dev-soft);

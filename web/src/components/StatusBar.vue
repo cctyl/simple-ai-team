@@ -4,11 +4,15 @@ import type { Task } from '../api'
 
 const props = defineProps<{ task: Task }>()
 
-const running = computed(() => Boolean(props.task.job) || props.task.busy)
+// 「在跑」包括 PM 在后台回复聊天：那时没有 job、status 也还是讨论态，但它确实在干活。
+const running = computed(
+  () => Boolean(props.task.job) || props.task.busy || Boolean(props.task.chatRunning),
+)
 
 const tone = computed(() => {
-  if (props.task.status === 'delivered') return 'done'
+  // 交付过的会话也能再聊一轮 / 再派一次开发，那时它并不「完成」，先看在不在跑。
   if (running.value) return 'busy'
+  if (props.task.status === 'delivered') return 'done'
   return 'idle'
 })
 
@@ -23,15 +27,18 @@ function humanDuration(seconds: number): string {
 
 const text = computed(() => {
   const task = props.task
-  if (task.status === 'delivered') {
-    return `已交付 · 打回 ${task.rejectCount} 次`
-  }
+  // 先看在不在干活：交付过的会话照样能再聊一轮、再派一次开发。
   const job = task.job
   if (job) {
     return `${job.label} · 已 ${humanDuration(job.elapsedSec)}`
   }
+  // 聊天回复不登记 job、也不改状态，只看 status 会得出「空闲」，PM 明明在干活。
+  if (task.chatRunning) return 'PM 正在回复你的消息…'
   if (task.busy) {
     return `${task.statusLabel} · ${task.actor}`
+  }
+  if (task.status === 'delivered') {
+    return `已交付 · 打回 ${task.rejectCount} 次`
   }
   // 文档已生成但还没开发：明确告诉用户现在该做什么。
   if (task.artifacts.requirementDoc) {
@@ -40,8 +47,10 @@ const text = computed(() => {
   return '空闲：直接说你想做什么，PM 判断需要改代码时会交给开发'
 })
 
+// 提示只在真能中断时才出现：PM 回复聊天时聊天框旁边的停止键是可用的，长任务同理。
 const hint = computed(() => {
-  if (props.task.job) return '在聊天里说「停一下」或点停止按钮可以中断'
+  if (props.task.job || props.task.chatRunning)
+    return '在聊天里说「停一下」或点停止按钮可以中断'
   return ''
 })
 </script>

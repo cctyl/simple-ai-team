@@ -400,6 +400,34 @@ const compactFlags = computed(() => {
 const compactingPm = computed(() => compactFlags.value.pm)
 const compactingDev = computed(() => compactFlags.value.dev)
 
+/**
+ * 侧栏用的会话列表：把本地乐观态叠到后端快照上。
+ *
+ * PM 在后台回复聊天时前端不会重新拉列表（只在首屏 / 重连 / 建删会话时刷新），
+ * `tasks[].chatRunning` 会一直是旧值，左侧圆点就不会亮。这里只做浅拷贝叠加，
+ * 不改 `tasks` 本身：数据源仍然是后端，本地只补「刚刚发生、快照还没跟上」的部分。
+ */
+const sidebarTasks = computed<Task[]>(() => {
+  const inflight = inFlight.value
+  const pending = pendingCompact.value
+  const hasInflight = Object.keys(inflight).length > 0
+  const hasPending = Object.keys(pending).length > 0
+  if (!hasInflight && !hasPending) return tasks.value
+  return tasks.value.map((task) => {
+    const chatting = hasInflight && Object.prototype.hasOwnProperty.call(inflight, task.id)
+    const compact = hasPending ? pending[task.id] : undefined
+    const pmCompacting = Boolean(compact?.pm)
+    const devCompacting = Boolean(compact?.dev)
+    if (!chatting && !pmCompacting && !devCompacting) return task
+    return {
+      ...task,
+      chatRunning: Boolean(task.chatRunning) || chatting,
+      compactingPm: Boolean(task.compactingPm) || pmCompacting,
+      compactingDev: Boolean(task.compactingDev) || devCompacting,
+    }
+  })
+})
+
 async function compactSession(target: CompactTarget) {
   const id = currentId.value
   if (!id) return
@@ -1401,7 +1429,7 @@ onUnmounted(() => {
   >
     <SessionSidebar
       :workspaces="workspaces"
-      :tasks="tasks"
+      :tasks="sidebarTasks"
       :current-id="currentId"
       :loading="loadingTasks"
       :creating="creating"

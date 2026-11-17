@@ -53,6 +53,19 @@ pub fn session_agent_cfg(
     cfg
 }
 
+/// 落盘前把「用户设置类」字段换成磁盘上的最新值：模型与绑定的 CLI。
+///
+/// Runner 运行期间从不修改这四个字段（换 CLI 会重置会话 ID，只在 API 层做），
+/// 所以磁盘上的才是真的。开发跑着的时候用户在界面上换了模型，下一次阶段落盘
+/// 不能把它写回旧值——否则「只影响下次运行」会变成「改了等于没改」。
+fn merge_agents_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
+    next.pm_cli = disk.pm_cli;
+    next.dev_cli = disk.dev_cli;
+    next.pm_model = disk.pm_model.clone();
+    next.dev_model = disk.dev_model.clone();
+    next
+}
+
 /// 可单步驱动的调度器。Web 服务每次操作打开一个 Runner，执行完即落盘。
 pub struct Runner {
     cfg: LoadedConfig,
@@ -171,19 +184,25 @@ impl Runner {
     }
 
     fn save(&self) -> Result<()> {
-        if !self.chat_mode {
+        // 先重读磁盘：模型 / CLI 是用户设置，本 Runner 运行期间从不修改它们
+        // （换 CLI 只在 API 层做），所以磁盘上的才是最新值。开发跑着的时候用户
+        // 改了模型，不能在这里被写回旧值。
+        let Ok(mut disk) = TaskState::load(&self.ws.state_path()) else {
             return self.state.save(&self.ws.state_path());
+        };
+        let next = merge_agents_from_disk(self.state.clone(), &disk);
+        if !self.chat_mode {
+            return next.save(&self.ws.state_path());
         }
-        // 聊天模式：重读磁盘，只合并「聊天专属字段」，保留后台任务刚写入的
+        // 聊天模式：只合并「聊天专属字段」，保留后台任务刚写入的
         // status / job / last_error / history / reject_count / dev_session_id 等。
         // 否则 dev 在聊天中途启动后，聊天收尾的一次 save 会把状态覆盖回讨论态。
-        let mut disk = TaskState::load(&self.ws.state_path())?;
-        disk.title = self.state.title.clone();
-        disk.pm_session_id = self.state.pm_session_id.clone();
-        disk.artifacts.requirement_doc = self.state.artifacts.requirement_doc.clone();
-        disk.artifacts.acceptance_doc = self.state.artifacts.acceptance_doc.clone();
-        disk.artifacts.handoff_doc = self.state.artifacts.handoff_doc.clone();
-        disk.updated_at = self.state.updated_at.clone();
+        disk.title = next.title;
+        disk.pm_session_id = next.pm_session_id;
+        disk.artifacts.requirement_doc = next.artifacts.requirement_doc;
+        disk.artifacts.acceptance_doc = next.artifacts.acceptance_doc;
+        disk.artifacts.handoff_doc = next.artifacts.handoff_doc;
+        disk.updated_at = next.updated_at;
         disk.save(&self.ws.state_path())
     }
 
@@ -1910,6 +1929,26 @@ fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 开发跑着时改的模型不能被后续阶段落盘写回旧值，其余字段照旧用 Runner 的。
+    #[test]
+    fn save_keeps_user_agents_from_disk() {
+        let mut disk = TaskState::new("task-agent", "模型", 5);
+        disk.dev_model = Some("deepseek-v4.1-flash".to_string());
+        disk.pm_model = Some("shangtang/glm-5.3".to_string());
+        disk.dev_cli = Some(CliKind::Codebuddy);
+
+        let mut next = TaskState::new("task-agent", "模型", 5);
+        next.dev_model = Some("旧模型".to_string());
+        next.status = StageStatus::DevRunning;
+
+        let merged = merge_agents_from_disk(next, &disk);
+        assert_eq!(merged.dev_model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(merged.pm_model.as_deref(), Some("shangtang/glm-5.3"));
+        assert_eq!(merged.dev_cli, Some(CliKind::Codebuddy));
+        // 阶段字段仍然来自 Runner 自己的状态。
+        assert_eq!(merged.status, StageStatus::DevRunning);
+    }
 
     #[test]
     fn stage_events_cover_flow() {

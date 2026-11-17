@@ -432,6 +432,19 @@ impl TaskState {
         }
     }
 
+    /// 只改会话级的 agent / 模型字段：重读磁盘 → 应用改动 → 原子写。
+    ///
+    /// `PUT /tasks/{id}/agents` 专用。这四个字段是纯用户设置，和状态机无关；
+    /// 拿请求开始时读到的旧快照整份覆盖，会把后台任务此刻正在推进的
+    /// status / job / history 写回旧值。
+    pub fn patch_agents(state_path: &Path, apply: impl FnOnce(&mut TaskState)) -> Result<Self> {
+        let mut state = Self::load(state_path)?;
+        apply(&mut state);
+        state.updated_at = timestamp();
+        state.save(state_path)?;
+        Ok(state)
+    }
+
     pub fn save(&self, state_path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self).context("序列化 state.json 失败")?;
         let tmp = state_path.with_extension("json.tmp");
@@ -552,6 +565,39 @@ mod tests {
         loaded.reset_dev_session(CliKind::Pi);
         assert_eq!(loaded.dev_cli, Some(CliKind::Pi));
         assert!(loaded.dev_session_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只覆盖 agents 字段：后台任务在同一时刻写的阶段字段不能被冲掉。
+    #[test]
+    fn patch_agents_only_touches_agent_fields() {
+        let dir = std::env::temp_dir().join(format!("ai-team-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        let mut state = TaskState::new("task-patch", "补丁", 5);
+        state.bind_agents(CliKind::Pi, CliKind::Codebuddy);
+        state.save(&path).unwrap();
+
+        // 模拟后台任务此刻刚推进到开发中。
+        let mut running = TaskState::load(&path).unwrap();
+        running.begin_stage(StageStatus::DevRunning, "开发开始实现");
+        running.begin_job("dev", "dev");
+        running.save(&path).unwrap();
+
+        let patched = TaskState::patch_agents(&path, |disk| {
+            disk.dev_model = Some("deepseek-v4.1-flash".to_string());
+        })
+        .unwrap();
+
+        assert_eq!(patched.status, StageStatus::DevRunning);
+        assert_eq!(
+            patched.job.as_ref().map(|job| job.agent.as_str()),
+            Some("dev")
+        );
+        assert_eq!(patched.dev_model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(patched.pm_model, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

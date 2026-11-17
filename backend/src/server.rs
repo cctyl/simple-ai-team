@@ -496,6 +496,16 @@ impl Drop for LockGuard {
     }
 }
 
+/// 手动压缩期间持有的互斥句柄。
+///
+/// 两种压缩占的不是同一把锁：开发压缩占任务锁，PM 压缩占 PM 串行锁（开发在跑时
+/// 任务锁还在后台任务手里，抢不到）。字段只用来「持有到 Drop」，不读。
+struct CompactGuards {
+    _task: Option<LockGuard>,
+    _chat: LockGuard,
+    _pm: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -1353,20 +1363,28 @@ fn requested_cli(patch: &AgentPatch) -> Result<Option<CliKind>, ApiError> {
 ///
 /// CLI 只能在该会话还没开始聊天时切换：CLI 的会话记录存在各自程序里
 /// （pi 的 ID 在 pi 中，codebuddy 的在 codebuddy 中），换 CLI 就续不上原对话。
+///
+/// 模型反过来随时可改：模型在进程启动时就被取走，改它不影响已经在跑的那一轮，
+/// 只对下一次运行生效——开发跑着的时候用户照样能换模型。
 async fn update_task_agents(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<AgentsUpdate>,
 ) -> Result<Json<TaskDto>, ApiError> {
     let ws = open_ws(&app, &id)?;
-    let mut state = load_state(&ws)?;
-    if state.status.is_busy() || app.is_executing(&id) || app.chat_running(&id) {
-        return Err(ApiError::conflict(
-            "会话正在执行，等这一轮结束再切换模型或 agent",
-        ));
-    }
+    let state = load_state(&ws)?;
     let cfg = app.cfg();
+    let flags = app.compacting(&id);
+    // 换 CLI 要独占会话（换完会重置会话 ID），改模型不用。
+    let any_running = state.status.is_busy() || app.is_executing(&id);
     let locked = state.status != StageStatus::Chatting || agent_has_run(&ws);
+
+    // 校验阶段只算出「要改成什么」，落盘阶段再应用到磁盘上的最新快照：
+    // 拿请求开始时读到的旧快照整份覆盖，会把后台任务刚写的阶段字段冲掉。
+    let mut pm_cli: Option<CliKind> = None;
+    let mut pm_model: Option<String> = None;
+    let mut dev_cli: Option<CliKind> = None;
+    let mut dev_model: Option<String> = None;
 
     if let Some(patch) = &req.pm {
         let current = state
@@ -1374,23 +1392,23 @@ async fn update_task_agents(
             .unwrap_or_else(|| cfg.config.pm.cli_kind(CliKind::Pi));
         // 旧会话第一次动设置时把当前生效的 CLI 落盘：从那以后它就和默认设置解耦了。
         if state.pm_cli.is_none() {
-            state.pm_cli = Some(current);
+            pm_cli = Some(current);
         }
         if let Some(cli) = requested_cli(patch)? {
             if cli != current {
-                if locked {
+                if locked || any_running {
                     return Err(ApiError::conflict(
-                        "会话已开始（已有聊天记录），PM 的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                        "会话已经跑过或正在执行，PM 的 agent 不能切换，只能改模型；换 agent 请新建会话",
                     ));
                 }
-                // 换 CLI 后原来的会话 ID / 模型标识都不再有效。
-                state.reset_pm_session(cli);
-            } else if state.pm_cli.is_none() {
-                state.pm_cli = Some(cli);
+                pm_cli = Some(cli);
             }
         }
         if let Some(model) = patch.model.as_deref() {
-            state.pm_model = Some(normalize_model(model)?);
+            if flags.pm {
+                return Err(ApiError::conflict("PM 上下文正在压缩，等它完成再改模型"));
+            }
+            pm_model = Some(normalize_model(model)?);
         }
     }
 
@@ -1399,29 +1417,60 @@ async fn update_task_agents(
             .dev_cli
             .unwrap_or_else(|| cfg.config.dev.cli_kind(CliKind::Codebuddy));
         if state.dev_cli.is_none() {
-            state.dev_cli = Some(current);
+            dev_cli = Some(current);
         }
         if let Some(cli) = requested_cli(patch)? {
             if cli != current {
-                if locked {
+                if locked || any_running {
                     return Err(ApiError::conflict(
-                        "会话已开始（已有聊天记录），开发的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                        "会话已经跑过或正在执行，开发的 agent 不能切换，只能改模型；换 agent 请新建会话",
                     ));
                 }
-                state.reset_dev_session(cli);
-            } else if state.dev_cli.is_none() {
-                state.dev_cli = Some(cli);
+                dev_cli = Some(cli);
             }
         }
         if let Some(model) = patch.model.as_deref() {
-            state.dev_model = Some(normalize_model(model)?);
+            if flags.dev {
+                return Err(ApiError::conflict("开发上下文正在压缩，等它完成再改模型"));
+            }
+            dev_model = Some(normalize_model(model)?);
         }
     }
 
-    state.updated_at = crate::state::timestamp();
-    state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    if pm_cli.is_none() && pm_model.is_none() && dev_cli.is_none() && dev_model.is_none() {
+        // 没有任何改动：原样返回，不碰磁盘（也不用刷新 updated_at）。
+        return Ok(Json(task_dto(
+            &state,
+            &ws,
+            app.chat_running(&id),
+            &cfg,
+            flags,
+        )));
+    }
+
+    let updated = TaskState::patch_agents(&ws.state_path(), |disk| {
+        // 换 CLI 会连带重置会话 ID 与模型标识，必须先于「写模型」执行。
+        if let Some(cli) = pm_cli {
+            if disk.pm_cli != Some(cli) {
+                disk.reset_pm_session(cli);
+            }
+        }
+        if let Some(model) = &pm_model {
+            disk.pm_model = Some(model.clone());
+        }
+        if let Some(cli) = dev_cli {
+            if disk.dev_cli != Some(cli) {
+                disk.reset_dev_session(cli);
+            }
+        }
+        if let Some(model) = &dev_model {
+            disk.dev_model = Some(model.clone());
+        }
+    })
+    .map_err(ApiError::internal)?;
+
     Ok(Json(task_dto(
-        &state,
+        &updated,
         &ws,
         app.chat_running(&id),
         &cfg,
@@ -1776,6 +1825,29 @@ struct CompactRequest {
     instructions: Option<String>,
 }
 
+/// PM 侧压缩现在为什么还不能开始：返回给用户看的原因，`None` 表示可以开始。
+///
+/// 判定按「PM 会话是不是正被别人用着」，而不是「整个任务是否 busy」：开发长任务
+/// 在跑时 PM 是空闲的，压 PM 的上下文碰不到开发进程，没理由拦着。
+fn pm_compact_blocked(
+    state: &TaskState,
+    chat_running: bool,
+    already: bool,
+) -> Option<&'static str> {
+    if already {
+        return Some("PM 上下文正在压缩，等它完成");
+    }
+    if chat_running {
+        return Some("PM 正在回复聊天，等这一轮结束再压缩");
+    }
+    // busy 但拿不到 job 时保守按 PM 在跑处理：宁可让人等一轮，也别让两个进程
+    // 同时写同一个会话文件。整链跑到 PM 检查/交付阶段时 job.agent 也是 pm。
+    if state.status.is_busy() && state.job.as_ref().map(|job| job.agent.as_str()) != Some("dev") {
+        return Some("PM 正在执行长任务，等这一轮结束再压缩");
+    }
+    None
+}
+
 /// 手动压缩会话上下文：202 立即返回，结果经 SSE 的 `info` 事件回到界面。
 ///
 /// 两条 CLI 路径在 `agent::compact` 里分派；这里只负责校验、加锁、给对 cwd。
@@ -1786,11 +1858,21 @@ async fn compact_task(
 ) -> Result<StatusCode, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    if state.status.is_busy() {
-        return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
-    }
-
     let dev = req.target.as_deref() == Some("dev");
+    let flags = app.compacting(&id);
+
+    // 按角色判定只看「那一侧有没有进程在跑」：开发压缩仍然要求整条任务空闲，
+    // PM 压缩只要求 PM 自己空闲（开发在跑也允许）。
+    if dev {
+        if flags.dev {
+            return Err(ApiError::conflict("开发上下文正在压缩，等它完成"));
+        }
+        if state.status.is_busy() {
+            return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
+        }
+    } else if let Some(reason) = pm_compact_blocked(&state, app.chat_running(&id), flags.pm) {
+        return Err(ApiError::conflict(reason));
+    }
     let role = if dev { Role::Dev } else { Role::Pm };
     let cfg = app.cfg();
     let bound_cli = if dev { state.dev_cli } else { state.pm_cli };
@@ -1828,15 +1910,40 @@ async fn compact_task(
         }));
     };
 
-    // 双锁：压缩会先 abort 正在跑的 run，两个进程同时写同一个会话文件还会损坏数据。
+    // 互斥：两个进程同时写同一个 CLI 会话文件会损坏数据。
+    //
+    // - 开发压缩：占任务锁 + 聊天锁。开发会话只属于这条任务，必须独占整条任务；
+    // - PM 压缩：只占「PM 串行锁」+ 聊天锁，**刻意不占任务锁**——开发整链（开发 →
+    //   检查 → 修复 → 交付）在后台任务里一直持着任务锁，抢它必然失败；而 PM 会话
+    //   的并发由 `run_pm` 也持有的那把串行锁保护，够了。
     //
     // 复审/开发刚结束时，状态先落盘、锁要等后台任务收尾才释放，用户这时点压缩会
     // 撞上一个「界面已显示空闲、却回 409」的窗口。这里等 3 秒，别让人以为点坏了。
-    let mut locked: Option<(LockGuard, LockGuard)> = None;
+    let gate = app.pm_gate(&id);
+    let mut locked: Option<CompactGuards> = None;
     for attempt in 0..3u32 {
-        if let Some(task_guard) = app.locks.try_acquire(&id) {
+        let pm_guard = if dev {
+            None
+        } else {
+            gate.clone().try_lock_owned().ok()
+        };
+        let task_guard = if dev {
+            app.locks.try_acquire(&id)
+        } else {
+            None
+        };
+        let ready = if dev {
+            task_guard.is_some()
+        } else {
+            pm_guard.is_some()
+        };
+        if ready {
             if let Some(chat_guard) = app.chat_locks.try_acquire(&id) {
-                locked = Some((task_guard, chat_guard));
+                locked = Some(CompactGuards {
+                    _task: task_guard,
+                    _chat: chat_guard,
+                    _pm: pm_guard,
+                });
                 break;
             }
         }
@@ -1844,8 +1951,12 @@ async fn compact_task(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    let Some((task_guard, chat_guard)) = locked else {
-        return Err(ApiError::conflict("任务正在执行，请稍候"));
+    let Some(guards) = locked else {
+        return Err(ApiError::conflict(if dev {
+            "任务正在执行，请稍候"
+        } else {
+            "PM 正在跑别的活，等它结束再压缩"
+        }));
     };
 
     // cwd 必须与角色一致：两家的会话都按工作目录分组存放，错了就会压缩到另一个会话。
@@ -1869,8 +1980,8 @@ async fn compact_task(
     app.set_compacting(&id, dev, true);
 
     tokio::spawn(async move {
-        let _task_guard = task_guard;
-        let _chat_guard = chat_guard;
+        // 互斥句柄随后台任务持有：压缩进程跑完、写回执之后才释放。
+        let _guards = guards;
         let reporter = Reporter::with_bus(&logs_dir, &task_id, bus);
         let result = match &reporter {
             Ok(reporter) => {
@@ -3160,6 +3271,33 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    /// PM 压缩只看「PM 自己闲不闲」：开发长任务在跑时应该放行。
+    #[test]
+    fn pm_compact_allows_dev_running_but_blocks_pm_side() {
+        let mut state = TaskState::new("task-cmp", "压缩判定", 5);
+
+        // 空闲：可以压。
+        assert_eq!(pm_compact_blocked(&state, false, false), None);
+
+        // 开发正在实现：PM 空闲，压 PM 的上下文不影响开发。
+        state.status = StageStatus::DevRunning;
+        state.begin_job("dev", "dev");
+        assert_eq!(pm_compact_blocked(&state, false, false), None);
+
+        // 整链走到 PM 检查阶段：PM 在跑，不能压。
+        state.begin_job("review", "pm");
+        assert!(pm_compact_blocked(&state, false, false).is_some());
+
+        // 处于 busy 但没有 job 信息：保守拦下。
+        state.job = None;
+        assert!(pm_compact_blocked(&state, false, false).is_some());
+
+        // 回到空闲，但 PM 正在回复聊天 / 正在压缩：都要拦。
+        state.status = StageStatus::Chatting;
+        assert!(pm_compact_blocked(&state, true, false).is_some());
+        assert!(pm_compact_blocked(&state, false, true).is_some());
+    }
 
     /// 执行中走只读；其余状态（含停止后的讨论/交付态）都可写。
     ///

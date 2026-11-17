@@ -171,6 +171,25 @@ function handoffImages(files: File[]) {
 const scroller = ref<HTMLElement | null>(null)
 // 输入框永远可用：执行中发的消息进队列，发出去的那条由 PM 只读回答。
 const busy = computed(() => Boolean(props.task?.busy))
+/**
+ * 后台长任务是谁在跑。
+ *
+ * `job` 缺失但状态是 busy 时返回 null，下面两边都按「在跑」处理（保守）：
+ * 宁可多禁一个按钮，也别让两个进程同时写同一个会话。
+ */
+const jobAgent = computed<'pm' | 'dev' | null>(() => {
+  const agent = props.task?.job?.agent
+  return agent === 'pm' || agent === 'dev' ? agent : null
+})
+/** 开发侧在跑：开发长任务（含整链里的修复阶段）。 */
+const devRunning = computed(() => busy.value && jobAgent.value !== 'pm')
+/** PM 侧在跑：回复聊天，或 PM 自己的长任务。开发在跑时 PM 是空闲的。 */
+const pmRunning = computed(
+  () =>
+    Boolean(props.sending) ||
+    Boolean(props.task?.chatRunning) ||
+    (busy.value && jobAgent.value !== 'dev'),
+)
 // 聊天框旁的停止键 = 「停 PM 名下的一切」：PM 正在回复聊天，或 PM 侧长任务
 // （写文档 / 画原型 / 检查 / 说明书）在跑时都出现。开发在遥测面板有自己的停止键。
 // 以前 PM 长任务没有停止入口，用户只能干等（问题 2 的真空地带）。
@@ -206,22 +225,20 @@ const pmReady = computed(() =>
 )
 const canCompactPm = computed(() => pmReady.value)
 const compactPmBusy = computed(() => Boolean(props.compactingPm))
+// 压的是 PM 的会话，所以只看 PM 闲不闲：开发在跑时照样能压，碰不到开发进程。
 const compactPmDisabled = computed(
   () =>
     !props.task ||
     !canCompactPm.value ||
-    busy.value ||
-    props.sending ||
-    Boolean(props.task?.chatRunning) ||
+    pmRunning.value ||
     compactPmBusy.value,
 )
 const compactPmTitle = computed(() => {
   if (!props.task) return '先选择或新建会话'
   if (!canCompactPm.value) return '还没和 PM 聊过，没有可压缩的上下文'
   if (compactPmBusy.value) return '正在压缩 PM 会话，等它完成'
-  if (busy.value || props.sending || props.task.chatRunning)
-    return '执行中不能压缩，等这一轮结束'
-  return '压缩与 PM 的对话上下文（开发会话在左侧「模型」弹层里压缩）'
+  if (pmRunning.value) return 'PM 正在回复或执行，等这一轮结束再压缩'
+  return '压缩与 PM 的对话上下文（开发在跑时也能压，不影响开发；开发会话在左侧「模型」弹层里压缩）'
 })
 
 const queueHint = computed(() => {
@@ -387,6 +404,17 @@ const now = ref(Date.now())
 const busySince = ref(Date.now())
 let ticker: number | undefined
 
+/** 本会话此刻有没有进程在跑：开发长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
+const running = computed(() => pmRunning.value || devRunning.value)
+
+/**
+ * 本轮开始时的轨迹总数。
+ *
+ * 顶部那行显示的是「窗口里最后一条事件」，而新一轮刚开始时最后一条还属于上一轮
+ * （甚至是开发那轮的动作）。记下基线，只有真来了新事件才把它当成「当前动作」。
+ */
+const liveBaseline = ref(0)
+
 function onKeydownEsc(event: KeyboardEvent) {
   if (event.key === 'Escape' && traceDetail.value) closeTrace()
 }
@@ -404,15 +432,17 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeydownEsc)
 })
 
-watch(
-  () => props.task?.busy,
-  (busy) => {
-    if (busy) busySince.value = Date.now()
-  },
-)
+watch(running, (on, was) => {
+  if (!on || was) return
+  // 计时从「这一轮真的开始」算起，并把轨迹总数记成基线。
+  busySince.value = Date.now()
+  liveBaseline.value = props.traceTotal
+})
 
 const liveRow = computed<TraceRow | null>(() => {
-  if (!props.task?.busy) return null
+  if (!running.value) return null
+  // 还没有第一条新事件：最后一行属于上一轮，不能冒充「当前动作」。
+  if (props.traceTotal <= liveBaseline.value) return null
   return traceRows.value.length ? traceRows.value[traceRows.value.length - 1] : null
 })
 
@@ -646,6 +676,9 @@ watch(
     // 待发送的图片属于上一个会话（路径是那边的 input/images/），
     // 带过去发给新会话会被后端按「非法路径」拒掉，这里直接清空。
     draftImages.value = []
+    // 轨迹基线归零：切过来的会话如果本来就在跑，直接显示它最后一条动作。
+    liveBaseline.value = 0
+    busySince.value = Date.now()
     scrollToLatest('chat')
   },
 )
@@ -699,7 +732,7 @@ function onKeydown(event: KeyboardEvent) {
         轨迹 <span class="n">{{ counts.trace }}</span>
       </button>
       <span class="spacer"></span>
-      <span v-if="task?.busy" class="live-chip"><i></i>执行中</span>
+      <span v-if="running" class="live-chip"><i></i>执行中</span>
     </div>
 
     <div class="stream-wrap">
@@ -1008,10 +1041,11 @@ function onKeydown(event: KeyboardEvent) {
           @paste="onPaste"
         ></textarea>
         <div class="composer-tools">
-          <!-- 会话级模型切换：PM 与开发各自一份；执行中禁用 -->
+          <!-- 会话级模型切换：PM 与开发各自一份；按角色分别判定忙闲 -->
           <SessionAgents
             :task="task"
-            :busy="busy || sending || Boolean(task?.chatRunning)"
+            :pm-busy="pmRunning"
+            :dev-busy="devRunning"
             :pm-ready="pmReady"
             :compacting-pm="compactingPm"
             :compacting-dev="compactingDev"

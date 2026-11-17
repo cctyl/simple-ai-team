@@ -8,8 +8,10 @@ import ModelCombobox from './ModelCombobox.vue'
 // 存在各自程序里，换 CLI 就续不上原来的对话。
 const props = defineProps<{
   task: Task | null
-  /** 执行中 / 回复中：正在跑的进程改不了模型，等这轮结束再来。 */
-  busy?: boolean
+  /** PM 侧在跑（回复聊天或 PM 自己的长任务）：PM 的会话正被占着。 */
+  pmBusy?: boolean
+  /** 开发侧在跑：开发的会话正被占着。 */
+  devBusy?: boolean
   /** PM 会话是否真的聊过（没聊过就没有可压缩的上下文）。 */
   pmReady?: boolean
   /** 正在压缩哪个角色的会话（PM 与开发各自独立）。 */
@@ -55,9 +57,14 @@ const locked = computed(() => {
   if (typeof task.agentsLocked === 'boolean') return task.agentsLocked
   return task.status !== 'chatting'
 })
-const disabled = computed(
-  () => !props.task || Boolean(props.busy) || Boolean(props.task?.busy),
-)
+/**
+ * 弹层只看「有没有会话」：模型在进程启动时就被取走，改它不影响已经在跑的那一轮，
+ * 所以执行中也允许打开（只对下一次运行生效）。真正要独占会话的是压缩，见下面按角色判定。
+ */
+const disabled = computed(() => !props.task)
+/** PM / 开发各自的忙闲：谁的进程在跑，就只锁谁的压缩入口。 */
+const pmRunning = computed(() => Boolean(props.pmBusy))
+const devRunning = computed(() => Boolean(props.devBusy))
 
 function roleCli(value: CliKind | undefined, role: 'pm' | 'dev'): CliKind {
   if (value === 'pi' || value === 'codebuddy') return value
@@ -82,20 +89,20 @@ const devLabel = computed(() => shortModel(props.task?.devModel))
 const compactPmBusy = computed(() => Boolean(props.compactingPm))
 const compactDevBusy = computed(() => Boolean(props.compactingDev))
 const compactPmDisabled = computed(
-  () => disabled.value || compactPmBusy.value || props.pmReady === false,
+  () => disabled.value || pmRunning.value || compactPmBusy.value || props.pmReady === false,
 )
 const compactDevDisabled = computed(
-  () => disabled.value || compactDevBusy.value || !props.task?.devSessionId,
+  () => disabled.value || devRunning.value || compactDevBusy.value || !props.task?.devSessionId,
 )
 const compactPmTitle = computed(() => {
   if (compactPmBusy.value) return '正在压缩 PM 会话，等它完成'
-  if (disabled.value) return '执行中不能压缩，等这一轮结束'
+  if (pmRunning.value) return 'PM 正在回复或执行，等这一轮结束再压缩'
   if (props.pmReady === false) return '还没和 PM 聊过，没有可压缩的上下文'
-  return '压缩与 PM 的对话上下文'
+  return '压缩与 PM 的对话上下文（开发在跑时也能压，不影响开发）'
 })
 const compactDevTitle = computed(() => {
   if (compactDevBusy.value) return '正在压缩开发会话，等它完成'
-  if (disabled.value) return '执行中不能压缩，等这一轮结束'
+  if (devRunning.value) return '开发正在执行，压它的上下文会打断这一轮'
   if (!props.task?.devSessionId) return '开发会话还没建立（PM 还没派过活）'
   return '压缩开发会话的上下文'
 })
@@ -300,8 +307,8 @@ onBeforeUnmount(() => {
       :disabled="disabled"
       :title="
         disabled
-          ? '执行中不能切换模型，等这一轮结束'
-          : '切换本会话 PM / 开发使用的模型与 agent'
+          ? '先选择或新建会话'
+          : '切换本会话 PM / 开发使用的模型与 agent（正在跑的那一轮不受影响）'
       "
       @click="toggle"
     >
@@ -323,6 +330,7 @@ onBeforeUnmount(() => {
         <header class="agents-head">
           <b>本会话的模型</b>
           <span class="agents-sub">只影响这个会话，设置里的值是新建会话的默认值</span>
+          <span class="agents-sub">改模型不影响正在运行的那一轮，从下一次运行开始生效</span>
         </header>
 
         <p v-if="locked" class="agents-lock">
