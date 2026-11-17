@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import type { Task, Workspace } from '../api'
 
 const props = defineProps<{
@@ -29,8 +29,14 @@ interface Group {
   /** 是否在注册表里（兜底分组来自尚未登记的任务，不能移除）。 */
   registered: boolean
   tasks: Task[]
-  /** 最近活跃时间（毫秒），用于把常用的工作区排在前面。 */
-  lastActive: number
+  /** 今天是否有过动静，决定是否排在前面。 */
+  activeToday: boolean
+  /** 是否有会话正在跑（PM 或开发在干活）。 */
+  running: boolean
+  /** 没有会话时用打开目录的时间兜底判断。 */
+  openedAt: string | null
+  /** 工作区创建序号（`ws-3` → 3），同一天活跃的按它排，先建的在前。 */
+  seq: number
 }
 
 /** 解析后端时间串，兼容 `2026-11-17 10:00:00` 与 ISO 两种写法。 */
@@ -38,6 +44,25 @@ function parseTime(value?: string | null): number {
   if (!value) return 0
   const time = Date.parse(value.includes('T') ? value : value.replace(' ', 'T'))
   return Number.isFinite(time) ? time : 0
+}
+
+/** 时间是否落在今天。 */
+function isToday(value?: string | null): boolean {
+  const time = parseTime(value)
+  if (!time) return false
+  const date = new Date(time)
+  const now = new Date()
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  )
+}
+
+/** 工作区的注册序号就是创建顺序；未登记的分组排到最后。 */
+function workspaceSeq(id: string): number {
+  const matched = /^ws-(\d+)$/.exec(id)
+  return matched ? Number(matched[1]) : Number.MAX_SAFE_INTEGER
 }
 
 const COLLAPSE_KEY = 'ai-team.collapsed-workspaces'
@@ -84,42 +109,6 @@ function closeSearch() {
 
 /* ---------- 分组与过滤 ---------- */
 
-const TOUCH_KEY = 'ai-team.workspace-touched'
-
-function readTouched(): Record<string, number> {
-  try {
-    const raw = localStorage.getItem(TOUCH_KEY)
-    const parsed = raw ? (JSON.parse(raw) as unknown) : null
-    if (!parsed || typeof parsed !== 'object') return {}
-    const result: Record<string, number> = {}
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'number' && Number.isFinite(value)) result[key] = value
-    }
-    return result
-  } catch {
-    return {}
-  }
-}
-
-/** 点开某个工作区里的会话也算「用过」，刷新页面后依然记得。 */
-const touched = ref<Record<string, number>>(readTouched())
-
-watch(
-  () => props.currentId,
-  (id) => {
-    if (!id) return
-    const task = props.tasks.find((item) => item.id === id)
-    if (!task || task.workspaceId === 'legacy') return
-    touched.value = { ...touched.value, [task.workspaceId]: Date.now() }
-    try {
-      localStorage.setItem(TOUCH_KEY, JSON.stringify(touched.value))
-    } catch {
-      /* 隐私模式下写不了 localStorage，退化为不记忆 */
-    }
-  },
-  { immediate: true }
-)
-
 const groups = computed<Group[]>(() => {
   const byId = new Map<string, Group>()
   for (const workspace of props.workspaces) {
@@ -132,7 +121,10 @@ const groups = computed<Group[]>(() => {
       exists: workspace.exists,
       registered: true,
       tasks: [],
-      lastActive: Math.max(parseTime(workspace.lastOpenedAt), touched.value[workspace.id] ?? 0),
+      activeToday: false,
+      running: false,
+      openedAt: workspace.lastOpenedAt ?? null,
+      seq: workspaceSeq(workspace.id),
     })
   }
   for (const task of props.tasks) {
@@ -147,16 +139,32 @@ const groups = computed<Group[]>(() => {
         exists: true,
         registered: false,
         tasks: [],
-        lastActive: 0,
+        activeToday: false,
+        running: false,
+        openedAt: null,
+        seq: workspaceSeq(task.workspaceId),
       }
       byId.set(task.workspaceId, group)
     }
     group.tasks.push(task)
-    // 打开目录、点开会话、会话最后一次动静，哪个更近算哪个。
-    group.lastActive = Math.max(group.lastActive, parseTime(task.updatedAt), touched.value[group.id] ?? 0)
   }
-  // 最近用过的排前面：刚打开过目录、或刚在里面聊过会话的工作区都会浮到顶部。
-  return [...byId.values()].sort((a, b) => b.lastActive - a.lastActive)
+  for (const group of byId.values()) {
+    // 「今天活跃过」只认会话今天有过动静；空工作区才用打开目录的时间兜底。
+    group.activeToday = group.tasks.length
+      ? group.tasks.some((task) => isToday(task.updatedAt))
+      : isToday(group.openedAt)
+    // 里面还有 PM / 开发在跑的会话，说明正在干活，优先级更高。
+    group.running = group.tasks.some((task) => {
+      const tone = statusTone(task)
+      return tone === 'pm' || tone === 'dev' || tone === 'busy'
+    })
+  }
+  // 正在干活的一档 → 今天活跃过的一档 → 其余；每档内按工作区创建顺序排。
+  return [...byId.values()].sort((a, b) => {
+    if (a.running !== b.running) return a.running ? -1 : 1
+    if (a.activeToday !== b.activeToday) return a.activeToday ? -1 : 1
+    return a.seq - b.seq
+  })
 })
 
 const filteredGroups = computed<Group[]>(() => {
