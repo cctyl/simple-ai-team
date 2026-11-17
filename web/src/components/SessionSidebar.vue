@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { Task, Workspace } from '../api'
 
 const props = defineProps<{
@@ -29,6 +29,15 @@ interface Group {
   /** 是否在注册表里（兜底分组来自尚未登记的任务，不能移除）。 */
   registered: boolean
   tasks: Task[]
+  /** 最近活跃时间（毫秒），用于把常用的工作区排在前面。 */
+  lastActive: number
+}
+
+/** 解析后端时间串，兼容 `2026-11-17 10:00:00` 与 ISO 两种写法。 */
+function parseTime(value?: string | null): number {
+  if (!value) return 0
+  const time = Date.parse(value.includes('T') ? value : value.replace(' ', 'T'))
+  return Number.isFinite(time) ? time : 0
 }
 
 const COLLAPSE_KEY = 'ai-team.collapsed-workspaces'
@@ -75,6 +84,42 @@ function closeSearch() {
 
 /* ---------- 分组与过滤 ---------- */
 
+const TOUCH_KEY = 'ai-team.workspace-touched'
+
+function readTouched(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(TOUCH_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    if (!parsed || typeof parsed !== 'object') return {}
+    const result: Record<string, number> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value)) result[key] = value
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+/** 点开某个工作区里的会话也算「用过」，刷新页面后依然记得。 */
+const touched = ref<Record<string, number>>(readTouched())
+
+watch(
+  () => props.currentId,
+  (id) => {
+    if (!id) return
+    const task = props.tasks.find((item) => item.id === id)
+    if (!task || task.workspaceId === 'legacy') return
+    touched.value = { ...touched.value, [task.workspaceId]: Date.now() }
+    try {
+      localStorage.setItem(TOUCH_KEY, JSON.stringify(touched.value))
+    } catch {
+      /* 隐私模式下写不了 localStorage，退化为不记忆 */
+    }
+  },
+  { immediate: true }
+)
+
 const groups = computed<Group[]>(() => {
   const byId = new Map<string, Group>()
   for (const workspace of props.workspaces) {
@@ -87,6 +132,7 @@ const groups = computed<Group[]>(() => {
       exists: workspace.exists,
       registered: true,
       tasks: [],
+      lastActive: Math.max(parseTime(workspace.lastOpenedAt), touched.value[workspace.id] ?? 0),
     })
   }
   for (const task of props.tasks) {
@@ -101,12 +147,16 @@ const groups = computed<Group[]>(() => {
         exists: true,
         registered: false,
         tasks: [],
+        lastActive: 0,
       }
       byId.set(task.workspaceId, group)
     }
     group.tasks.push(task)
+    // 打开目录、点开会话、会话最后一次动静，哪个更近算哪个。
+    group.lastActive = Math.max(group.lastActive, parseTime(task.updatedAt), touched.value[group.id] ?? 0)
   }
-  return [...byId.values()]
+  // 最近用过的排前面：刚打开过目录、或刚在里面聊过会话的工作区都会浮到顶部。
+  return [...byId.values()].sort((a, b) => b.lastActive - a.lastActive)
 })
 
 const filteredGroups = computed<Group[]>(() => {
