@@ -3903,6 +3903,15 @@ body.panel-resizing {
   white-space: nowrap;
 }
 
+/* 历史报告折叠开关：整行左对齐，弱化为次要操作 */
+.link-btn.gate-more {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 3px 6px;
+  text-align: left;
+}
+
 /* 文件列表 */
 
 .activity {

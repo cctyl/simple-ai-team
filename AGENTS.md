@@ -49,7 +49,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 这是一个「AI 团队调度器」：网页是唯一入口，用户在聊天里提需求，PM（默认 `pi`）判断自己做文档/原型还是派发给开发（CLI 可配），框架负责拉起子进程、校验文件、推进状态。**调度器自身不在目标项目里跑代码**——开发进程的 cwd 是用户在界面里打开的目录。
 
-三条铁律贯穿全部设计（`backend/README.md`）：agent 之间不直接通讯，一切经框架中转；**文件才是事实**，文档、`REPORT.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，模型口头说「做完了」不算；记忆靠会话 ID，角色（PM/开发）与 CLI 类型（pi/codebuddy）是两个正交维度，四种组合都支持。
+三条铁律贯穿全部设计（`backend/README.md`）：agent 之间不直接通讯，一切经框架中转；**文件才是事实**，文档、`REPORT-<n>.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，模型口头说「做完了」不算；记忆靠会话 ID，角色（PM/开发）与 CLI 类型（pi/codebuddy）是两个正交维度，四种组合都支持。开发每轮（实现或打回修复）各写一份新的 `REPORT-<n>.md`，框架只认本轮那份，旧报告不能顶替。
 
 ### 一次请求的真实链路
 
@@ -63,7 +63,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 `agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；有超时、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 
-验收全部落在 `workspace.rs` 的校验函数里：三份文档各 ≥80 字节且含 `AC-<数字>：` 条目，`REPORT.md` ≥50 字节，`REVIEW-n.md` 必须真实存在且 `protocol.rs` 倒序解析出 `CHECK: PASS/FAIL`（先判 FAIL，容忍大小写/反引号/中文）；缺结论会补发 `PM_RECHECK` / `PM_REVIEW_REMIND`，仍无文件即 Paused。`PROTOTYPE: DONE`、`DEV: DONE` 之类的标记只是非阻断告警。文档/产物校验失败按 `artifactRetry`（默认 2）重发补写指令；交付时由**调度器自己**写 `DELIVERY.md` 与 `docs/CHANGELOG.md`，再让 PM 用同一会话汇报。
+验收全部落在 `workspace.rs` 的校验函数里：三份文档各 ≥80 字节且含 `AC-<数字>：` 条目，本轮 `REPORT-<n>.md` ≥50 字节，`REVIEW-n.md` 必须真实存在且 `protocol.rs` 倒序解析出 `CHECK: PASS/FAIL`（先判 FAIL，容忍大小写/反引号/中文）；缺结论会补发 `PM_RECHECK` / `PM_REVIEW_REMIND`，仍无文件即 Paused。`PROTOTYPE: DONE`、`DEV: DONE` 之类的标记只是非阻断告警。文档/产物校验失败按 `artifactRetry`（默认 2）重发补写指令；交付时由**调度器自己**写 `DELIVERY.md` 与 `docs/CHANGELOG.md`，再让 PM 用同一会话汇报。
 
 ### 数据分层与会话目录
 

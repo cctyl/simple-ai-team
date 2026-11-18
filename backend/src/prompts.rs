@@ -98,6 +98,9 @@ mod tests {
             ("TODAY", "2026-01-01"),
             ("EXISTING_RULE", "X"),
             ("BACKGROUND_RULE", "B"),
+            ("REPORT_FILE", "report/REPORT-1.md"),
+            ("PREV_REPORT_FILE", "report/REPORT-1.md"),
+            ("FIRST_REPORT_FILE", "report/REPORT-1.md"),
         ];
         for template in [
             PM_CHAT,

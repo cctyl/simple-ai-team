@@ -1081,13 +1081,61 @@ impl TaskWorkspace {
         display_path(&self.review_path(round))
     }
 
+    /// 旧布局的单一开发报告。仅用于兼容旧会话与「还没有编号报告」的回退。
     pub fn dev_report(&self) -> PathBuf {
         self.root.join("report/REPORT.md")
     }
 
-    /// 当前 REQ 的开发报告归档；同一 REQ 返工会覆盖为最新版。
-    pub fn dev_report_archive_path(&self) -> PathBuf {
-        self.report_dir().join("REPORT.md")
+    /// 第 `round` 份开发报告的相对路径。
+    pub fn dev_report_relative(&self, round: u32) -> String {
+        format!("report/REPORT-{round}.md")
+    }
+
+    pub fn dev_report_path(&self, round: u32) -> PathBuf {
+        self.root.join(self.dev_report_relative(round))
+    }
+
+    pub fn dev_report_display(&self, round: u32) -> String {
+        display_path(&self.dev_report_path(round))
+    }
+
+    /// 下一个可用的开发报告编号：扫描 `report/` 下已有的 `REPORT-<n>.md`，取最大值 +1。
+    pub fn next_dev_report_round(&self) -> u32 {
+        let mut max = 0u32;
+        if let Ok(entries) = std::fs::read_dir(self.root.join("report")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(number) = name
+                    .strip_prefix("REPORT-")
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                else {
+                    continue;
+                };
+                if let Ok(number) = number.parse::<u32>() {
+                    max = max.max(number);
+                }
+            }
+        }
+        max + 1
+    }
+
+    /// 最近一份开发报告：有编号报告取编号最大的，否则回退旧布局的单一文件。
+    pub fn latest_dev_report(&self) -> PathBuf {
+        let latest = self.next_dev_report_round().saturating_sub(1);
+        if latest > 0 {
+            return self.dev_report_path(latest);
+        }
+        self.dev_report()
+    }
+
+    /// 「如何运行」所在的开发报告：优先第一份（增量报告只有它能写全运行方式），
+    /// 第一份不存在时回退最新一份。
+    pub fn dev_report_with_run_guide(&self) -> PathBuf {
+        let first = self.dev_report_path(1);
+        if first.is_file() {
+            return first;
+        }
+        self.latest_dev_report()
     }
 
     pub fn changelog_path(&self) -> PathBuf {
@@ -2630,29 +2678,16 @@ mod tests {
     }
 
     #[test]
-    fn development_report_is_archived_flat() {
-        let base = std::env::temp_dir().join(format!("ai-team-dev-report-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        assert!(ws.dev_report_archive_path().ends_with("report/REPORT.md"));
-        assert_eq!(
-            ws.relative_display(&ws.dev_report_archive_path().display().to_string()),
-            "report/REPORT.md"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn resolve_inside_accepts_task_absolute_paths_but_not_outside() {
         let base = std::env::temp_dir().join(format!("ai-team-resolve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
-        std::fs::write(ws.dev_report_archive_path(), "report").unwrap();
+        std::fs::write(ws.dev_report_path(1), "report").unwrap();
 
         // 相对路径照旧可用。
-        assert!(ws.resolve_inside("report/REPORT.md").is_ok());
+        assert!(ws.resolve_inside("report/REPORT-1.md").is_ok());
         // artifacts 里存的是绝对路径，前端原样点开也要能读。
-        let absolute = ws.dev_report_archive_path().display().to_string();
+        let absolute = ws.dev_report_path(1).display().to_string();
         assert!(ws.resolve_inside(&absolute).is_ok());
         assert_eq!(
             ws.read_text_file(&absolute, 1024).unwrap().0.trim(),
@@ -2668,14 +2703,21 @@ mod tests {
     }
 
     #[test]
-    fn file_list_hides_working_report_and_legacy_delivery() {
+    fn file_list_shows_numbered_reports_and_hides_working_copy() {
         let base = std::env::temp_dir().join(format!("ai-team-file-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
         std::fs::create_dir_all(ws.root.join("report/iterations/REQ-001")).unwrap();
+        // 旧布局的工作副本仍隐藏；编号报告是正式产物，必须展示。
         std::fs::write(ws.dev_report(), "working").unwrap();
+        std::fs::write(ws.dev_report_path(1), "first").unwrap();
+        std::fs::write(ws.dev_report_path(2), "second").unwrap();
         std::fs::write(ws.root.join("report/DELIVERY.md"), "legacy").unwrap();
-        std::fs::write(ws.dev_report_archive_path(), "archive").unwrap();
+        std::fs::write(
+            ws.root.join("report/iterations/REQ-001/REPORT.md"),
+            "archive",
+        )
+        .unwrap();
         std::fs::write(ws.delivery_path(), "delivery").unwrap();
 
         let paths: Vec<String> = ws
@@ -2685,6 +2727,8 @@ mod tests {
             .collect();
         assert!(!paths.iter().any(|path| path == "report/REPORT.md"));
         assert!(!paths.iter().any(|path| path == "report/DELIVERY.md"));
+        assert!(paths.iter().any(|path| path == "report/REPORT-1.md"));
+        assert!(paths.iter().any(|path| path == "report/REPORT-2.md"));
         assert!(
             paths
                 .iter()
@@ -2777,6 +2821,66 @@ mod tests {
             workspace_id: None,
         };
         assert_eq!(ws.next_review_round(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_dev_report_round_skips_existing_reports() {
+        let root = std::env::temp_dir().join(format!("ai-team-devreport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("report")).unwrap();
+        std::fs::write(root.join("report/REPORT-1.md"), "one").unwrap();
+        std::fs::write(root.join("report/REPORT-2.md"), "two").unwrap();
+        std::fs::write(root.join("report/REPORT.md"), "legacy").unwrap();
+        std::fs::write(root.join("report/REPORT-x.md"), "ignored").unwrap();
+        let ws = TaskWorkspace {
+            task_id: "test".to_string(),
+            root: root.clone(),
+            work_dir: None,
+            workspace_id: None,
+        };
+        assert_eq!(ws.next_dev_report_round(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dev_report_paths_are_numbered_under_report_dir() {
+        let root =
+            std::env::temp_dir().join(format!("ai-team-devreport-path-{}", std::process::id()));
+        let ws = TaskWorkspace {
+            task_id: "test".to_string(),
+            root: root.clone(),
+            work_dir: None,
+            workspace_id: None,
+        };
+        assert_eq!(ws.dev_report_relative(2), "report/REPORT-2.md");
+        assert!(ws.dev_report_path(2).ends_with("report/REPORT-2.md"));
+        assert!(ws.dev_report_display(2).ends_with("REPORT-2.md"));
+    }
+
+    #[test]
+    fn latest_dev_report_prefers_numbered_and_falls_back_to_legacy() {
+        let root =
+            std::env::temp_dir().join(format!("ai-team-latest-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("report")).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "test".to_string(),
+            root: root.clone(),
+            work_dir: None,
+            workspace_id: None,
+        };
+        // 只有旧布局的单份报告时回退到它。
+        std::fs::write(root.join("report/REPORT.md"), "legacy").unwrap();
+        assert_eq!(ws.latest_dev_report(), ws.dev_report());
+        // 有编号报告时取编号最大的那份。
+        std::fs::write(root.join("report/REPORT-2.md"), "two").unwrap();
+        std::fs::write(root.join("report/REPORT-5.md"), "five").unwrap();
+        assert_eq!(ws.latest_dev_report(), ws.dev_report_path(5));
+        // 运行说明优先取第一份；没有第一份时回退最新一份。
+        assert_eq!(ws.dev_report_with_run_guide(), ws.dev_report_path(5));
+        std::fs::write(root.join("report/REPORT-1.md"), "one").unwrap();
+        assert_eq!(ws.dev_report_with_run_guide(), ws.dev_report_path(1));
         let _ = std::fs::remove_dir_all(&root);
     }
 

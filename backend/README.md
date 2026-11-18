@@ -6,8 +6,9 @@ PM 判断自己做还是交给开发，框架负责启动进程、校验文件�
 ## 1. 三个铁律
 
 1. **agent 之间不直接通讯**，一切经框架中转。
-2. **文件才是事实**：文档、`REPORT.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，
-   模型说“我做完了”不算。
+2. **文件才是事实**：文档、`REPORT-<n>.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，
+   模型说“我做完了”不算。每轮开发（实现与打回修复）各写一份新的 `REPORT-<n>.md`，
+   框架只认本轮那份；旧报告不会充数，不写就判本轮未完成。
 3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy）是两个独立维度，
    四种组合都支持。pi 用固定 `--session-id`；codebuddy 首次抓 ID，之后 `--resume`。
 
@@ -160,7 +161,7 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ├── assign/ASSIGN.md          本次任务书（PM 写，开发只按它干活）；旧的归档为 ASSIGN-00N.md
 ├── input/REQUIREMENT.md      框架从聊天汇总（背景与追溯）
 ├── docs/                     REQUIREMENT / ACCEPTANCE / HANDOFF / CHANGELOG / archive
-├── report/                   REPORT / REVIEW-<n> / DELIVERY
+├── report/                   REPORT-<n>（每轮开发一份）/ REVIEW-<n> / DELIVERY
 ├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、scheduler.log
 ├── chat.jsonl                user / pm / event / report
 ├── control.token

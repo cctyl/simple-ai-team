@@ -383,12 +383,92 @@ const artifacts = computed(() => {
     { label: 'REQUIREMENT.md', path: a?.requirementDoc ?? null, note: '需求说明' },
     { label: 'ACCEPTANCE.md', path: a?.acceptanceDoc ?? null, note: '验收标准' },
     { label: 'HANDOFF.md', path: a?.handoffDoc ?? null, note: '交接说明' },
-    { label: 'REPORT.md', path: a?.devReport ?? null, note: '开发报告' },
     { label: 'DELIVERY.md', path: a?.delivery ?? null, note: '交付摘要' },
   ]
 })
 
-const reviews = computed(() => props.task?.artifacts.reviews ?? [])
+/** 开发报告与复审报告混排的一项：同一轮里开发报告在前、复审报告在后。 */
+type ReportItem = {
+  key: string
+  label: string
+  path: string
+  round: number
+  kind: 'report' | 'review'
+}
+
+function fileNameOf(path: string): string {
+  return path.replace(/\\/g, '/').split('/').pop() ?? path
+}
+
+const reportItems = computed<ReportItem[]>(() => {
+  const items: ReportItem[] = []
+  // 每轮一份 REPORT-<n>.md，产物列表里能筛出全部历史轮次。
+  for (const entry of props.files) {
+    const matched = /^report\/REPORT-(\d+)\.md$/.exec(entry.path)
+    if (!matched) continue
+    items.push({
+      key: entry.path,
+      label: fileNameOf(entry.path),
+      path: entry.path,
+      round: Number(matched[1]),
+      kind: 'report',
+    })
+  }
+  // 旧会话只有单份 REPORT.md，不上产物列表，用台账里的路径兜底。
+  const legacy = props.task?.artifacts.devReport ?? null
+  if (legacy && !items.some((item) => fileNameOf(item.path) === fileNameOf(legacy))) {
+    items.push({
+      key: legacy,
+      label: fileNameOf(legacy),
+      path: legacy,
+      round: Number.POSITIVE_INFINITY,
+      kind: 'report',
+    })
+  }
+  const reviews = props.task?.artifacts.reviews ?? []
+  const seenReviews = new Set<string>()
+  reviews.forEach((path, index) => {
+    // 同一份检查报告可能被覆盖后重复登记（编号重置时会出现），只留一条。
+    if (seenReviews.has(path)) return
+    seenReviews.add(path)
+    const name = fileNameOf(path)
+    const matched = /^REVIEW-(\d+)\.md$/.exec(name)
+    items.push({
+      key: path,
+      label: name,
+      path,
+      // 没有编号的旧报告按数组顺序兜底，越靠后越新。
+      round: matched ? Number(matched[1]) : index + 1,
+      kind: 'review',
+    })
+  })
+  // 编号大的在前；同一轮里开发报告（0）排在复审报告（1）前面。
+  return items.sort((a, b) => b.round - a.round || (a.kind === b.kind ? 0 : a.kind === 'report' ? -1 : 1))
+})
+
+/** 默认只露最新的一份开发报告和一份复审报告，其余折叠。 */
+const showAllReports = ref(false)
+const latestReportKey = computed(
+  () => reportItems.value.find((item) => item.kind === 'report')?.key,
+)
+const latestReviewKey = computed(
+  () => reportItems.value.find((item) => item.kind === 'review')?.key,
+)
+const visibleReports = computed(() => {
+  if (showAllReports.value) return reportItems.value
+  return reportItems.value.filter(
+    (item) => item.key === latestReportKey.value || item.key === latestReviewKey.value,
+  )
+})
+const foldedReportCount = computed(() => reportItems.value.length - visibleReports.value.length)
+
+// 换会话时收起：新会话的历史轮次不该沿用上一个会话的展开状态。
+watch(
+  () => props.task?.id,
+  () => {
+    showAllReports.value = false
+  },
+)
 
 /**
  * 台账里存的是绝对路径，但「项目」作用域的预览接口只认项目内的相对路径，
@@ -651,18 +731,31 @@ const agents = computed<AgentRow[]>(() => {
               <span>{{ item.note }}</span>
             </button>
           </div>
-          <div v-if="reviews.length" class="gate-group">
+          <!-- 开发报告与复审报告：按轮次从新到旧混排，默认只露最新两条 -->
+          <div v-if="reportItems.length" class="gate-group">
+            <p class="gate-group-title">
+              开发与复审报告
+              <span class="mono">最新在上</span>
+            </p>
             <button
-              v-for="(review, index) in reviews"
-              :key="review"
+              v-for="item in visibleReports"
+              :key="item.key"
               type="button"
               class="gate ok clickable"
-              :title="review"
-              @click="emit('openFile', review)"
+              :title="item.path"
+              @click="emit('openFile', item.path)"
             >
               <span class="gate-mark">✓</span>
-              REVIEW-{{ index + 1 }}
-              <span>复审报告</span>
+              {{ item.label }}
+              <span>{{ item.kind === 'report' ? '开发报告' : '复审报告' }}</span>
+            </button>
+            <button
+              v-if="reportItems.length > 2"
+              type="button"
+              class="link-btn gate-more"
+              @click="showAllReports = !showAllReports"
+            >
+              {{ showAllReports ? '收起历史报告' : `展开历史报告（${foldedReportCount}）` }}
             </button>
           </div>
         </div>

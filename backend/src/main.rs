@@ -178,7 +178,7 @@ fn show_task(
         ("需求文档", ws.requirement_doc()),
         ("验收标准", ws.acceptance_doc()),
         ("交接说明", ws.handoff_doc()),
-        ("开发报告", ws.dev_report()),
+        ("开发报告", ws.latest_dev_report()),
         ("交付摘要", ws.delivery_path()),
     ];
     for (name, path) in artifacts {

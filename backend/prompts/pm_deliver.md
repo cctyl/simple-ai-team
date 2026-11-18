@@ -14,7 +14,8 @@
 
 - 需求文档：`{{DOCS_DIR}}/REQUIREMENT.md`（不存在就跳过）
 - 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
-- 开发完成报告：`{{TASK_DIR}}/report/REPORT.md`
+- 本轮开发完成报告：`{{REPORT_FILE}}`
+- 运行说明所在报告：`{{FIRST_REPORT_FILE}}`（「如何运行」只写在第一份报告里）
 - 交付摘要：`{{TASK_DIR}}/report/DELIVERY.md`
 - 检查报告：{{REVIEW_LIST}}
 - 代码目录：`{{WORK_DIR}}`
@@ -22,7 +23,7 @@
 # 你要做的事
 
 1. 简要说明本次交付了什么（对应需求里的核心功能点，3~6 句）。
-2. 告诉用户怎么运行/验收：引用 REPORT.md 里的「如何运行」和 ACCEPTANCE.md 的关键 AC。
+2. 告诉用户怎么运行/验收：引用「运行说明所在报告」里的「如何运行」和 ACCEPTANCE.md 的关键 AC。
 3. 如果有「需人工验收」的项或已知问题，提醒用户。
 4. 结尾明确说一句「任务已完成」——检查已经通过，这是通知而非请求，不要说「等你验收」或「请确认」。
 

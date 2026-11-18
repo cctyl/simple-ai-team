@@ -1011,6 +1011,9 @@ impl Runner {
         self.reporter.stage("阶段 2/3：开发实现");
 
         let background = background_rule(&self.exec_base(), &self.state.control_token);
+        // 每次拉起开发都新开一份编号报告：开发不写，本轮就没有完成证据。
+        let report_round = self.ws.next_dev_report_round();
+        let report_file = self.ws.dev_report_display(report_round);
         let mut prompt = prompts::render(
             prompts::DEV_IMPLEMENT,
             &[
@@ -1018,13 +1021,13 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
+                ("REPORT_FILE", &report_file),
                 ("BACKGROUND_RULE", &background),
             ],
         );
         prompt.push_str(&format!(
-            "\n\n# 交付边界\n\n- 只改项目目录 `{}` 里的源码；\n- 不要动 `{}/docs` 和 `input/`；\n- 完成报告写到 `{}/report/REPORT.md`。\n",
+            "\n\n# 交付边界\n\n- 只改项目目录 `{}` 里的源码；\n- 不要动 `{}/docs` 和 `input/`；\n- 完成报告写到 `{report_file}`（本轮专属文件，不要写到别的报告里）。\n",
             self.ws.code_display(),
-            self.ws.display_root(),
             self.ws.display_root()
         ));
 
@@ -1066,27 +1069,28 @@ impl Runner {
             ))?;
             return Ok(false);
         }
-        if !crate::workspace::file_is_non_empty(&self.ws.dev_report(), 50) {
+        if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
             self.state.end_job();
             self.stop(format!(
-                "开发未产出 report/REPORT.md，无法判定完成；事件流：{}",
+                "开发未产出 {}，无法判定完成；事件流：{}",
+                self.ws.dev_report_relative(report_round),
                 result.stdout_log.display()
             ))?;
             return Ok(false);
         }
         if !protocol::has_marker(&result.final_text, "DEV: DONE") {
             self.reporter
-                .warn("开发未输出 `DEV: DONE` 标记（不阻断，以 REPORT.md 为准）");
+                .warn("开发未输出 `DEV: DONE` 标记（不阻断，以本轮报告文件为准）");
         }
 
-        let archived = self.archive_dev_report()?;
-        self.state.artifacts.dev_report = Some(archived.display().to_string());
+        let report_path = self.ws.dev_report_path(report_round);
+        self.state.artifacts.dev_report = Some(report_path.display().to_string());
         self.state.artifacts.code_dir = Some(self.ws.code_display());
         self.state.end_job();
         self.save()?;
         self.reporter.info(&format!(
             "开发完成报告已产出：{}",
-            self.ws.relative_display(&archived.display().to_string())
+            self.ws.dev_report_relative(report_round)
         ));
         Ok(true)
     }
@@ -1239,6 +1243,7 @@ impl Runner {
             .ensure_report_dir()
             .with_context(|| "创建报告目录失败")?;
         let review_path = self.ws.review_path(round);
+        let report_file = self.ws.latest_dev_report().display().to_string();
 
         let prompt = prompts::render(
             prompts::PM_REVIEW,
@@ -1249,6 +1254,7 @@ impl Runner {
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REVIEW_DIR", &self.ws.report_display()),
                 ("REVIEW_NO", &round.to_string()),
+                ("REPORT_FILE", &report_file),
             ],
         );
 
@@ -1412,6 +1418,16 @@ impl Runner {
             .stage(&format!("开发修复（第 {reject_no} 次打回）"));
 
         let background = background_rule(&self.exec_base(), &self.state.control_token);
+        // 修复轮也写新报告：只记本轮改了什么，上一份报告留作参考。
+        let report_round = self.ws.next_dev_report_round();
+        let report_file = self.ws.dev_report_display(report_round);
+        let prev_report = if report_round > 1 && self.ws.dev_report_path(report_round - 1).is_file()
+        {
+            self.ws.dev_report_path(report_round - 1)
+        } else {
+            self.ws.dev_report_with_run_guide()
+        };
+        let prev_report = self.ws.relative_display(&prev_report.display().to_string());
         let prompt = prompts::render(
             prompts::DEV_FIX,
             &[
@@ -1421,6 +1437,8 @@ impl Runner {
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
+                ("REPORT_FILE", &report_file),
+                ("PREV_REPORT_FILE", &prev_report),
                 ("BACKGROUND_RULE", &background),
             ],
         );
@@ -1456,23 +1474,24 @@ impl Runner {
             ))?;
             return Ok(false);
         }
-        if !crate::workspace::file_is_non_empty(&self.ws.dev_report(), 50) {
+        if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
             self.state.end_job();
             self.stop(format!(
-                "开发修复后未更新 report/REPORT.md；事件流：{}",
+                "开发修复后未产出 {}，无法判定修复完成；事件流：{}",
+                self.ws.dev_report_relative(report_round),
                 fix_result.stdout_log.display()
             ))?;
             return Ok(false);
         }
 
-        let archived = self.archive_dev_report()?;
-        self.state.artifacts.dev_report = Some(archived.display().to_string());
+        self.state.artifacts.dev_report =
+            Some(self.ws.dev_report_path(report_round).display().to_string());
         self.state.end_job();
         self.save()?;
         self.reporter.info(&format!(
-            "开发修复完成，用时 {:.0} 秒；更新报告 {}；重新提交检查",
+            "开发修复完成，用时 {:.0} 秒；报告 {}；重新提交检查",
             fix_result.duration.as_secs_f64(),
-            self.ws.relative_display(&archived.display().to_string())
+            self.ws.dev_report_relative(report_round)
         ));
         Ok(true)
     }
@@ -1519,7 +1538,11 @@ impl Runner {
         let delivered_at = timestamp();
         let dev_report = self
             .ws
-            .relative_display(&self.ws.dev_report_archive_path().display().to_string());
+            .relative_display(&self.ws.latest_dev_report().display().to_string());
+        // 增量报告只有第一份写「如何运行」，验收步骤要指向它。
+        let run_guide = self
+            .ws
+            .relative_display(&self.ws.dev_report_with_run_guide().display().to_string());
         let delivery_rel = self.ws.report_relative() + "/DELIVERY.md";
         // 产物清单：三份文档与原型产物都是「存在才列」，避免交付摘要指向根本没
         // 产出的文件。字符串字面量里的续行会吃掉前导空白，条目必须自带顶格格式。
@@ -1585,7 +1608,7 @@ impl Runner {
              - 时间线：`logs/timeline.md`\n\n\
              ## 如何验收\n\n\
 {acceptance_step}\
-             2. 在 `{code_dir}` 按 `{dev_report}` 的「如何运行」启动，实际点一遍。\n\n\
+             2. 在 `{code_dir}` 按 `{run_guide}` 的「如何运行」启动，实际点一遍。\n\n\
              ## 代码文件示例\n\n{}\n",
             self.state.title,
             self.state.task_id,
@@ -1673,6 +1696,8 @@ impl Runner {
                 .collect::<Vec<_>>()
                 .join("、")
         };
+        let report_file = self.ws.latest_dev_report().display().to_string();
+        let first_report = self.ws.dev_report_with_run_guide().display().to_string();
         let prompt = prompts::render(
             prompts::PM_DELIVER,
             &[
@@ -1680,6 +1705,8 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("REVIEW_LIST", &review_list),
+                ("REPORT_FILE", &report_file),
+                ("FIRST_REPORT_FILE", &first_report),
             ],
         );
         self.state.begin_job("deliver", "pm");
@@ -1705,28 +1732,6 @@ impl Runner {
             self.append_chat(ChatMessage::new("pm", reply));
         }
         Ok(())
-    }
-
-    /// 把开发报告复制到当前报告目录；返工时覆盖同一份。
-    fn archive_dev_report(&self) -> Result<std::path::PathBuf> {
-        self.ws
-            .ensure_report_dir()
-            .with_context(|| "创建报告目录失败")?;
-        let source = self.ws.dev_report();
-        if !crate::workspace::file_is_non_empty(&source, 50) {
-            bail!("开发报告为空，无法归档：{}", source.display());
-        }
-        let target = self.ws.dev_report_archive_path();
-        if source != target {
-            std::fs::copy(&source, &target).with_context(|| {
-                format!(
-                    "归档开发报告失败：{} -> {}",
-                    source.display(),
-                    target.display()
-                )
-            })?;
-        }
-        Ok(target)
     }
 }
 
