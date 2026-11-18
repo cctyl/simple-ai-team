@@ -290,7 +290,7 @@ onUnmounted(() => {
   if (procTimer) window.clearInterval(procTimer)
 })
 
-/* ---- 遥测卡片：托管进程（本会话交给框架跑的长跑进程） ---- */
+/* ---- 遥测卡片：托管进程（本工作区交给框架跑的长跑进程，同工作区共享） ---- */
 
 const processes = ref<ProcessInfo[]>([])
 const procsLoading = ref(false)
@@ -543,18 +543,18 @@ const agents = computed<AgentRow[]>(() => {
           </div>
         </div>
 
-        <!-- 托管进程：本会话交给框架跑的长跑进程（dev server / 预览 / 数据库） -->
+        <!-- 托管进程：本工作区交给框架跑的长跑进程（dev server / 预览 / 数据库） -->
         <div class="tele-card">
           <p class="tele-title">
             托管进程
             <span class="tele-sub">
-              {{ procsLoading && !processRows.length ? '读取中…' : '框架托管' }}
+              {{ procsLoading && !processRows.length ? '读取中…' : '本工作区共享' }}
             </span>
             <button
               type="button"
               class="proc-refresh"
               :disabled="procsLoading"
-              title="重新读取本会话的托管进程"
+              title="重新读取本工作区的托管进程"
               @click="loadProcesses"
             >
               刷新
@@ -562,7 +562,7 @@ const agents = computed<AgentRow[]>(() => {
           </p>
           <p v-if="procsError" class="proc-error">{{ procsError }}</p>
           <p v-if="!processRows.length" class="empty proc-empty">
-            本会话没有交给框架托管的长跑进程。需要常驻的服务由 AI 通过托管接口启动，起来后在这里可见。
+            本工作区没有正在运行的托管进程。需要常驻的服务由 AI 通过托管接口启动，起来后同一工作区的每个会话都能看到。
           </p>
           <div
             v-for="proc in processRows"

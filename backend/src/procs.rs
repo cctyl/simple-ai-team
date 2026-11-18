@@ -9,8 +9,9 @@
 //! - 由框架直接 spawn，Windows 上带 `CREATE_NO_WINDOW`，不在 agent 的树里；
 //! - stdout / stderr 追加写入 `<项目>/.ai-team/runtime/<name>.log`，不占用任何管道；
 //! - PID、命令行、退出码落 `<项目>/.ai-team/runtime/processes.json`——**台账按项目共享**，
-//!   同一项目的任何会话都能查、能停；记录里额外带一条 `taskId`（谁拉的），
-//!   只给网页遥测面板按会话筛选用，agent 侧看到的仍是项目全量；
+//!   同一项目的任何会话都能查、能停，网页遥测面板看到的也是整个工作区
+//!   （只滤掉已退出的）；记录里额外带一条 `taskId`（谁拉的），只在删会话时
+//!   用来认领自己拉起的那些进程，不参与展示筛选；
 //! - 启动前清掉框架自身的 `PORT`，不让项目进程被框架的端口带偏。
 //!
 //! 注意：**不要**在 `cmd /C` 外面套 `DETACHED_PROCESS`。实测（Windows 11）
@@ -47,7 +48,7 @@ pub struct ProcessRecord {
     /// 真实端口以进程日志为准。没有就是 `None`。
     #[serde(default)]
     pub port: Option<u16>,
-    /// 拉起这个进程的会话 ID。旧台账没有该字段，界面按会话过滤时就看不见它。
+    /// 拉起这个进程的会话 ID。旧台账没有该字段；删会话时按它认领要清理的进程。
     #[serde(default)]
     pub task_id: Option<String>,
 }
@@ -115,7 +116,7 @@ fn save(ws: &TaskWorkspace, registry: &Registry) -> Result<()> {
 
 /// 拉起一个后台进程。`name` 为空时从命令里猜一个；`cwd` 为空时用项目代码目录。
 ///
-/// `task_id` 记下是哪个会话拉的（界面按会话展示用）；`port` 只是给界面看的
+/// `task_id` 记下是哪个会话拉的（删会话时用它认领要停的进程）；`port` 只是给界面看的
 /// 预期端口，不参与启动。两者都可缺省。
 pub fn start(
     ws: &TaskWorkspace,
@@ -299,35 +300,49 @@ pub fn list(ws: &TaskWorkspace) -> Result<Vec<ProcessView>> {
         .collect())
 }
 
-/// 只看某个会话拉起的进程（界面遥测面板用）。旧台账没有 `task_id` 的记录不出现。
-pub fn list_for_task(ws: &TaskWorkspace, task_id: &str) -> Result<Vec<ProcessView>> {
-    let target = task_id.trim();
-    if target.is_empty() {
-        return Ok(Vec::new());
-    }
+/// 界面遥测面板的列表：整个工作区里还在跑的进程，不区分是谁拉起的。
+///
+/// 只返回还活着的：已退出的记录留在台账里给 agent 判断崩溃原因，但对面板用户来说
+/// 既不能点也不能停，堆在卡片上只会把正在跑的服务挤出视野。
+pub fn list_running(ws: &TaskWorkspace) -> Result<Vec<ProcessView>> {
     let mut views = list(ws)?;
-    views.retain(|view| view.record.task_id.as_deref() == Some(target));
+    views.retain(|view| view.running);
     Ok(views)
 }
 
-/// 只停当前会话名下的进程（界面按钮用）：先校验归属，再走 `stop`。
-pub fn stop_for_task(ws: &TaskWorkspace, task_id: &str, name: &str) -> Result<Vec<String>> {
-    let target_task = task_id.trim();
+/// 界面停止键：同一工作区里谁都能停，只拒绝空名字（那等于停掉整个工作区的进程）。
+pub fn stop_from_panel(ws: &TaskWorkspace, name: &str) -> Result<Vec<String>> {
     let target_name = name.trim();
-    if target_task.is_empty() {
-        bail!("会话 ID 不能为空");
-    }
     if target_name.is_empty() {
         bail!("name 不能为空：请指明要停哪个进程");
     }
-    let owned = load(ws)?
+    stop(ws, target_name)
+}
+
+/// 停掉某个会话拉起的全部进程（删会话时用）。
+///
+/// 台账按工作区共享，所以这里**不能**用 `stop(ws, "")`——那会把同工作区其它会话
+/// 正在用的服务一起杀掉。只按 `task_id` 认领自己拉起的那些。
+pub fn stop_for_owner(ws: &TaskWorkspace, task_id: &str) -> Result<Vec<String>> {
+    let owner = task_id.trim();
+    if owner.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 先只读地收集名字：`stop` 自己会拿 REGISTRY_LOCK，持锁再调会死锁。
+    let names: Vec<String> = load(ws)?
         .processes
         .iter()
-        .any(|record| record.name == target_name && record.task_id.as_deref() == Some(target_task));
-    if !owned {
-        bail!("当前会话下没有名为 `{target_name}` 的后台进程");
+        .filter(|record| record.task_id.as_deref() == Some(owner))
+        .filter(|record| record.stopped_at.is_none() && process_alive(record.pid))
+        .map(|record| record.name.clone())
+        .collect();
+    let mut stopped = Vec::new();
+    for name in names {
+        if let Ok(hit) = stop(ws, &name) {
+            stopped.extend(hit);
+        }
     }
-    stop(ws, target_name)
+    Ok(stopped)
 }
 
 fn alive_seconds(started_at: &str) -> u64 {
@@ -545,22 +560,94 @@ mod tests {
                 .any(|p| p.record.name == "sleeper" && p.running)
         );
 
-        // 按会话过滤：别的会话看不到，本会话的停止接口也不许停别人的进程。
+        // 进程属于工作区不属于会话：A 会话拉的进程，切到 B 会话的界面也要看得到，
+        // 列表不带任何会话参数，拿到的就是整个工作区。
         assert!(
-            list_for_task(&ws, "task-a")
+            list_running(&ws)
                 .unwrap()
                 .iter()
-                .any(|p| p.record.name == "sleeper")
+                .any(|p| p.record.name == "sleeper"),
+            "同一工作区的另一个会话必须能看到这些进程"
         );
-        assert!(list_for_task(&ws, "task-b").unwrap().is_empty());
-        assert!(stop_for_task(&ws, "task-b", "sleeper").is_err());
-        assert!(stop_for_task(&ws, "task-a", "").is_err());
+        // 同一工作区里谁都能停；空名字等于停掉整个工作区的进程，面板不给这个口子。
+        assert!(stop_from_panel(&ws, "").is_err());
 
-        let stopped = stop_for_task(&ws, "task-a", "sleeper").unwrap();
+        let stopped = stop_from_panel(&ws, "sleeper").unwrap();
         assert_eq!(stopped, vec!["sleeper".to_string()]);
         std::thread::sleep(std::time::Duration::from_millis(800));
         assert!(!process_alive(record.pid), "停止后进程不应还活着");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 面板只关心活着的东西：已经退出的记录不该占着卡片，但 agent 侧台账仍要看得到。
+    #[test]
+    fn exited_process_hidden_from_panel_list() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-procs-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, None).unwrap();
+
+        let record = start(&ws, "echo done", "oneshot", "", Some("task-a"), None).unwrap();
+        assert!(record.pid > 0);
+
+        let mut exited = false;
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if list(&ws)
+                .unwrap()
+                .iter()
+                .any(|p| p.record.name == "oneshot" && p.record.exit_code.is_some())
+            {
+                exited = true;
+                break;
+            }
+        }
+        assert!(exited, "进程应当已经退出并记下退出码");
+
+        assert!(
+            !list_running(&ws)
+                .unwrap()
+                .iter()
+                .any(|p| p.record.name == "oneshot"),
+            "已退出的进程不该出现在面板列表里"
+        );
+        assert!(
+            list(&ws)
+                .unwrap()
+                .iter()
+                .any(|p| p.record.name == "oneshot"),
+            "agent 侧台账仍要保留退出记录，用来判断是崩了还是没输出"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 台账按工作区共享后，删一个会话不能连带杀掉别的会话正在用的服务。
+    #[test]
+    fn deleting_session_does_not_kill_other_sessions_processes() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-procs-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, None, None).unwrap();
+
+        let mine = start(&ws, LONG_RUNNING, "sleeper-a", "", Some("task-a"), None).unwrap();
+        let other = start(&ws, LONG_RUNNING, "sleeper-b", "", Some("task-b"), None).unwrap();
+
+        // 删会话时执行的清理动作：只认自己拉起的那些。
+        let stopped = stop_for_owner(&ws, "task-a").unwrap();
+        assert_eq!(stopped, vec!["sleeper-a".to_string()]);
+
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(!process_alive(mine.pid), "本会话拉起的进程要停掉");
+        assert!(
+            process_alive(other.pid),
+            "同工作区其它会话正在用的进程不能被连带杀掉"
+        );
+
+        let _ = stop(&ws, "");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -610,7 +697,7 @@ mod tests {
         assert!(process_name("", "&&&").is_err());
     }
 
-    /// 旧版台账没有 `port` / `taskId`：必须能读，且按会话过滤时看不见。
+    /// 旧版台账没有 `port` / `taskId`：必须能读；进程早就不在了，面板上自然也不显示。
     #[test]
     fn legacy_registry_without_new_fields_still_loads() {
         let base =
@@ -628,8 +715,8 @@ mod tests {
         assert_eq!(registry.processes.len(), 1);
         assert_eq!(registry.processes[0].port, None);
         assert_eq!(registry.processes[0].task_id, None);
-        assert!(list_for_task(&ws, "task-a").unwrap().is_empty());
-        assert!(stop_for_task(&ws, "task-a", "old").is_err());
+        assert!(list_running(&ws).unwrap().is_empty());
+        assert!(stop_from_panel(&ws, "old").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

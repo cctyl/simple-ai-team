@@ -117,8 +117,8 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 
 | 方法 | 路径 | 行为 |
 |---|---|---|
-| GET | `/api/tasks/{id}/processes` | 只列**本会话**拉起的托管进程（按记录里的 `taskId` 过滤），带 `running`/`exitCode`/`aliveSeconds`/`port`/`cwd` |
-| POST | `/api/tasks/{id}/processes/stop` | body `{"name":"..."}`，只允许停本会话名下的进程，越权 400 |
+| GET | `/api/tasks/{id}/processes` | 列**本工作区**正在运行的托管进程（路径里的任务 ID 只用来定位工作区），带 `running`/`exitCode`/`aliveSeconds`/`port`/`cwd`；已退出的记录不返回 |
+| POST | `/api/tasks/{id}/processes/stop` | body `{"name":"..."}`，停本工作区的同名进程；进程属于工作区，同工作区任何会话都能停，`name` 为空 400 |
 | POST | `/api/tasks/{id}/open-dir` | body `{"path":"..."}`，用资源管理器打开项目目录内的某个**已存在目录**；越界、非目录一律 400 |
 
 打开目录只做展示用途，路径 `canonicalize` 之后必须 `starts_with(项目目录)`，不会变成任意路径的

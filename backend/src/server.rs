@@ -1258,8 +1258,9 @@ async fn delete_task(
 
     state.set_hidden(true);
     state.save(&ws.state_path()).map_err(ApiError::internal)?;
-    // 会话删掉后没人再管这些托管进程，顺手停掉，避免残留监听端口。
-    let _ = crate::procs::stop(&ws, "");
+    // 会话删掉后没人再管它拉起的进程，顺手停掉避免残留监听端口；
+    // 但台账是工作区共享的，只能认领本会话拉起的那些，别误杀别的会话在用的服务。
+    let _ = crate::procs::stop_for_owner(&ws, &id);
     // 草稿离开列表就没意义了，顺手删行，避免孤儿数据越攒越多。
     let _ = app.store.clear_draft(&id);
     let _ = chat::append(
@@ -2985,33 +2986,37 @@ async fn control_exec_stop(
     ))
 }
 
-/// 停止按钮的请求体：`name` 必填，只能停本会话拉起的进程。
+/// 停止按钮的请求体：`name` 必填。
 #[derive(Debug, Deserialize)]
 struct StopTaskProcess {
     name: String,
 }
 
-/// `GET /api/tasks/{id}/processes`：遥测面板用——只看本会话拉起的长跑进程。
+/// `GET /api/tasks/{id}/processes`：遥测面板用——本工作区里正在跑的长跑进程。
 ///
-/// 与 `/control/exec` 的区别：不校验会话令牌（网页拿不到令牌），按 `taskId`
-/// 过滤；agent 侧那份列表仍按项目全量返回，两者互不影响。
+/// 进程属于工作区不属于会话：路径里的任务 ID 只是用来定位工作区（台账在
+/// `<项目>/.ai-team/runtime/processes.json`），返回的是整个工作区运行中的那一份，
+/// 所以在 A 会话起的服务，切到同工作区的 B 会话照样看得见。
+/// 已退出的记录不返回；agent 侧的 `GET /control/exec` 仍能看到全量。
 async fn list_task_processes(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = open_ws(&app, &id)?;
-    let processes = crate::procs::list_for_task(&ws, &id).map_err(ApiError::internal)?;
+    let processes = crate::procs::list_running(&ws).map_err(ApiError::internal)?;
     Ok(Json(json!({ "processes": processes })))
 }
 
-/// `POST /api/tasks/{id}/processes/stop`：遥测面板上的停止键（只停本会话的进程）。
+/// `POST /api/tasks/{id}/processes/stop`：遥测面板上的停止键。
+///
+/// 进程本来就是这个工作区的，所以工作区里任何会话都能停，不校验是谁拉起的。
 async fn stop_task_process(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<StopTaskProcess>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
-    let stopped = crate::procs::stop_for_task(&ws, &id, &req.name)
+    let stopped = crate::procs::stop_from_panel(&ws, &req.name)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     if !stopped.is_empty() {
         let _ = chat::append(
@@ -3362,7 +3367,7 @@ pub async fn serve(
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/file/raw", get(read_task_asset))
         .route("/tasks/{id}/open", post(open_task_dir))
-        // 遥测面板：本会话拉起的托管进程（查看 / 停止 / 打开工作目录）。
+        // 遥测面板：本工作区的托管进程（查看 / 停止 / 打开工作目录）。
         .route("/tasks/{id}/processes", get(list_task_processes))
         .route("/tasks/{id}/processes/stop", post(stop_task_process))
         .route("/tasks/{id}/open-dir", post(open_task_path))
