@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[command(
     name = "ai-team",
     version,
-    about = "AI 团队调度器：PM(Pi) 与开发(CodeBuddy) 的聊天式协作",
+    about = "AI 团队调度器：PM 与开发的聊天式协作（CLI 可选 pi / codebuddy / opencode）",
     long_about = "ai-team serve 启动 Web 界面：在浏览器里打开目录、和 PM 聊天，\n\
                   PM 判断需要写代码时直接派给开发，检查通过即交付。\n\
                   会话数据落在目标项目的 .ai-team/ 下，代码直接写在该项目目录里。"

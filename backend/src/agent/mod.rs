@@ -3,6 +3,7 @@
 pub mod codebuddy;
 pub mod command;
 pub mod compact;
+pub mod opencode;
 pub mod pi;
 pub mod rpc;
 
@@ -43,16 +44,17 @@ impl AgentKind {
     }
 }
 
-/// 会话续接方式。两个 CLI 共用：
-/// - pi 通过 `--session-id <id>` 建立/续聊同一个会话；
-/// - codebuddy 首次新会话、从事件流抓 session_id，后续 `--resume`，兜底 `--continue`。
+/// 会话续接方式。三个 CLI 共用：
+/// - pi 通过 `--session-id <id>` 建立/续聊同一个会话（ID 可预生成）；
+/// - codebuddy 首次新会话、从事件流抓 session_id，后续 `--resume`，兜底 `--continue`；
+/// - opencode 同 codebuddy：`--session <ses_…>` 只能续已存在的会话，ID 从事件流抓。
 #[derive(Debug, Clone, Copy)]
 pub enum Session<'a> {
     /// 首次实现/首轮对话：开一个新会话
     New,
     /// 在指定会话上续聊
     Resume(&'a str),
-    /// 拿不到会话 ID 时的兜底：继续最近一次会话（仅 codebuddy 支持；pi 退化为新会话）
+    /// 拿不到会话 ID 时的兜底：继续最近一次会话（codebuddy / opencode 支持；pi 退化为新会话）
     ContinueLatest,
 }
 
@@ -453,6 +455,7 @@ async fn parse_stdout(
                 let actions = match cli {
                     CliKind::Pi => pi::parse_event(&value, &mut acc),
                     CliKind::Codebuddy => codebuddy::parse_event(&value, &mut acc),
+                    CliKind::Opencode => opencode::parse_event(&value, &mut acc),
                 };
                 for action in actions {
                     if tx.send(AgentEvent::Action(action)).await.is_err() {

@@ -9,8 +9,9 @@ PM 判断自己做还是交给开发，框架负责启动进程、校验文件�
 2. **文件才是事实**：文档、`REPORT-<n>.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，
    模型说“我做完了”不算。每轮开发（实现与打回修复）各写一份新的 `REPORT-<n>.md`，
    框架只认本轮那份；旧报告不会充数，不写就判本轮未完成。
-3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy）是两个独立维度，
-   四种组合都支持。pi 用固定 `--session-id`；codebuddy 首次抓 ID，之后 `--resume`。
+3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy / opencode）是两个独立维度，
+   六种组合都支持。pi 用固定 `--session-id`；codebuddy 首次抓 ID 后 `--resume`；
+   opencode 首次抓 ID 后 `--session`。
 
 ```
 你 ──聊天──> 框架 ai-team ──spawn──> PM（pi）：写文档、判断派发、检查
@@ -25,9 +26,12 @@ PM 判断自己做还是交给开发，框架负责启动进程、校验文件�
 | 依赖 | 说明 |
 |---|---|
 | Rust | 1.85+（edition 2024） |
-| Node.js | 18.20+（两个 CLI 都靠它跑） |
+| Node.js | 18.20+（pi / codebuddy 靠它跑，opencode 有独立二进制） |
 | `pi` | PM CLI，`pi --version` 能输出版本 |
 | `codebuddy` | 开发 CLI，`codebuddy --version` 能输出版本 |
+| `opencode` | 可选的第三家 CLI，`opencode --version` 能输出版本 |
+
+三个 CLI 装哪个用哪个：`cargo run -- doctor` 只检查当前配置里实际用到的那些。
 
 ## 3. 启动
 
@@ -189,6 +193,30 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 网页「⚙ 设置」读写 `/api/config`；保存不改写 `config.json`。设置里的是**默认值**：
 新建会话时写进 `state.json` 的 `pmCli`/`devCli`（模型同理，但只有会话里显式改过才落
 `pmModel`/`devModel`），之后在聊天输入框右侧改的是**该会话自己**的配置。
+
+### 三种 CLI 的差异
+
+| | pi | codebuddy | opencode |
+|---|---|---|---|
+| 无头入口 | `pi --mode json` | `codebuddy -p --output-format stream-json` | `opencode run --format json --auto` |
+| 会话续接 | `--session-id <id>`，有则开、无则建 | 首轮新建，抓 `session_id` 后 `--resume` | 首轮新建，抓 `sessionID` 后 `--session <ses_…>` |
+| 列出模型 | `pi --list-models`（对齐表格） | `codebuddy --help` 里的 `Currently supported:` | `opencode models`（一行一个 `provider/model`） |
+| 压缩会话 | `--mode rpc` 发 `{"type":"compact"}` | 无头模式发 `/compact` | `POST /api/session/{id}/compact` 后轮询结果 |
+
+opencode 适配的几条硬约束，改动这块代码前先看一眼：
+
+- `--session` 只接受已存在、且以 `ses` 开头的 ID，所以它和 codebuddy 一样是「首轮抓 ID」，
+  不能像 pi 那样预生成 `<任务ID>-pm`。会话 ID 从事件流顶层 `sessionID` 抓取并回写 `state.json`。
+- 失败信息只在事件流里：模型、额度、鉴权出错时事件是 `{"type":"error",...}`，
+  而进程仍以 0 退出。失败判定必须读事件流，不能只看退出码。
+- `--auto` 是必需参数：无头模式无法向人询问权限，不加它工具调用会被直接拒绝。
+- 压缩没有命令行入口（`run` 里发 `/compact` 只会被当成用户原话交给模型），只能调后台
+  服务接口，因此依赖 OpenCode 的常驻后台服务（默认行为，不需要 `--standalone`）。
+  压缩请求只是「受理」，返回一条 `type=compaction` 的消息，结果要按消息 ID 轮询
+  `GET /api/session/{id}/message/{id}` 才能确认，失败原因也挂在这条消息上。
+- 压缩接口没有「自定义指令」入参：压缩时填的指令对 opencode 会被忽略并记一行提示。
+- OpenCode 自带的 `question` 工具在无头模式下会被自动取消，问题只能写在聊天回复里，
+  和提示词里的约定一致。
 
 ## 8. 端口
 

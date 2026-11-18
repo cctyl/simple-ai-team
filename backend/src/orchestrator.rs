@@ -356,9 +356,12 @@ impl Runner {
 
     fn pm_plan(&self, cli: CliKind) -> Result<AgentCommandPlan> {
         let cfg = self.agent_cfg(Role::Pm);
+        // pi 的 `--session-id` 有则开、无则建，ID 可以预生成；另外两家只能续真实存在的
+        // 会话（codebuddy 的 `--resume`、opencode 的 `--session` 都要求 ID 已存在），
+        // 首次必须先 New，等事件流把会话 ID 带回来。
         let session = match cli {
             CliKind::Pi => Session::Resume(self.state.pm_session_id.as_str()),
-            CliKind::Codebuddy => {
+            CliKind::Codebuddy | CliKind::Opencode => {
                 if self.state.pm_session_established() {
                     Session::Resume(self.state.pm_session_id.as_str())
                 } else {
@@ -369,6 +372,7 @@ impl Runner {
         match cli {
             CliKind::Pi => agent::pi::plan(&cfg, &session),
             CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
+            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
         }
     }
 
@@ -393,7 +397,8 @@ impl Runner {
                 .timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES),
         };
         let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
-        if cli == CliKind::Codebuddy {
+        // codebuddy / opencode 的会话 ID 由 CLI 生成，只能从这里回写；pi 是自己预生成的。
+        if matches!(cli, CliKind::Codebuddy | CliKind::Opencode) {
             if let Some(id) = result.session_id.clone() {
                 if self.state.pm_session_id != id {
                     self.state.pm_session_id = id.clone();
@@ -410,6 +415,7 @@ impl Runner {
         let cfg = self.agent_cfg(Role::Dev);
         match cli {
             CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
+            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
             CliKind::Pi => {
                 let id = match &session {
                     Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),

@@ -4,6 +4,8 @@
 //!   `--model` 接受 `provider/model` 格式的标识。
 //! - codebuddy：没有专门的列模型子命令，完整列表内嵌在 `--help` 的 `--model` 说明里，
 //!   形如 `Currently supported: (hy4-preview, hy3, ...)`，做字符串提取即可。
+//! - opencode：`opencode models`，一行一个 `provider/model`（`--model` 认这个格式），
+//!   没有上下文长度之类的附加列，只取 ID 与 provider。
 //!
 //! 结果带 10 分钟内存缓存（模型目录不常变）；`force=true` 时跳过缓存重新执行命令
 //! （设置面板的「刷新」按钮），解析失败不缓存，下次请求重试。
@@ -50,6 +52,7 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
     let args: Vec<String> = match cli {
         CliKind::Pi => vec!["--list-models".to_string()],
         CliKind::Codebuddy => vec!["--help".to_string()],
+        CliKind::Opencode => vec!["models".to_string()],
     };
     let mut cmd = command::build_command(&resolved, &args);
     cmd.stdin(std::process::Stdio::null())
@@ -75,6 +78,7 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
     let mut models = match cli {
         CliKind::Pi => parse_pi_models(&text),
         CliKind::Codebuddy => parse_codebuddy_models(&text),
+        CliKind::Opencode => parse_opencode_models(&text),
     };
     if models.is_empty() {
         bail!("{} 未解析到任何模型（CLI 输出格式可能已变化）", cli.label());
@@ -151,6 +155,32 @@ fn parse_codebuddy_models(text: &str) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// 解析 `opencode models`：一行一个 `provider/model`，空行与不带 `/` 的行跳过。
+fn parse_opencode_models(text: &str) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((provider, model)) = line.split_once('/') else {
+            continue;
+        };
+        let (provider, model) = (provider.trim(), model.trim());
+        if provider.is_empty() || model.is_empty() {
+            continue;
+        }
+        models.push(ModelInfo {
+            id: format!("{provider}/{model}"),
+            provider: Some(provider.to_string()),
+            context: None,
+            thinking: None,
+            images: None,
+        });
+    }
+    models
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,10 +225,35 @@ Currently supported: (hy4-preview, hy3, glm-5.3, glm-5.2, deepseek-v4.1-flash, c
         assert!(models[0].provider.is_none());
     }
 
+    /// `opencode models` 是纯文本清单：一行一个 `provider/model`，夹着空行。
+    #[test]
+    fn parses_opencode_model_lines() {
+        let text = "\
+\n\
+opencode/deepseek-v4.1-flash-free\n\
+\n\
+opencode/big-pickle\n\
+\n\
+anthropic/claude-sonnet-5-5\n";
+        let models = parse_opencode_models(text);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "opencode/deepseek-v4.1-flash-free",
+                "opencode/big-pickle",
+                "anthropic/claude-sonnet-5-5"
+            ]
+        );
+        assert_eq!(models[0].provider.as_deref(), Some("opencode"));
+    }
+
     #[test]
     fn parsers_return_empty_on_unrecognized_output() {
         assert!(parse_pi_models("total garbage").is_empty());
         assert!(parse_codebuddy_models("no marker here").is_empty());
         assert!(parse_codebuddy_models("Currently supported: ()").is_empty());
+        assert!(parse_opencode_models("no slash here").is_empty());
+        assert!(parse_opencode_models("/leading-slash").is_empty());
     }
 }

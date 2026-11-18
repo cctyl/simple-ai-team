@@ -1979,7 +1979,7 @@ async fn compact_task(
     let cli = agent_cfg.cli_kind(role.default_cli());
 
     // 会话必须真的存在。pi 的 `--session-id` 是「有则开、无则建」，对空会话压缩
-    // 会留下一个空会话文件；codebuddy 的占位 PM ID 拿去 `--resume` 只会报错。
+    // 会留下一个空会话文件；codebuddy / opencode 的占位 PM ID 拿去续聊只会报错。
     let session_id = if dev {
         state
             .dev_session_id
@@ -1987,7 +1987,9 @@ async fn compact_task(
             .filter(|session| !session.trim().is_empty())
     } else if !pm_has_conversation(&ws) {
         None
-    } else if cli == CliKind::Codebuddy && !state.pm_session_established() {
+    } else if matches!(cli, CliKind::Codebuddy | CliKind::Opencode)
+        && !state.pm_session_established()
+    {
         None
     } else {
         Some(state.pm_session_id.clone())

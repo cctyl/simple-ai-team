@@ -409,7 +409,7 @@ impl TaskState {
     /// PM 会话是否已真实建立。
     ///
     /// pi 固定 ID 模式下 `pm_session_id` 始终是 `<task-id>-pm`，`--session-id`
-    /// 既建立也续聊；codebuddy 模式下首次调用前是占位 ID，不能 `--resume`。
+    /// 既建立也续聊；codebuddy / opencode 模式下首次调用前是占位 ID，不能拿去续聊。
     pub fn pm_session_established(&self) -> bool {
         self.pm_session_id != format!("{}-pm", self.task_id)
     }

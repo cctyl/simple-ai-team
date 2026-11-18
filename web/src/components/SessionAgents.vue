@@ -30,7 +30,9 @@ const emit = defineEmits<{
 const CLIS: Array<{ value: CliKind; label: string }> = [
   { value: 'pi', label: 'Pi' },
   { value: 'codebuddy', label: 'CodeBuddy' },
+  { value: 'opencode', label: 'OpenCode' },
 ]
+const CLI_VALUES: CliKind[] = CLIS.map((item) => item.value)
 
 /** 与设置面板共用同一份模型列表缓存，避免重复执行 CLI 命令。 */
 const STORAGE_KEY = 'ai-team-model-lists'
@@ -47,8 +49,12 @@ const devCli = ref<CliKind>('codebuddy')
 const pmModel = ref('')
 const devModel = ref('')
 
-const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [] })
-const refreshing = reactive<Record<CliKind, boolean>>({ pi: false, codebuddy: false })
+const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [], opencode: [] })
+const refreshing = reactive<Record<CliKind, boolean>>({
+  pi: false,
+  codebuddy: false,
+  opencode: false,
+})
 
 /** 页面上可能还留着旧版本的 task 快照（字段缺失），缺字段时退回状态判断，别误报「还没开始聊天」。 */
 const locked = computed(() => {
@@ -67,7 +73,7 @@ const pmRunning = computed(() => Boolean(props.pmBusy))
 const devRunning = computed(() => Boolean(props.devBusy))
 
 function roleCli(value: CliKind | undefined, role: 'pm' | 'dev'): CliKind {
-  if (value === 'pi' || value === 'codebuddy') return value
+  if (value && CLI_VALUES.includes(value)) return value
   return role === 'pm' ? 'pi' : 'codebuddy'
 }
 
@@ -117,7 +123,7 @@ function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt?: 
 
 function loadStored() {
   const stored = readStored()
-  for (const cli of ['pi', 'codebuddy'] as CliKind[]) {
+  for (const cli of CLI_VALUES) {
     const entry = stored[cli]
     if (entry?.list?.length) modelLists[cli] = entry.list
   }

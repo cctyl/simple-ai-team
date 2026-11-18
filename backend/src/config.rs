@@ -13,6 +13,7 @@ pub const DEFAULT_PM_MODEL: &str = "shangtang/glm-5.2";
 pub const DEFAULT_DEV_MODEL: &str = "deepseek-v4.1-flash";
 pub const CLI_PI: &str = "pi";
 pub const CLI_CODEBUDDY: &str = "codebuddy";
+pub const CLI_OPENCODE: &str = "opencode";
 
 /// CLI 类型：实际启动的命令行 agent，与角色（PM/开发）正交，可任意组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,7 @@ pub const CLI_CODEBUDDY: &str = "codebuddy";
 pub enum CliKind {
     Pi,
     Codebuddy,
+    Opencode,
 }
 
 impl CliKind {
@@ -27,6 +29,7 @@ impl CliKind {
         match self {
             CliKind::Pi => "Pi",
             CliKind::Codebuddy => "CodeBuddy",
+            CliKind::Opencode => "OpenCode",
         }
     }
 
@@ -35,6 +38,7 @@ impl CliKind {
         match self {
             CliKind::Pi => "pi",
             CliKind::Codebuddy => "codebuddy",
+            CliKind::Opencode => "opencode",
         }
     }
 
@@ -43,6 +47,7 @@ impl CliKind {
         match self {
             CliKind::Pi => CLI_PI,
             CliKind::Codebuddy => CLI_CODEBUDDY,
+            CliKind::Opencode => CLI_OPENCODE,
         }
     }
 
@@ -51,6 +56,7 @@ impl CliKind {
         match self {
             CliKind::Pi => (&["pi"], &["@earendil-works/pi-coding-agent"]),
             CliKind::Codebuddy => (&["codebuddy", "cbc"], &["@tencent-ai/codebuddy-code"]),
+            CliKind::Opencode => (&["opencode"], &["@opencode/cli"]),
         }
     }
 
@@ -67,6 +73,7 @@ impl CliKind {
         match name {
             CLI_PI => Some(CliKind::Pi),
             CLI_CODEBUDDY | "cbc" => Some(CliKind::Codebuddy),
+            CLI_OPENCODE => Some(CliKind::Opencode),
             _ => None,
         }
     }
@@ -75,6 +82,7 @@ impl CliKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "pi" => Some(CliKind::Pi),
             "codebuddy" | "cbc" => Some(CliKind::Codebuddy),
+            "opencode" => Some(CliKind::Opencode),
             _ => None,
         }
     }
@@ -104,11 +112,11 @@ impl CommandSpec {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
-    /// CLI 类型（`pi` / `codebuddy`）。省略时从 command 首参数推断，再兜底角色默认值。
+    /// CLI 类型（`pi` / `codebuddy` / `opencode`）。省略时从 command 首参数推断，再兜底角色默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<CliKind>,
 
-    /// 启动命令。省略时按 CLI 类型自动探测（pi / codebuddy）。
+    /// 启动命令。省略时按 CLI 类型自动探测（pi / codebuddy / opencode）。
     #[serde(default)]
     pub command: Option<CommandSpec>,
 
@@ -453,6 +461,11 @@ mod tests {
             Some(CliKind::Codebuddy)
         );
         assert_eq!(CliKind::from_program("pi.exe"), Some(CliKind::Pi));
+        assert_eq!(CliKind::from_program("opencode"), Some(CliKind::Opencode));
+        assert_eq!(
+            CliKind::from_program("C:/npm/opencode.cmd"),
+            Some(CliKind::Opencode)
+        );
         assert_eq!(CliKind::from_program("my-agent"), None);
     }
 

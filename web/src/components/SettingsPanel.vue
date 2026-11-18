@@ -25,13 +25,23 @@ const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '', timeoutMinutes: 60
 
 // 各 CLI 的可选模型列表：打开弹窗不自动拉取，由用户点「刷新」按钮按需获取；
 // 获取结果存 localStorage（按 CLI 类型），下次打开直接可用。拉取失败不影响手输。
-const CLIS: CliKind[] = ['pi', 'codebuddy']
+const CLIS: CliKind[] = ['pi', 'codebuddy', 'opencode']
 const STORAGE_KEY = 'ai-team-model-lists'
 
-const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [] })
-const fetchedAt = reactive<Record<CliKind, string>>({ pi: '', codebuddy: '' })
-const refreshing = reactive<Record<CliKind, boolean>>({ pi: false, codebuddy: false })
+const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [], opencode: [] })
+const fetchedAt = reactive<Record<CliKind, string>>({ pi: '', codebuddy: '', opencode: '' })
+const refreshing = reactive<Record<CliKind, boolean>>({
+  pi: false,
+  codebuddy: false,
+  opencode: false,
+})
 const modelsHint = ref('')
+
+const CLI_LABELS: Record<CliKind, string> = {
+  pi: 'Pi',
+  codebuddy: 'CodeBuddy',
+  opencode: 'OpenCode',
+}
 
 function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt: string }>> {
   try {
@@ -67,7 +77,7 @@ async function refreshModels(role: 'pm' | 'dev') {
   const cli = role === 'pm' ? pm.cli : dev.cli
   if (refreshing[cli]) return
   refreshing[cli] = true
-  modelsHint.value = `正在获取 ${cli === 'pi' ? 'Pi' : 'CodeBuddy'} 的可用模型列表…`
+  modelsHint.value = `正在获取 ${CLI_LABELS[cli]} 的可用模型列表…`
   try {
     // refresh=true：跳过服务端缓存，真正重新执行 CLI 命令
     const list = await api.listModels(cli, true)
@@ -94,19 +104,21 @@ function updateHint() {
     : ''
 }
 
-const CLI_OPTIONS: Array<{ value: CliKind; label: string }> = [
-  { value: 'pi', label: 'Pi' },
-  { value: 'codebuddy', label: 'CodeBuddy' },
-]
+const CLI_OPTIONS: Array<{ value: CliKind; label: string }> = CLIS.map((value) => ({
+  value,
+  label: CLI_LABELS[value],
+}))
 
 const PM_HINTS: Record<CliKind, string> = {
   pi: 'PM 使用 Pi：固定会话 ID，全程记得讨论与文档上下文。',
   codebuddy: 'PM 使用 CodeBuddy：首次对话建立会话，之后自动续聊保持记忆。',
+  opencode: 'PM 使用 OpenCode：首次对话建立会话，之后按会话 ID 续聊保持记忆。',
 }
 
 const DEV_HINTS: Record<CliKind, string> = {
   pi: '开发使用 Pi：每个需求一个固定会话，打回返修自动续聊。',
   codebuddy: '开发使用 CodeBuddy：打回后在原会话续修，报告与检查联动不变。',
+  opencode: '开发使用 OpenCode：自动放行工具权限，打回后在原会话续修。',
 }
 
 function hint(role: 'pm' | 'dev'): string {
@@ -114,7 +126,7 @@ function hint(role: 'pm' | 'dev'): string {
 }
 
 function fill(target: RoleForm, source: AgentSettings) {
-  target.cli = source.cli === 'codebuddy' ? 'codebuddy' : 'pi'
+  target.cli = CLIS.includes(source.cli) ? source.cli : 'pi'
   target.model = source.model?.trim() ?? ''
   target.timeoutMinutes = source.timeoutMinutes && source.timeoutMinutes > 0 ? source.timeoutMinutes : 0
 }

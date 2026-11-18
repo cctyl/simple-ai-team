@@ -223,7 +223,7 @@ export interface AcceptanceItem {
   text: string
 }
 
-export type CliKind = 'pi' | 'codebuddy'
+export type CliKind = 'pi' | 'codebuddy' | 'opencode'
 
 export interface AgentSettings {
   cli: CliKind
@@ -485,7 +485,7 @@ export const api = {
     }
   },
   /**
-   * 手动压缩某个角色的会话上下文（pi / codebuddy 均支持）。
+   * 手动压缩某个角色的会话上下文（pi / codebuddy / opencode 均支持）。
    * 202 立即返回，结果通过 SSE 的 `info` 事件回来。
    */
   compactTask: (id: string, target: 'pm' | 'dev' = 'pm', instructions?: string) =>

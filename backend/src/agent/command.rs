@@ -76,10 +76,21 @@ fn looks_like_path(value: &str) -> bool {
         || value.ends_with(".exe")
 }
 
-/// 找到了可执行文件：能解析出 JS 入口就用 node 直连，否则返回原样（.cmd 交给 cmd /C）。
+/// 找到了可执行文件：能解析出 JS 入口就用 node 直连，shim 指向原生 exe 就直接执行，
+/// 否则返回原样（.cmd 交给 cmd /C）。
 fn build_from_found(found: PathBuf, prefix: Vec<String>, via_fallback: bool) -> ResolvedCommand {
     let needs_shell = is_cmd_script(&found);
     if needs_shell {
+        // opencode 这类包是预编译二进制：shim 里写的是 `...\bin\opencode.exe`，
+        // 没有 JS 入口可给 node。直接执行那个 exe 比套一层 cmd /C 干净。
+        if let Some(native) = shim_entry_from_shim(&found, &["exe"]) {
+            return ResolvedCommand {
+                program: native,
+                prefix_args: prefix,
+                needs_cmd_shell: false,
+                via_fallback,
+            };
+        }
         if let (Some(script), Some(node)) = (js_entry_from_shim(&found), find_in_path("node")) {
             let mut prefix_args = vec![script.display().to_string()];
             prefix_args.extend(prefix);
@@ -109,18 +120,39 @@ fn is_cmd_script(path: &Path) -> bool {
     )
 }
 
+/// 原生可执行文件（.exe/.com）：直接执行，不能当成 node 的脚本参数。
+fn is_native_executable(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe") | Some("com")
+    )
+}
+
 /// 从 npm 的 .cmd shim 里找出 node 要执行的 JS 入口。
 fn js_entry_from_shim(shim: &Path) -> Option<PathBuf> {
+    shim_entry_from_shim(shim, &["js", "mjs", "cjs"])
+}
+
+/// 在 npm shim 里找 node_modules 下指定扩展名的真实文件。
+///
+/// `%dp0%` / `%~dp0` 替换成 shim 所在目录（npm 的 shim 就是这么写相对路径的）。
+fn shim_entry_from_shim(shim: &Path, extensions: &[&str]) -> Option<PathBuf> {
     let text = std::fs::read_to_string(shim).ok()?;
     let base = shim.parent()?;
-    for token in
-        text.split(|c: char| matches!(c, '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '(' | ')'))
-    {
+    for token in text.split(['"', '\'', ' ', '\t', '\r', '\n', '(', ')']) {
         let token = token.trim();
         if !token.contains("node_modules") {
             continue;
         }
-        if !(token.ends_with(".js") || token.ends_with(".mjs") || token.ends_with(".cjs")) {
+        let matches_ext = extensions.iter().any(|ext| {
+            token
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+        });
+        if !matches_ext {
             continue;
         }
         let replaced = token
@@ -163,6 +195,15 @@ fn npm_fallback(
             }
             for bin in bin_names {
                 if let Some(script) = package_bin_script(&package_dir, bin) {
+                    // 包里可能直接是个原生二进制（opencode 就是），不能再套 node。
+                    if is_native_executable(&script) {
+                        return Some(ResolvedCommand {
+                            program: script,
+                            prefix_args: prefix.to_vec(),
+                            needs_cmd_shell: false,
+                            via_fallback: true,
+                        });
+                    }
                     let mut prefix_args = vec![script.display().to_string()];
                     prefix_args.extend(prefix.iter().cloned());
                     return Some(ResolvedCommand {
@@ -178,8 +219,19 @@ fn npm_fallback(
         for package in packages {
             let package_dir = root.join(package);
             for bin in bin_names {
-                let candidate = package_dir.join("bin").join(bin);
-                if candidate.is_file() {
+                for ext in executable_extensions() {
+                    let candidate = package_dir.join("bin").join(format!("{bin}{ext}"));
+                    if !candidate.is_file() {
+                        continue;
+                    }
+                    if is_native_executable(&candidate) {
+                        return Some(ResolvedCommand {
+                            program: candidate,
+                            prefix_args: prefix.to_vec(),
+                            needs_cmd_shell: false,
+                            via_fallback: true,
+                        });
+                    }
                     let mut prefix_args = vec![candidate.display().to_string()];
                     prefix_args.extend(prefix.iter().cloned());
                     return Some(ResolvedCommand {
