@@ -119,12 +119,15 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
                     }
                     if let Some(reason) = message.get("stopReason").and_then(|r| r.as_str()) {
                         if matches!(reason, "error" | "aborted" | "length") {
-                            let detail = message
-                                .get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(|m| m.as_str())
-                                .unwrap_or(reason);
+                            let detail = error_detail(message, reason);
                             acc.error = Some(format!("模型停止原因：{detail}"));
+                        } else if !reason.is_empty() {
+                            // 上一回合可能断流过（例如 `Stream ended without finish_reason`），
+                            // pi 内部会自动重试并把活接着干完。只要后面还有正常收尾的回合，
+                            // 就说明中断已经被接上，不能拿它判整阶段失败。
+                            if let Some(prev) = acc.error.take() {
+                                actions.push(format!("{prev}，已自动重试成功").into());
+                            }
                         }
                     }
                 }
@@ -139,9 +142,7 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
                 .and_then(|m| m.as_str())
                 .map(|m| one_line(m, 120))
                 .unwrap_or_default();
-            actions.push(
-                format!("模型调用失败，自动重试（第 {attempt} 次）{message}").into(),
-            );
+            actions.push(format!("模型调用失败，自动重试（第 {attempt} 次）{message}").into());
         }
         "agent_settled" => {
             let aborted = value
@@ -168,4 +169,133 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
     }
 
     actions
+}
+
+/// 从 `message_end` 里挑出能给人看的失败原因。
+///
+/// pi 把真实原因放在 `errorMessage`（如 `Stream ended without finish_reason`），
+/// 老版本可能放在 `error.message`。都没有时退回 `stopReason`，
+/// 至少不会让界面只剩一个光秃秃的 `error`。
+fn error_detail(message: &Value, reason: &str) -> String {
+    let candidate = message
+        .get("errorMessage")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            message
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+        })
+        .or_else(|| message.get("error").and_then(|e| e.as_str()))
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match candidate {
+        Some(text) => one_line(text, 200),
+        None => reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message_end(reason: &str, extra: Value) -> Value {
+        let mut message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "干活中"}],
+            "stopReason": reason
+        });
+        if let (Some(target), Some(src)) = (message.as_object_mut(), extra.as_object()) {
+            for (key, value) in src {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        json!({"type": "message_end", "message": message})
+    }
+
+    /// 中途断流被 pi 自动重试接上：后面还有正常回合，就不能判整阶段失败。
+    #[test]
+    fn clears_transient_error_after_retry_succeeds() {
+        let mut acc = RunAccumulator::default();
+        parse_event(
+            &message_end(
+                "error",
+                json!({"errorMessage": "Stream ended without finish_reason"}),
+            ),
+            &mut acc,
+        );
+        assert_eq!(
+            acc.error.as_deref(),
+            Some("模型停止原因：Stream ended without finish_reason")
+        );
+
+        let actions = parse_event(&message_end("stop", json!({})), &mut acc);
+        assert!(
+            acc.error.is_none(),
+            "重试成功后不应残留错误：{:?}",
+            acc.error
+        );
+        assert!(
+            actions.iter().any(|a| a.text.contains("已自动重试成功")),
+            "时间线应说明中断已恢复：{actions:?}"
+        );
+    }
+
+    /// 工具调用回合也是成功收尾，同样要清掉之前的残留错误。
+    #[test]
+    fn tool_use_turn_also_clears_transient_error() {
+        let mut acc = RunAccumulator::default();
+        parse_event(
+            &message_end("error", json!({"errorMessage": "boom"})),
+            &mut acc,
+        );
+        parse_event(&message_end("toolUse", json!({})), &mut acc);
+        assert!(acc.error.is_none(), "工具回合应视为成功：{:?}", acc.error);
+    }
+
+    /// 最后一回合确实是失败，必须保留错误，不能被清掉。
+    #[test]
+    fn keeps_error_when_last_turn_fails() {
+        let mut acc = RunAccumulator::default();
+        parse_event(&message_end("stop", json!({})), &mut acc);
+        parse_event(
+            &message_end("error", json!({"errorMessage": "quota"})),
+            &mut acc,
+        );
+        parse_event(
+            &json!({"type": "agent_settled", "aborted": false}),
+            &mut acc,
+        );
+        assert_eq!(acc.error.as_deref(), Some("模型停止原因：quota"));
+    }
+
+    /// 缺少 `stopReason` 的空值时不要去动已有错误。
+    #[test]
+    fn empty_stop_reason_keeps_error() {
+        let mut acc = RunAccumulator::default();
+        parse_event(
+            &message_end("error", json!({"errorMessage": "boom"})),
+            &mut acc,
+        );
+        parse_event(&message_end("", json!({})), &mut acc);
+        assert_eq!(acc.error.as_deref(), Some("模型停止原因：boom"));
+    }
+
+    /// 错误详情按 `errorMessage` → `error.message` → `stopReason` 兜底。
+    #[test]
+    fn error_detail_falls_back_in_order() {
+        assert_eq!(
+            error_detail(
+                &json!({"errorMessage": "first", "error": {"message": "second"}}),
+                "error"
+            ),
+            "first"
+        );
+        assert_eq!(
+            error_detail(&json!({"error": {"message": "second"}}), "error"),
+            "second"
+        );
+        assert_eq!(error_detail(&json!({}), "length"), "length");
+    }
 }
