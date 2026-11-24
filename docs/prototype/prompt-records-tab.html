@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>原型：提示词页签（对话 / 轨迹 / 提示词）</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --bg-soft: #fafbfc;
+    --card: #ffffff;
+    --fg: #111827;
+    --muted-fg: #4b5563;
+    --dim: #6b7280;
+    --faint: #9ca3af;
+    --border: #e7eaf0;
+    --border-2: #d8dde6;
+    --accent: #2563eb;
+    --accent-hover: #1d4fd7;
+    --accent-soft: #edf3ff;
+    --accent-line: #c9daff;
+    --pill: #eef0f4;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+    --font: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    /* 角色色 */
+    --pm-color: #7c3aed;
+    --pm-soft: #f3eeff;
+    --pm-line: #ddd2fa;
+    --dev-color: #0d9488;
+    --dev-soft: #e8f7f4;
+    --dev-line: #bfe8e0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ===== 页面骨架：模拟聊天面板区域 ===== */
+  .mock-panel {
+    max-width: 980px;
+    margin: 24px auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 12px 30px rgba(17, 24, 39, 0.08);
+    overflow: hidden;
+  }
+
+  /* ===== 页签行：与现有 对话/轨迹 完全同款，追加第三个 ===== */
+  .chat-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 38px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .ctab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 100%;
+    padding: 0 2px;
+    margin-right: 16px;
+    border: 0;
+    background: transparent;
+    color: var(--dim);
+    font-size: 12.5px;
+    font-weight: 500;
+    font-family: var(--font);
+    cursor: pointer;
+    transition: color 0.14s ease;
+  }
+  .ctab:hover { color: var(--muted-fg); }
+  .ctab.on { color: var(--fg); font-weight: 600; }
+  .ctab.on::after {
+    content: '';
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+  }
+  .ctab .n {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg);
+    color: var(--dim);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    line-height: 15px;
+  }
+  .ctab.on .n { background: var(--accent-soft); color: var(--accent); }
+
+  /* ===== 工具栏：筛选 + 搜索 ===== */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-soft);
+  }
+  .seg {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    background: var(--card);
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    padding: 3px 10px;
+    border-radius: 6px;
+    color: var(--dim);
+    font-size: 11.5px;
+    font-family: var(--font);
+    cursor: pointer;
+    transition: color 0.15s, background 0.15s;
+  }
+  .seg button:hover { color: var(--fg); }
+  .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .search {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--faint);
+    font-size: 11.5px;
+    min-width: 220px;
+  }
+  .search input {
+    border: 0;
+    outline: none;
+    width: 100%;
+    font-size: 11.5px;
+    font-family: var(--font);
+    color: var(--fg);
+    background: transparent;
+  }
+  .search input::placeholder { color: var(--faint); }
+
+  /* ===== 记录列表 ===== */
+  .list { padding: 10px 18px 20px; background: var(--card); }
+  .day-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 14px 0 8px;
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .day-divider::before,
+  .day-divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
+
+  .rec {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+    margin-bottom: 8px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    overflow: hidden;
+  }
+  .rec:hover { border-color: var(--border-2); box-shadow: 0 2px 10px rgba(17, 24, 39, 0.06); }
+  .rec.open { border-color: var(--accent-line); }
+
+  .rec-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .time {
+    flex: none;
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    width: 62px;
+  }
+
+  .badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 17px;
+  }
+  .badge.pm  { background: var(--pm-soft);  border: 1px solid var(--pm-line);  color: var(--pm-color); }
+  .badge.dev { background: var(--dev-soft); border: 1px solid var(--dev-line); color: var(--dev-color); }
+
+  .cli {
+    flex: none;
+    padding: 1px 7px;
+    border: 1px solid var(--border-2);
+    border-radius: 999px;
+    background: var(--bg-soft);
+    color: var(--dim);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    line-height: 16px;
+  }
+
+  .tpl {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    line-height: 16px;
+  }
+
+  .rec-summary {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--muted-fg);
+    font-size: 11.5px;
+  }
+
+  .rec-meta {
+    flex: none;
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 9.5px;
+  }
+
+  .chev {
+    flex: none;
+    color: var(--faint);
+    transition: transform 0.18s ease;
+  }
+  .rec.open .chev { transform: rotate(180deg); }
+
+  /* ===== 展开区：变量摘要 + 全文 ===== */
+  .rec-body { display: none; border-top: 1px dashed var(--border); padding: 10px 14px 14px; }
+  .rec.open .rec-body { display: block; animation: fade-in 0.18s ease; }
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+  .vars {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .var-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-soft);
+    font-size: 10px;
+  }
+  .var-chip b {
+    color: var(--accent);
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 9.5px;
+  }
+  .var-chip span {
+    max-width: 340px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--muted-fg);
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+
+  .prompt-box {
+    position: relative;
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    background: var(--bg-soft);
+  }
+  .prompt-pre {
+    margin: 0;
+    padding: 12px 14px;
+    max-height: 320px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.65;
+    color: var(--fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .prompt-box .box-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    border-radius: 8px 8px 0 0;
+  }
+  .box-bar .label {
+    color: var(--dim);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .box-bar .count {
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 9.5px;
+  }
+  .box-bar .spacer { flex: 1; }
+  .mini-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px;
+    border: 1px solid var(--border-2);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--dim);
+    font-size: 10.5px;
+    font-family: var(--font);
+    cursor: pointer;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+  }
+  .mini-btn:hover { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
+  .mini-btn.copied { border-color: var(--dev-line); color: var(--dev-color); background: var(--dev-soft); }
+
+  .view-toggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border-2); border-radius: 7px; background: var(--card); }
+  .view-toggle button {
+    border: 0;
+    background: transparent;
+    padding: 2px 9px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    color: var(--dim);
+    cursor: pointer;
+    font-family: var(--font);
+  }
+  .view-toggle button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  /* 变量视图 */
+  .vars-view { display: none; padding: 12px 14px; max-height: 320px; overflow: auto; }
+  .vars-view.show { display: block; }
+  .kv { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px dashed var(--border); }
+  .kv:last-child { border-bottom: 0; }
+  .kv .k { flex: none; width: 130px; color: var(--accent); font-family: var(--mono); font-size: 10.5px; font-weight: 600; padding-top: 1px; }
+  .kv .v { min-width: 0; flex: 1; white-space: pre-wrap; word-break: break-word; color: var(--muted-fg); font-size: 11.5px; line-height: 1.6; }
+  .kv .v.mono { font-family: var(--mono); font-size: 10.5px; }
+
+  /* 空态 */
+  .empty { text-align: center; padding: 48px 0 40px; color: var(--faint); }
+  .empty svg { opacity: 0.5; margin-bottom: 10px; }
+  .empty h3 { margin: 0 0 4px; font-size: 13px; color: var(--dim); font-weight: 600; }
+  .empty p { margin: 0; font-size: 11.5px; }
+
+  .note {
+    max-width: 980px;
+    margin: 0 auto 24px;
+    padding: 12px 16px;
+    border: 1px solid var(--accent-line);
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    line-height: 1.7;
+  }
+  .note b { font-weight: 700; }
+</style>
+</head>
+<body>
+
+<div class="note">
+  <b>原型说明：</b>在「对话 / 轨迹」右侧新增第三个页签「提示词」。每一行是框架一次注入给 agent（PM 或开发）的完整提示词记录，点开看全文与注入变量，可复制。数据按会话隔离，只增不减，用于排查"agent 到底收到了什么"。
+</div>
+
+<div class="mock-panel">
+  <!-- 页签行：第三个是新增的 -->
+  <div class="chat-tabs">
+    <button class="ctab">对话 <span class="n">36</span></button>
+    <button class="ctab">轨迹 <span class="n">392</span></button>
+    <button class="ctab on">提示词 <span class="n">12</span></button>
+  </div>
+
+  <!-- 工具栏 -->
+  <div class="toolbar">
+    <div class="seg" id="roleSeg">
+      <button class="on" data-v="all">全部</button>
+      <button data-v="pm">PM</button>
+      <button data-v="dev">开发</button>
+    </div>
+    <div class="seg" id="cliSeg">
+      <button class="on" data-v="all">全部 CLI</button>
+      <button data-v="pi">pi</button>
+      <button data-v="codebuddy">codebuddy</button>
+    </div>
+    <label class="search">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="searchInput" type="text" placeholder="搜索模板名 / 提示词内容…">
+    </label>
+  </div>
+
+  <!-- 列表 -->
+  <div class="list" id="list"></div>
+</div>
+
+<script>
+const RECORDS = [
+  {
+    day: '今天', time: '19:52:03', role: 'pm', cli: 'pi',
+    tpl: 'PM_CHAT_MAIN', session: '#4', chars: 3842,
+    summary: '用户原话：提交一下代码，把三个重启脚本收进去……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125',
+      WORK_DIR: 'D:\\project\\zhengqi-web',
+      SESSION_ID: 'pi-20261118-172125-a3f2',
+      MESSAGE: '提交一下代码，把三个重启脚本收进去',
+      HISTORY: '（近 10 轮对话摘要，含上轮 REPORT 结论）',
+      CONTROL_URL: 'http://127.0.0.1:8787/api/tasks/task-21-20261118-172125/control'
+    },
+    prompt: `你是这个项目的 PM（产品经理）。
+
+【任务目录】TASK_DIR = D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125
+【用户项目】WORK_DIR = D:\\project\\zhengqi-web
+【控制接口】CONTROL_URL = http://127.0.0.1:8787/api/tasks/task-21-20261118-172125/control
+【控制令牌】已注入环境变量，调用时带 X-AiTeam-Token 头。
+
+【铁律】
+1. agent 之间不直接通讯，一切经框架中转。
+2. 文件才是事实。REPORT-n.md / REVIEW-n.md 的 CHECK: 行是唯一完成证据，模型口头说「做完了」不算。
+3. 收到 202 只代表「已受理」，绝不对用户说「已完成」。
+
+【本次用户消息】
+提交一下代码，把三个重启脚本收进去
+
+【近况摘要】
+上一轮开发完成了重启脚本三个 .pyw 并自验通过；本轮用户只要求提交代码。
+
+请判断：只读回答，还是调用 /control/plan 或 /control/dev 派发？`
+  },
+  {
+    day: '今天', time: '19:47:31', role: 'dev', cli: 'codebuddy',
+    tpl: 'DEV_RUN', session: '#7', chars: 5210,
+    summary: '任务书 ASSIGN-003：新增 restart-all.pyw 聚合重启脚本……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125',
+      WORK_DIR: 'D:\\project\\zhengqi-web',
+      ASSIGN: 'assign/ASSIGN-003.md 的全文内容',
+      ROUND: '3',
+      DOCS_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125\\docs'
+    },
+    prompt: `你是本任务的开发工程师，本轮为第 3 轮实现。
+
+【你的工作目录】WORK_DIR = D:\\project\\zhengqi-web
+【任务目录】TASK_DIR = D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125
+【禁改目录】docs/ 与 input/ 归 PM 管理，你不许改。
+
+【任务书】（assign/ASSIGN-003.md 全文见下）
+新增 restart-all.pyw：依次等待 backend(9510) 就绪后拉起 frontend(9511)……验收标准：
+AC-1：两个端口都存活且 /api/health 返回 ok
+AC-2：脚本一个窗口都不新增
+AC-3：失败时把堆栈写入 logs/restart-error.log
+
+【完成要求】
+- 完成后必须写本轮报告 report/REPORT-003.md（≥50 字），写清做了什么、怎么自验的。
+- 报告里给出一行结论 DEV: DONE 或 DEV: BLOCKED（原因）。
+- 不许改 state.json，不许直接调控制接口。`
+  },
+  {
+    day: '今天', time: '19:41:12', role: 'dev', cli: 'codebuddy',
+    tpl: 'DEV_FIX', session: '#6', chars: 4980,
+    summary: '验收打回（第 2 轮修复）：REVIEW-002 判 FAIL，AC-2 未满足……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125',
+      WORK_DIR: 'D:\\project\\zhengqi-web',
+      ASSIGN: 'assign/ASSIGN-002.md 的全文内容',
+      REVIEW: 'report/REVIEW-002.md 的 FAIL 结论全文',
+      ROUND: '2',
+      ARTIFACT_RETRY: '还剩 2 次补写机会'
+    },
+    prompt: `你是本任务的开发工程师，本轮为第 2 轮修复（打回）。
+
+【打回原因】PM 验收 REVIEW-002 判 FAIL，原文如下：
+CHECK: FAIL
+AC-2 未满足：restart-all.pyw 运行时新增了 1 个 cmd 窗口，违反"一个窗口都不新增"。
+其余两项通过。
+
+【修复要求】
+1. 只修 FAIL 项，不要顺手重构已通过的部分。
+2. 修复后重新自验 AC-2，把证据写进 report/REPORT-002.md（本轮新报告，旧报告不能顶替）。
+3. 报告里给出一行结论 DEV: DONE 或 DEV: BLOCKED（原因）。`
+  },
+  {
+    day: '今天', time: '19:38:55', role: 'pm', cli: 'pi',
+    tpl: 'PM_REVIEW_REMIND', session: '#4', chars: 2140,
+    summary: '补发提醒：REVIEW-2.md 缺 CHECK: 结论行，请补写验收文件……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-21-20261118-172125',
+      MISSING: 'report/REVIEW-2.md 存在但没有 CHECK: PASS/FAIL 结论行',
+      REMAIN_RETRY: '1'
+    },
+    prompt: `你是这个任务的 PM。框架校验发现你上一轮的验收文件不完整：
+
+【问题】report/REVIEW-2.md 存在，但解析不到 CHECK: PASS 或 CHECK: FAIL 结论行。
+【要求】请用同一个会话补写 report/REVIEW-2.md，在文件末尾追加一行：
+CHECK: PASS   （或 CHECK: FAIL + 打回原因）
+
+只补文件，不要重新跑验收，不要给用户发长篇解释。`
+  },
+  {
+    day: '昨天', time: '16:20:07', role: 'pm', cli: 'pi',
+    tpl: 'PM_PROTOTYPE', session: '#3', chars: 3310,
+    summary: '用户原话：先出个首页原型的设计稿，不用动代码……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-20-20261117-093012',
+      WORK_DIR: 'D:\\project\\zhengqi-web',
+      MESSAGE: '先出个首页原型的设计稿，不用动代码',
+      PROTO_DIR: 'D:\\project\\zhengqi-web\\docs\\prototype'
+    },
+    prompt: `你是这个项目的 PM。
+
+【本次用户消息】
+先出个首页原型的设计稿，不用动代码
+
+【判断】该需求属于「做原型」而非「改代码」：请调用 /control/prototype，
+框架会把你的 cwd 切到用户项目，原型输出到 docs/prototype/。
+
+【铁律】原型完成与否以文件为准：docs/prototype/ 下出现新的 html 文件才算数。`
+  },
+  {
+    day: '昨天', time: '15:58:44', role: 'dev', cli: 'pi',
+    tpl: 'DEV_RUN', session: '#2', chars: 4120,
+    summary: '任务书 ASSIGN-001：公告条清理 + 留言模块部分前端改动……',
+    vars: {
+      TASK_DIR: 'D:\\project\\zhengqi-web\\.ai-team\\task-20-20261117-093012',
+      WORK_DIR: 'D:\\project\\zhengqi-web',
+      ASSIGN: 'assign/ASSIGN-001.md 的全文内容',
+      ROUND: '1'
+    },
+    prompt: `你是本任务的开发工程师，本轮为第 1 轮实现。
+
+【任务书】（assign/ASSIGN-001.md 全文见下）
+1. 首页公告条清理：移除失效的活动公告，保留系统通知。
+2. 留言模块：提交按钮置灰逻辑改为表单校验通过才亮起。
+验收标准：
+AC-1：首页不再出现失效公告
+AC-2：留言为空时提交按钮置灰
+
+【完成要求】写 report/REPORT-001.md，结论行 DEV: DONE / DEV: BLOCKED。`
+  },
+];
+
+const svgChev = '<svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>';
+const svgCopy = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+const svgCheck = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>';
+
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function render() {
+  const role = document.querySelector('#roleSeg .on').dataset.v;
+  const cli  = document.querySelector('#cliSeg .on').dataset.v;
+  const q    = document.getElementById('searchInput').value.trim().toLowerCase();
+  const list = document.getElementById('list');
+
+  const rows = RECORDS.filter(r =>
+    (role === 'all' || r.role === role) &&
+    (cli  === 'all' || r.cli  === cli) &&
+    (!q || r.summary.toLowerCase().includes(q) || r.tpl.toLowerCase().includes(q) || r.prompt.toLowerCase().includes(q))
+  );
+
+  if (!rows.length) {
+    list.innerHTML = `<div class="empty">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+      <h3>没有匹配的提示词记录</h3><p>换个筛选条件，或等下一轮 agent 被调用。</p></div>`;
+    return;
+  }
+
+  let html = '', lastDay = null;
+  rows.forEach((r, i) => {
+    if (r.day !== lastDay) {
+      html += `<div class="day-divider">${r.day}</div>`;
+      lastDay = r.day;
+    }
+    const roleName = r.role === 'pm' ? 'PM' : '开发';
+    const varChips = Object.entries(r.vars).map(([k, v]) =>
+      `<span class="var-chip"><b>${k}</b><span title="${esc(v)}">${esc(v)}</span></span>`).join('');
+    const kvRows = Object.entries(r.vars).map(([k, v]) =>
+      `<div class="kv"><div class="k">${k}</div><div class="v mono">${esc(v)}</div></div>`).join('');
+    html += `
+    <div class="rec" data-i="${i}">
+      <div class="rec-head" data-toggle>
+        <span class="time">${r.time}</span>
+        <span class="badge ${r.role}">${roleName}</span>
+        <span class="cli">${r.cli}</span>
+        <span class="tpl">${r.tpl}</span>
+        <span class="rec-summary">${esc(r.summary)}</span>
+        <span class="rec-meta">${r.chars} 字 · ${r.session}</span>
+        ${svgChev}
+      </div>
+      <div class="rec-body">
+        <div class="vars">${varChips}</div>
+        <div class="prompt-box">
+          <div class="box-bar">
+            <span class="label">渲染后的完整提示词</span>
+            <span class="count">${r.chars} 字符</span>
+            <span class="spacer"></span>
+            <div class="view-toggle">
+              <button class="on" data-view="prompt">全文</button>
+              <button data-view="vars">注入变量</button>
+            </div>
+            <button class="mini-btn" data-copy>${svgCopy}复制</button>
+          </div>
+          <pre class="prompt-pre">${esc(r.prompt)}</pre>
+          <div class="vars-view">${kvRows}</div>
+        </div>
+      </div>
+    </div>`;
+  });
+  list.innerHTML = html;
+}
+
+document.getElementById('list').addEventListener('click', (e) => {
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) {
+    const rec = copyBtn.closest('.rec');
+    const data = RECORDS[+rec.dataset.i];
+    navigator.clipboard?.writeText(data.prompt).catch(() => {});
+    copyBtn.classList.add('copied');
+    copyBtn.innerHTML = svgCheck + '已复制';
+    setTimeout(() => { copyBtn.classList.remove('copied'); copyBtn.innerHTML = svgCopy + '复制'; }, 1400);
+    e.stopPropagation();
+    return;
+  }
+  const viewBtn = e.target.closest('.view-toggle button');
+  if (viewBtn) {
+    const box = viewBtn.closest('.prompt-box');
+    box.querySelectorAll('.view-toggle button').forEach(b => b.classList.toggle('on', b === viewBtn));
+    box.querySelector('.prompt-pre').style.display = viewBtn.dataset.view === 'prompt' ? '' : 'none';
+    box.querySelector('.vars-view').classList.toggle('show', viewBtn.dataset.view === 'vars');
+    e.stopPropagation();
+    return;
+  }
+  const head = e.target.closest('[data-toggle]');
+  if (head) head.closest('.rec').classList.toggle('open');
+});
+
+document.getElementById('roleSeg').addEventListener('click', e => {
+  if (e.target.dataset.v) {
+    document.querySelectorAll('#roleSeg button').forEach(b => b.classList.toggle('on', b === e.target));
+    render();
+  }
+});
+document.getElementById('cliSeg').addEventListener('click', e => {
+  if (e.target.dataset.v) {
+    document.querySelectorAll('#cliSeg button').forEach(b => b.classList.toggle('on', b === e.target));
+    render();
+  }
+});
+document.getElementById('searchInput').addEventListener('input', render);
+
+// 默认展开第一条，方便直接看到效果
+render();
+document.querySelector('.rec')?.classList.add('open');
+</script>
+</body>
+</html>

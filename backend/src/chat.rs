@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
 
+use crate::prompts;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// user / pm / event / report；event 是系统通知，report 是 agent 产出的完整文档快照，都不会进入模型上下文。
@@ -62,7 +64,7 @@ impl ChatMessage {
         }
         let mut out = String::new();
         if text.is_empty() {
-            out.push_str("（用户只发了图片，没有文字）\n");
+            out.push_str(prompts::CHAT_IMAGE_ONLY_NOTE);
         } else {
             out.push_str(text);
             out.push('\n');
@@ -80,13 +82,19 @@ impl ChatMessage {
 /// （实测），把工具名写死会让另一个 CLI 收到一条指向不存在工具的建议。
 /// 说「用你读图片的工具」即可，两个 CLI 都能正确落到自己的实现上。
 pub fn image_list(images: &[String]) -> String {
-    let mut out = String::from("\n[随消息附带的图片]\n");
-    for (index, path) in images.iter().enumerate() {
-        out.push_str(&format!("{}. {path}\n", index + 1));
-    }
-    out.push_str(
-        "这些是用户刚发的图片文件，路径相对本会话目录。回答前必须先用读图片的工具（如 read / ViewImage）逐张打开确认内容；看不清就说看不清，不要靠文件名或用户描述猜。\n",
-    );
+    let entries: String = images
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let no = (index + 1).to_string();
+            prompts::render(prompts::CHAT_IMAGE_ENTRY, &[("INDEX", &no), ("PATH", path)])
+        })
+        .collect();
+    let mut out = String::from("\n");
+    out.push_str(&prompts::render(
+        prompts::CHAT_IMAGE_LIST,
+        &[("IMAGE_ENTRIES", &entries)],
+    ));
     out
 }
 

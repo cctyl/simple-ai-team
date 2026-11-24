@@ -2225,6 +2225,41 @@ async fn activity_history(
     }))
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptsPage {
+    total: usize,
+    items: Vec<crate::agent::PromptRecord>,
+}
+
+/// 本会话全部提示词注入记录（`logs/prompts.jsonl`），按注入顺序返回。
+///
+/// 「提示词」页签的数据源：框架每次给 PM / 开发注入提示词都会在这里留档，
+/// 排查「agent 到底收到了什么」时按模板名、变量、全文逐条对照。
+/// 单条记录几 KB、一个会话几十条，直接整表返回，前端本地筛选。
+async fn prompt_history(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<PromptsPage>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    let path = ws.logs_dir().join("prompts.jsonl");
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // 坏行跳过不报错：记录是排查副产物，别让它拖垮面板。
+        if let Ok(record) = serde_json::from_str::<crate::agent::PromptRecord>(line) {
+            items.push(record);
+        }
+    }
+    Ok(Json(PromptsPage {
+        total: items.len(),
+        items,
+    }))
+}
+
 /// 会话是不是在 `minutes` 分钟内创建的（用于复用空会话的判断）。
 fn created_within_minutes(created_at: &str, minutes: i64) -> bool {
     chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%d %H:%M:%S")
@@ -3365,6 +3400,7 @@ pub async fn serve(
         .route("/tasks/{id}/compact", post(compact_task))
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/activity", get(activity_history))
+        .route("/tasks/{id}/prompts", get(prompt_history))
         .route("/tasks/{id}/files", get(list_files))
         .route("/tasks/{id}/file", get(read_file))
         .route("/tasks/{id}/file/raw", get(read_task_asset))

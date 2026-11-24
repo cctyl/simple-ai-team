@@ -4870,3 +4870,369 @@ body.panel-resizing {
   color: #12813c;
   border-color: #a9d9b8;
 }
+
+/* ---------- 提示词页签：注入记录 ---------- */
+
+/* 工具栏：角色 / CLI 分段筛选 + 刷新 + 搜索 */
+.prompt-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 2px 6px;
+}
+
+.pseg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.pseg button {
+  border: 0;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--font);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.pseg button:hover {
+  color: var(--fg);
+}
+
+.pseg button.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.prompt-refresh {
+  padding: 4px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--dim);
+  font-family: var(--font);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.prompt-refresh:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.prompt-refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.prompt-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 200px;
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--faint);
+}
+
+.prompt-search .i {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.prompt-search input {
+  width: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 11.5px;
+}
+
+.prompt-search input::placeholder {
+  color: var(--faint);
+}
+
+/* 记录列表：一行一次注入，点开看全文 */
+.prompt-list {
+  padding-bottom: 16px;
+}
+
+.prompt-rec {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.prompt-rec:hover {
+  border-color: var(--border-2);
+}
+
+.prompt-rec.open {
+  border-color: var(--accent-line);
+}
+
+.prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.prompt-time {
+  flex: none;
+  width: 60px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.prompt-head .trace-agent {
+  /* 列表行里徽章跟内容对齐就行，不强制定宽 */
+  width: auto;
+  padding: 0 7px;
+  line-height: 18px;
+}
+
+.prompt-cli {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 16px;
+}
+
+.prompt-tpl {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 16px;
+}
+
+.prompt-summary {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted-fg);
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.prompt-meta {
+  flex: none;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.prompt-chev {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 2;
+  transition: transform 0.18s ease;
+}
+
+.prompt-rec.open .prompt-chev {
+  transform: rotate(180deg);
+}
+
+/* 展开区：变量速览 + 提示词全文 */
+.prompt-body {
+  border-top: 1px dashed var(--border);
+  padding: 10px 14px 14px;
+  animation: fade-in 0.18s ease;
+}
+
+.prompt-vars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.prompt-var {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 380px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft);
+  font-size: 10px;
+}
+
+.prompt-var b {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.prompt-var span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-fg);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.prompt-box {
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+
+.prompt-box-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 8px 8px 0 0;
+  background: var(--card);
+}
+
+.prompt-box-bar .label {
+  color: var(--dim);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.prompt-box-bar .count {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.prompt-box-bar .spacer {
+  flex: 1;
+}
+
+.prompt-copy {
+  padding: 2px 9px;
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--font);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.prompt-copy:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.prompt-copy.copied {
+  border-color: #bfe6d8;
+  background: var(--dev-soft);
+  color: var(--dev);
+}
+
+.prompt-pre {
+  margin: 0;
+  max-height: 340px;
+  overflow: auto;
+  padding: 12px 14px;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 变量视图：一行一个占位符 */
+.prompt-vars-view {
+  max-height: 340px;
+  overflow: auto;
+  padding: 6px 14px 12px;
+}
+
+.prompt-kv {
+  display: flex;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.prompt-kv:last-of-type {
+  border-bottom: 0;
+}
+
+.prompt-kv .k {
+  flex: none;
+  width: 150px;
+  padding-top: 1px;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.prompt-kv .v {
+  min-width: 0;
+  flex: 1;
+  color: var(--muted-fg);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.prompt-kv-empty {
+  margin: 8px 0 0;
+  color: var(--faint);
+  font-size: 11.5px;
+}

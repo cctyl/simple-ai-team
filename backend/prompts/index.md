@@ -1,0 +1,46 @@
+# 提示词索引
+
+本目录下所有 `.md` 都是**运行时会发给 CLI 的提示词模板**，经 `backend/src/prompts.rs` 的 `include_str!` 编译期内嵌，`render()` 只做 `{{KEY}}` 替换。改完模板需重新编译后端（`cargo build`）才生效，并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。
+
+**维护规则：新增、修改、删除任何模板文件，必须同步更新本索引。**
+
+## 主模板（每个阶段一份固定正文）
+
+| 文件 | 用途 | 占位符 | 使用位置 |
+| --- | --- | --- | --- |
+| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
+| `pm_docs.md` | 生成三份需求文档 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
+| `pm_prototype.md` | 生成原型交接包（HTML + tokens.css + DESIGN.md） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | 原型生成阶段，校验失败重试时配合 `retry_prototype.md` |
+| `pm_context.md` | 生成/更新项目 `AGENTS.md` | `TASK_DIR` `WORK_DIR` `AGENTS_FILE` `TODAY` `EXISTING_RULE` | 说明书阶段，校验失败重试时配合 `retry_context.md` |
+| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md` | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
+| `pm_recheck.md` | 未解析到 CHECK 结论时补发格式要求 | `REVIEW_FILE` | 验收阶段补发 |
+| `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
+| `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段 |
+| `dev_implement.md` | 开发首次实现 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
+| `dev_fix.md` | 开发按检查意见修复 | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
+
+## 片段模板（按运行时状态选择或追加，正文同样只存在于 md）
+
+| 文件 | 用途 | 占位符 | 何时使用 |
+| --- | --- | --- | --- |
+| `chat_doc_rule_readonly.md` | 只读聊天：禁写文件、只许回答 | `STATUS` | 开发/PM 执行中聊天，填入 `pm_chat.md` 的 `{{DOC_EDIT_RULE}}` |
+| `chat_action_rule_readonly.md` | 只读聊天：仅允许 `/control/stop` | `BASE` `TOKEN` | 开发/PM 执行中聊天，填入 `{{ACTION_RULE}}` |
+| `chat_doc_rule_writable.md` | 可写聊天：可改文档不改源码 | `STATUS` | 空闲聊天，填入 `{{DOC_EDIT_RULE}}` |
+| `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/status` `/stop` `/commit` 与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
+| `background_rule.md` | 长跑进程托管规则（PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
+| `retry_docs.md` | 文档校验失败补丁 | `REASON` | 文档生成重试轮（attempt > 0）追加在提示词末尾 |
+| `retry_prototype.md` | 原型校验失败补丁 | `REASON` | 原型生成重试轮追加 |
+| `retry_context.md` | 说明书校验失败补丁 | `REASON` | 说明书生成重试轮追加 |
+| `chat_retry_note.md` | 补答说明 | 无 | 聊天补答轮（retried = true）追加 |
+| `dev_delivery_boundary.md` | 开发交付边界（只改源码、不动 docs/input、报告路径） | `WORK_DIR` `TASK_DIR` `REPORT_FILE` | 每次拉起开发，追加在 `dev_implement.md` 渲染结果之后 |
+| `chat_image_only_note.md` | 用户只发图片、没写文字时的占位文字 | 无 | `chat.rs::render_for_model`，作为 `MESSAGE` 开头 |
+| `chat_image_entry.md` | 图片清单的编号行格式 | `INDEX` `PATH` | `chat.rs::image_list` 逐条渲染，拼入 `chat_image_list.md` 的 `{{IMAGE_ENTRIES}}` |
+| `chat_image_list.md` | 图片清单头尾说明（读图工具提醒） | `IMAGE_ENTRIES` | 聊天带图片时拼在 `MESSAGE` 末尾 |
+| `context_existing_merge.md` | 说明书已存在：先读再增量合并，不推倒重写 | `BYTES` | 项目 `AGENTS.md` 已存在时填入 `pm_context.md` 的 `{{EXISTING_RULE}}` |
+| `context_existing_create.md` | 说明书不存在：直接创建 | 无 | 项目 `AGENTS.md` 不存在时填入 `{{EXISTING_RULE}}` |
+
+## 约定
+
+- 「发不发、发哪份」的运行时判断（只读/可写分支、重试轮次、补答标志）留在 `orchestrator.rs`，**判断逻辑不写进模板**；模板只承载文字。
+- 动态量（路径、令牌、接口地址、失败原因、状态名）一律用 `{{KEY}}` 占位符，不允许写死示例值。
+- 嵌套渲染顺序固定：先渲染 `background_rule.md`，再作为 `{{BACKGROUND_RULE}}` 嵌入 `control_rule.md`。

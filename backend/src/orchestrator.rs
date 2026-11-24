@@ -376,7 +376,7 @@ impl Runner {
         }
     }
 
-    async fn run_pm(&mut self, stage: &str, prompt: String) -> Result<AgentRunResult> {
+    async fn run_pm(&mut self, stage: &str, rendered: prompts::RenderedPrompt) -> Result<AgentRunResult> {
         // 同一任务的 PM 会话一次只能有一个进程：只读聊天与后台复审不会互相踩上下文。
         let gate = self.pm_gate.clone();
         let _gate = match gate.as_ref() {
@@ -389,7 +389,9 @@ impl Runner {
             kind: AgentKind::Pm,
             cli,
             stage: stage.to_string(),
-            prompt,
+            template: rendered.template,
+            vars: rendered.vars,
+            prompt: rendered.text,
             cwd: self.ws.root.clone(),
             log_dir: self.ws.logs_dir(),
             timeout_minutes: self
@@ -438,7 +440,7 @@ impl Runner {
     async fn run_dev(
         &mut self,
         stage: &str,
-        prompt: String,
+        rendered: prompts::RenderedPrompt,
         session: Session<'_>,
     ) -> Result<AgentRunResult> {
         let cli = self.dev_cli();
@@ -447,7 +449,9 @@ impl Runner {
             kind: AgentKind::Dev,
             cli,
             stage: stage.to_string(),
-            prompt,
+            template: rendered.template,
+            vars: rendered.vars,
+            prompt: rendered.text,
             // 开发直接在用户的项目目录里写代码，不在调度器的元数据目录里。
             cwd: self.ws.code_dir(),
             log_dir: self.ws.logs_dir(),
@@ -563,19 +567,20 @@ impl Runner {
 
         let (doc_edit_rule, action_rule) = if readonly {
             (
-                format!(
-                    "当前是「{}」阶段，PM 或开发正在执行。你只能只读回答用户问题：可以读文件和 `logs/timeline.md`，不要写任何文件、不要运行修改命令。用户明确要求停下时，执行下面的停止接口。",
-                    self.state.status.label()
+                prompts::render(
+                    prompts::CHAT_DOC_RULE_READONLY,
+                    &[("STATUS", self.state.status.label())],
                 ),
-                format!(
-                    "# 控制接口\n\n停止开发（任务回到空闲，旧任务作废；用户明确说「停下/别做了/取消」时才用）：\n\n```bash\ncurl -s -o - -w '\\n%{{http_code}}' -X POST {control_base}/stop \\\n  -H \"X-AiTeam-Token: {token}\"\n```\n\n只有返回 202 才能说「已受理停止」；返回 409 时把 `error` 里的中文原因转述给用户，不要反复试探。没有「暂停/继续」的概念：停止就是停止，想让开发接着干就重新派单。\n"
+                prompts::render(
+                    prompts::CHAT_ACTION_RULE_READONLY,
+                    &[("BASE", &control_base), ("TOKEN", &token)],
                 ),
             )
         } else {
             (
-                format!(
-                    "当前是「{}」阶段。你可以直接回答用户。只改文档、README、CHANGELOG、会话说明时自己动手；**不要改项目源码**，任何代码改动都走下面的控制接口。",
-                    self.state.status.label()
+                prompts::render(
+                    prompts::CHAT_DOC_RULE_WRITABLE,
+                    &[("STATUS", self.state.status.label())],
                 ),
                 control_rule(&control_base, &token, &docs_dir, &self.ws.display_root()),
             )
@@ -583,7 +588,7 @@ impl Runner {
 
         let recent = self.ws.recent_timeline(12);
         let prototype_dir = self.ws.prototype_display();
-        let mut prompt = prompts::render(
+        let mut rendered = prompts::render_meta(
             prompts::PM_CHAT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -602,10 +607,10 @@ impl Runner {
             ],
         );
         if retried {
-            prompt.push_str("\n\n这是对最后一条用户消息的补答（上一轮没有拿到你的回复）；不要要求用户重复输入。\n");
+            rendered.push_str(&format!("\n\n{}", prompts::CHAT_RETRY_NOTE));
         }
 
-        let result = match self.run_pm("chat", prompt).await {
+        let result = match self.run_pm("chat", rendered).await {
             Ok(result) => result,
             Err(err) => {
                 if readonly {
@@ -685,7 +690,7 @@ impl Runner {
         let retries = self.cfg.config.artifact_retry;
         let mut last_reason = String::new();
         for attempt in 0..=retries {
-            let mut prompt = prompts::render(
+            let mut rendered = prompts::render_meta(
                 prompts::PM_DOCS,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -695,12 +700,13 @@ impl Runner {
                 ],
             );
             if attempt > 0 {
-                prompt.push_str(&format!(
-                    "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请修正后重写三份文档。\n"
+                rendered.push_str(&format!(
+                    "\n\n{}",
+                    prompts::render(prompts::RETRY_DOCS, &[("REASON", &last_reason)])
                 ));
             }
 
-            let result = match self.run_pm(&format!("docs-{}", attempt + 1), prompt).await {
+            let result = match self.run_pm(&format!("docs-{}", attempt + 1), rendered).await {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
@@ -774,7 +780,7 @@ impl Runner {
         let mut last_reason = String::new();
         let mut validated = false;
         for attempt in 0..=retries {
-            let mut prompt = prompts::render(
+            let mut rendered = prompts::render_meta(
                 prompts::PM_PROTOTYPE,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -785,13 +791,14 @@ impl Runner {
                 ],
             );
             if attempt > 0 {
-                prompt.push_str(&format!(
-                    "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请补齐后重新产出完整交接包（HTML + tokens.css + DESIGN.md）。\n"
+                rendered.push_str(&format!(
+                    "\n\n{}",
+                    prompts::render(prompts::RETRY_PROTOTYPE, &[("REASON", &last_reason)])
                 ));
             }
 
             let result = match self
-                .run_pm(&format!("prototype-{}", attempt + 1), prompt)
+                .run_pm(&format!("prototype-{}", attempt + 1), rendered)
                 .await
             {
                 Ok(result) => result,
@@ -932,17 +939,16 @@ impl Runner {
             let bytes = std::fs::metadata(&target)
                 .map(|meta| meta.len())
                 .unwrap_or(0);
-            format!(
-                "# 已有文件\n\n`AGENTS.md` 已存在（{bytes} 字节）。**先完整读一遍**，保留里面人工撰写的内容和仍然正确的结论，只更新过期、缺失的部分；不要推倒重写，不确定的段落原样保留。\n"
-            )
+            let bytes = bytes.to_string();
+            prompts::render(prompts::CONTEXT_EXISTING_MERGE, &[("BYTES", &bytes)])
         } else {
-            "# 已有文件\n\n`AGENTS.md` 目前不存在，直接创建。\n".to_string()
+            prompts::CONTEXT_EXISTING_CREATE.to_string()
         };
 
         let retries = self.cfg.config.artifact_retry;
         let mut last_reason = String::new();
         for attempt in 0..=retries {
-            let mut prompt = prompts::render(
+            let mut rendered = prompts::render_meta(
                 prompts::PM_CONTEXT,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -953,13 +959,14 @@ impl Runner {
                 ],
             );
             if attempt > 0 {
-                prompt.push_str(&format!(
-                    "\n\n# 上一次没有通过校验\n\n{last_reason}\n\n请补全后重写。\n"
+                rendered.push_str(&format!(
+                    "\n\n{}",
+                    prompts::render(prompts::RETRY_CONTEXT, &[("REASON", &last_reason)])
                 ));
             }
 
             let result = match self
-                .run_pm(&format!("context-{}", attempt + 1), prompt)
+                .run_pm(&format!("context-{}", attempt + 1), rendered)
                 .await
             {
                 Ok(result) => result,
@@ -1020,7 +1027,7 @@ impl Runner {
         // 每次拉起开发都新开一份编号报告：开发不写，本轮就没有完成证据。
         let report_round = self.ws.next_dev_report_round();
         let report_file = self.ws.dev_report_display(report_round);
-        let mut prompt = prompts::render(
+        let mut rendered = prompts::render_meta(
             prompts::DEV_IMPLEMENT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1031,10 +1038,16 @@ impl Runner {
                 ("BACKGROUND_RULE", &background),
             ],
         );
-        prompt.push_str(&format!(
-            "\n\n# 交付边界\n\n- 只改项目目录 `{}` 里的源码；\n- 不要动 `{}/docs` 和 `input/`；\n- 完成报告写到 `{report_file}`（本轮专属文件，不要写到别的报告里）。\n",
-            self.ws.code_display(),
-            self.ws.display_root()
+        rendered.push_str(&format!(
+            "\n\n{}",
+            prompts::render(
+                prompts::DEV_DELIVERY_BOUNDARY,
+                &[
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("REPORT_FILE", &report_file),
+                ]
+            )
         ));
 
         let session_id = self.state.dev_session_id.clone();
@@ -1044,7 +1057,7 @@ impl Runner {
         };
         // 派过几次活就用第几份日志，别让第二轮的提示词覆盖第一轮。
         let round = self.ws.assign_round().max(1);
-        let result = match self.run_dev(&format!("dev-{round}"), prompt, session).await {
+        let result = match self.run_dev(&format!("dev-{round}"), rendered, session).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -1251,7 +1264,7 @@ impl Runner {
         let review_path = self.ws.review_path(round);
         let report_file = self.ws.latest_dev_report().display().to_string();
 
-        let prompt = prompts::render(
+        let rendered = prompts::render_meta(
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1264,7 +1277,7 @@ impl Runner {
             ],
         );
 
-        let mut result = match self.run_pm(&format!("review-{round}"), prompt).await {
+        let mut result = match self.run_pm(&format!("review-{round}"), rendered).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -1299,7 +1312,7 @@ impl Runner {
             }
             self.reporter
                 .warn("未解析到 CHECK 结论行，向 PM 补发一次结论格式指令");
-            let recheck_prompt = prompts::render(
+            let recheck = prompts::render_meta(
                 prompts::PM_RECHECK,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -1307,7 +1320,7 @@ impl Runner {
                 ],
             );
             match self
-                .run_pm(&format!("review-{round}-recheck"), recheck_prompt)
+                .run_pm(&format!("review-{round}-recheck"), recheck)
                 .await
             {
                 Ok(recheck) => {
@@ -1342,7 +1355,7 @@ impl Runner {
         if !review_path.is_file() {
             self.reporter
                 .warn("PM 没有写检查报告文件，调度器要求 PM 补写");
-            let remind_prompt = prompts::render(
+            let remind = prompts::render_meta(
                 prompts::PM_REVIEW_REMIND,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -1352,7 +1365,7 @@ impl Runner {
                 ],
             );
             match self
-                .run_pm(&format!("review-{round}-report"), remind_prompt)
+                .run_pm(&format!("review-{round}-report"), remind)
                 .await
             {
                 Ok(remind) => {
@@ -1434,7 +1447,7 @@ impl Runner {
             self.ws.dev_report_with_run_guide()
         };
         let prev_report = self.ws.relative_display(&prev_report.display().to_string());
-        let prompt = prompts::render(
+        let rendered = prompts::render_meta(
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1455,7 +1468,7 @@ impl Runner {
             _ => Session::ContinueLatest,
         };
         let fix_result = match self
-            .run_dev(&format!("fix-{reject_no}"), prompt, session)
+            .run_dev(&format!("fix-{reject_no}"), rendered, session)
             .await
         {
             Ok(result) => result,
@@ -1704,7 +1717,7 @@ impl Runner {
         };
         let report_file = self.ws.latest_dev_report().display().to_string();
         let first_report = self.ws.dev_report_with_run_guide().display().to_string();
-        let prompt = prompts::render(
+        let rendered = prompts::render_meta(
             prompts::PM_DELIVER,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1717,7 +1730,7 @@ impl Runner {
         );
         self.state.begin_job("deliver", "pm");
         self.save()?;
-        let result = self.run_pm("deliver", prompt).await;
+        let result = self.run_pm("deliver", rendered).await;
         self.state.end_job();
         self.save()?;
         let result = match result {
@@ -1788,46 +1801,13 @@ fn docs_summary(text: &str) -> String {
     text.replace("DOCS: DONE", "").trim().to_string()
 }
 
-/// 长跑进程规则：PM 与开发共用一份措辞，避免两边说法漂移。
-/// `{{EXEC_BASE}}` 是完整的托管接口地址（含任务 ID）。
-const BACKGROUND_RULE: &str = r#"**判定标准只有一条：本轮结束之后，它还要不要继续活着。**
-
-| 情况 | 例子 | 怎么做 |
-| --- | --- | --- |
-| 会一直运行、占端口、命令不返回 | `npm run dev`、`vite`、`uvicorn app:app`、数据库、编译好的 `server.exe` | 交给框架托管 |
-| 会自己结束、能拿到退出码 | `npm run build`、`cargo test`、`git status`、`curl` 自测、一次性脚本 | 自己跑，不要走接口 |
-
-交给框架托管（进程直接由框架拉起，不在你的进程树里，你退出不影响它）：
-
-```bash
-curl -s -o - -w '\n%{http_code}' -X POST {{EXEC_BASE}} \
-  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"cmd":"npm run dev","name":"dev-server","port":5173}'
-```
-
-后端接口服务同理，`cmd` 换成它自己的启动命令：`{"cmd":"cargo run","cwd":"F:/proj/backend","name":"backend-svr","port":8080}`。
-
-- `cmd` 是完整命令行；`name` 决定日志文件名（同名只能有一个，要重启先 stop）；`cwd` 省略时就是项目目录，显式指定必须落在项目目录内；
-- **`port` 是占端口的服务必须带的字段**（页面、后端接口、数据库、预览服务都算）：填它最终监听的那个端口（数字）。不填，用户在遥测面板上就看不到、也点不开这个服务；只有根本不监听端口的（一次性脚本、命令行工具、数据迁移）才不填，拿不准就填——填错顶多打不开，不填用户什么都看不到；
-- `port` **只用于界面展示与点击访问，框架不会拿它启动进程**：真实监听哪个端口仍由 `cmd` 决定，`cmd` 里该写端口照样写（`npm run dev -- --port 9511` 这种照写）；
-- **台账按项目共享**：同一项目的所有会话查 `/exec` 看到的是同一份列表，能互相停掉对方的进程。不要去排查、也不要向用户解释「这是哪个会话启动的」——进程属于项目，不属于会话；
-- **Windows 的 `cmd` 不认 `./` 这种前缀**（会报「'.' 不是内部或外部命令」）：要么写完整路径 `F:/proj/server/target/debug/app.exe`，要么写 `.\\target\\debug\\app.exe`；
-- 要指定端口就写在 cmd 里：`{"cmd":"set PORT=8082&& F:/proj/server/target/debug/app.exe"}`。框架不会替项目设 `PORT`（启动前会把它清掉），所以不写就是项目自己的默认端口；
-- 返回 202 + `pid` + `log`。**判断依据是下面两样，不是“日志有没有字”**：
-  1. 查状态：`curl -s {{EXEC_BASE}} -H "X-AiTeam-Token: {{TOKEN}}"`，看 `running` 与 `exitCode`；
-  2. 日志里出现 `进程退出（PID x，退出码 y）` 就是它自己退出了，`y` 非 0 说明启动失败。
-  然后在日志里找监听证据（如 `Listening on 127.0.0.1:5173`），或用 `curl` 打端口确认；
-- 同一服务**最多重启 2 次**。还起不来就把日志最后 20 行贴给用户，说清是端口被占、缺依赖还是路径不对，不要继续换参数硬试；
-- 停掉：`curl -s -o - -w '\n%{http_code}' -X POST {{EXEC_BASE}}/stop -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"name":"dev-server"}'`；端口被占时先 stop 再 start；
-- 停止一律走上面的接口，**不要用 `taskkill` / `Stop-Process` / `pkill` 收尾**；
-- 在自己 shell 里起的服务会随本轮结束被回收，CLI 的沙箱也会拦下 `start` / `Start-Process` / WMI 这类「创建分离进程」的动作——别在这上面浪费轮次。
-"#;
-
-/// 把长跑进程规则渲染成提示词片段：`exec_base` 指向 `/control/exec`。
+/// 渲染长跑进程规则片段（正文在 backend/prompts/background_rule.md）：
+/// `exec_base` 指向 `/control/exec`。PM 与开发共用一份措辞，避免两边说法漂移。
 fn background_rule(exec_base: &str, token: &str) -> String {
-    BACKGROUND_RULE
-        .replace("{{EXEC_BASE}}", exec_base)
-        .replace("{{TOKEN}}", token)
+    prompts::render(
+        prompts::BACKGROUND_RULE,
+        &[("EXEC_BASE", exec_base), ("TOKEN", token)],
+    )
 }
 
 /// 路径转正斜杠展示：Windows 的 `Path::display()` 给反斜杠，
@@ -1836,109 +1816,22 @@ fn display_forward(path: &std::path::Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
-/// PM 在讨论阶段可用的控制接口说明（模板替换，避免 format! 的括号转义）。
-const CONTROL_RULE: &str = r#"# 控制接口（你唯一的执行方式）
-
-## 1. 先判断走哪条路
-
-- **小改动**（文案、标题、配置，或 1~2 个文件、20 行以内）：直接调「开发」接口，**不要写文档**；
-- **大任务**（新功能、跨文件、需求还不清楚）：**先问用户「要不要我先整理需求文档给你审」**，用户同意后才调「整理文档」接口；文档写完会停下来等审核；
-- **大任务且涉及界面**：文档审核通过后，可以再问用户「要不要我先画原型图给你看」，用户同意后才调「画原型」接口；原型画完也会停下来等审核，用户说「可以开发」再调「开发」；**用户明确指定顺序时（例如「先出原型图给我审，别写文档」）按用户说的做**，不要拿文档流程挡回去；
-- **用户没同意写文档，就不要调 `/plan`**；用户没同意画原型，就不要调 `/prototype`；
-- **只改文档**（`{{DOCS_DIR}}/`、README.md、CHANGELOG.md、会话说明）：自己改，不调接口。
-
-## 2. 派发开发（不写文档）
-
-`goal` 是**你写给开发的任务书**，会原样落成 `assign/ASSIGN.md`，开发只按它干活。
-用户原话**不会**转给开发，所以必须由你整理成「目标 / 范围 / 不做 / 验收」四段，少写会被 400 拒掉。
-
-```bash
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
-  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"goal":"目标：把首页提交按钮改成红色。\n范围：只改 index.html 里 .btn-submit 的颜色，桌面端与手机端都要生效。\n不做：不动按钮尺寸、位置和文案。\n验收：首页按钮显示为红色，宽高与改动前一致。","reason":"用户要求改按钮颜色，属小改动，不需要文档"}'
-```
-
-`new_session: true` 让开发丢弃旧 CLI 会话、从全新对话执行本次任务书（旧会话不删除，只是不再续用）；默认不传。什么时候该传，见下方 `# 规则` 里「开发会话的切与不切」。
-
-**有原型时，任务书里必须写明本次原型目录**（`docs/prototype/<日期>-<功能名>/`）：原型按功能分目录存放，历次版本并存，不写清楚开发会读错版本或漏读规格。
-
-需要切新会话时，`new_session` 必须是和 `goal`、`reason` 并列的 JSON 布尔字段：
-
-```bash
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/dev \
-  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"goal":"（任务书，同上四段式）","reason":"新需求与已交付功能无关，切新会话","new_session":true}'
-```
-
-把它写进 `reason` 的文字里是无效的——服务器只认 JSON 字段。
-
-## 3. 整理文档（写完就停，不自动开发）
-
-```bash
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/plan \
-  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"goal":"要整理的需求","fresh":true}'
-```
-
-`fresh: true` 先归档旧文档再重写；`fresh: false` 在现有文档上继续。
-
-## 4. 画原型图（写完就停，不自动开发）
-
-```bash
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/prototype \
-  -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" \
-  -d '{"feature":"首页轮播图","goal":"要画哪些页面","reason":"为什么需要原型"}'
-```
-
-- `feature` 是**本次原型改的功能名**，必填：短（4~12 字）、不带日期、不带 `/`，例如「首页轮播图」「订单列表」「登录」；
-- 框架据此建独立目录 `docs/prototype/<yyyyMMdd>-<功能名>/`（在项目工作目录下），本次所有页面、`tokens.css`、`DESIGN.md` 都写进这个目录；同一天再画同一个功能会自动加 `-2`、`-3`，**绝不覆盖上一版**；
-- 画完会停下等用户审核，用户说「可以开发」再调 `/dev`。返回给用户的文件按钮就是本次目录里的文件。
-
-## 5. 起服务（用户说「把项目跑起来」「我要看效果」「打开看看」）
-
-**不用派给开发，也不要自己在 shell 里跑**：你的进程本轮回复结束就退出，服务会被一起带走。直接调托管接口，服务由框架拉起：
-
-{{BACKGROUND_RULE}}
-
-## 6. 查询进度 / 停止 / 提交
-
-```bash
-curl -s {{BASE}}/status -H "X-AiTeam-Token: {{TOKEN}}"
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/stop -H "X-AiTeam-Token: {{TOKEN}}"
-curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/commit -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"comment":"feat(list): 试题列表增加按科目筛选"}'
-```
-
-**这条命令必须写成一行**：Windows 下 shell 不认 `\` 续行，断行会让 `\` 变成 curl 的字面参数、整条命令失败。
-
-- `/status` 返回 `state`（idle/running/queued/delivered）、`stage`、`agent`、`chatRunning`；判断「有没有人在跑」要看 `agent` 与 `chatRunning`，不要只看 `state`；
-- `/stop` **停止开发进程**（任务回到空闲，旧任务作废）。只有一种情况允许调它：**用户明确说「停下 / 别做了 / 取消这次开发」**。不满足就不要调 `/stop`，更**不要拿 `/stop` 试探状态**：没有在跑的开发时它会返回 409；
-- `/commit` **必须带 `comment`**：一句话说清本次改了什么，它会原样变成 git 提交说明，没有 `comment` 直接 400。写之前先看 `{{TASK_DIR}}/report/REPORT.md` 的「完成清单」和本轮对话，参考格式 `类型(范围): 做了什么`。**禁止**写时间戳、禁止抄用户原话、禁止只写「提交」「更新代码」这类空话，也不要塞 URL 或端口号；
-- `/commit` 返回 409 是「没有可提交的改动」或「项目不是 git 仓库」，把 `error` 原样告诉用户，不要改口说「已提交」；
-- **没有「暂停」这个概念**：停止就是停止，没有「冻结后原样复活」。想继续，就重新派单（开发会按最新任务书和磁盘上已有的成果对齐着干，不会从零重来）；
-- **开发正在跑、而你想换任务书时，直接调 `/dev` 派新单即可**：框架会立即停掉旧开发、替换任务书并重启（事件流会出现「PM 派发了新任务书，替换了执行中的旧任务」），不需要先停再派，也不会被「正在运行中」拒绝，且**不等你说完话就生效**。
-
-# 返回值语义（必须遵守）
-
-- **202 `/dev` 立即生效**：**无论开发空闲还是正在跑，都不等你说完话就启动**——空闲时立刻拉起开发，正在跑时立刻停旧换单重启。受理不等于做完，产物以磁盘文件与框架事件为准；
-- **202 `/plan`**：只能说「已开始整理需求文档，写完会自动通知你」；只有框架事件「三份文档已生成」出现后，才能说文档已生成；
-- **202 `/prototype`**：只能说「已开始画原型图，画完会自动通知你」；只有框架事件「原型已生成」出现后，才能说原型已生成；
-- **202 `/stop`**：只代表「已受理」，开发真正停下以框架事件为准；
-- **任何「已生成 / 已完成 / 已交付」都必须有证据**：要么是磁盘上真实存在的文件，要么是框架写入的事件；202 不是证据，你的推测更不是；
-- **400**：派工单太短或不合格，按 `error` 提示把「目标 / 范围 / 不做 / 验收」写全后重发，不要照抄用户原话；
-- **409**：把 `error` 里的中文原因原样转述（例如「PM 正在回复，请稍候」），不得声称已派发；
-- **401**：令牌不对，告诉用户鉴权失败，不要反复重试。
-"#;
-
+/// 渲染 PM 控制接口说明（正文在 backend/prompts/control_rule.md），
+/// 内部嵌套已渲染的长跑进程规则。
 fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> String {
-    CONTROL_RULE
-        .replace("{{BASE}}", base)
-        .replace("{{TOKEN}}", token)
-        .replace("{{DOCS_DIR}}", docs_dir)
-        .replace("{{TASK_DIR}}", task_dir)
-        .replace(
-            "{{BACKGROUND_RULE}}",
-            &background_rule(&format!("{base}/exec"), token),
-        )
+    prompts::render(
+        prompts::CONTROL_RULE,
+        &[
+            ("BASE", base),
+            ("TOKEN", token),
+            ("DOCS_DIR", docs_dir),
+            ("TASK_DIR", task_dir),
+            (
+                "BACKGROUND_RULE",
+                &background_rule(&format!("{base}/exec"), token),
+            ),
+        ],
+    )
 }
 
 #[cfg(test)]

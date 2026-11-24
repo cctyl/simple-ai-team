@@ -11,6 +11,7 @@ use crate::config::CliKind;
 use crate::protocol::one_line;
 use crate::timeline::Reporter;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
@@ -99,6 +100,10 @@ pub struct AgentInvocation {
     /// 实际启动的 CLI 类型，决定事件流解析方式（与 kind 角色正交）。
     pub cli: CliKind,
     pub stage: String,
+    /// 本轮提示词的主模板名（prompts.rs 里的常量名），随注入记录留档。
+    pub template: &'static str,
+    /// 本轮注入的占位符变量，随注入记录留档（正文追加的片段不在此列）。
+    pub vars: Vec<(String, String)>,
     pub prompt: String,
     pub cwd: PathBuf,
     pub log_dir: PathBuf,
@@ -185,6 +190,76 @@ impl From<String> for AgentAction {
     }
 }
 
+/// 一条提示词注入记录：`logs/prompts.jsonl` 的每一行。
+///
+/// 每次框架给 agent（PM / 开发）注入提示词都追加一条，排查「agent 到底
+/// 收到了什么」时，这里是唯一完整台账；单次存档在 `{stage}.prompt.md`。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PromptRecord {
+    /// 本会话内的递增序号（从 1 起）。
+    pub seq: usize,
+    /// 注入时刻（本地时间）。
+    pub at: String,
+    /// 角色：pm / dev。
+    pub role: String,
+    /// 实际启动的 CLI：pi / codebuddy / opencode。
+    pub cli: String,
+    /// 日志阶段名（chat、dev-2、review-1 …）。
+    pub stage: String,
+    /// 主模板名（prompts.rs 的常量名）。
+    pub template: String,
+    /// 提示词正文字符数。
+    pub chars: usize,
+    /// 注入的占位符变量（键值对）。
+    pub vars: Vec<(String, String)>,
+    /// 渲染后的完整提示词。
+    pub prompt: String,
+}
+
+/// 把本次注入追加进 `logs/prompts.jsonl`。失败只告警不阻断：记录是排查
+/// 用的副产物，不能因为它影响 agent 本轮执行。
+fn append_prompt_record(invocation: &AgentInvocation, reporter: &Reporter) {
+    let path = invocation.log_dir.join("prompts.jsonl");
+    let seq = std::fs::read_to_string(&path)
+        .map(|raw| raw.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
+        + 1;
+    let cli = match invocation.cli {
+        CliKind::Pi => "pi",
+        CliKind::Codebuddy => "codebuddy",
+        CliKind::Opencode => "opencode",
+    };
+    let record = PromptRecord {
+        seq,
+        at: crate::state::timestamp(),
+        role: invocation.kind.id().to_string(),
+        cli: cli.to_string(),
+        stage: invocation.stage.clone(),
+        template: invocation.template.to_string(),
+        chars: invocation.prompt.chars().count(),
+        vars: invocation.vars.clone(),
+        prompt: invocation.prompt.clone(),
+    };
+    let line = match serde_json::to_string(&record) {
+        Ok(line) => line,
+        Err(err) => {
+            reporter.warn(&format!("提示词记录序列化失败：{err}"));
+            return;
+        }
+    };
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(err) = result {
+        reporter.warn(&format!(
+            "提示词记录写入失败（{}）：{err}",
+            path.display()
+        ));
+    }
+}
+
 enum AgentEvent {
     Action(AgentAction),
 }
@@ -206,6 +281,7 @@ pub async fn run(
         .join(format!("{}.prompt.md", invocation.stage));
     std::fs::write(&prompt_path, &invocation.prompt)
         .with_context(|| format!("写入提示词存档失败：{}", prompt_path.display()))?;
+    append_prompt_record(&invocation, reporter);
 
     let stdout_log = invocation
         .log_dir

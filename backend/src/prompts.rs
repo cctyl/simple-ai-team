@@ -12,6 +12,24 @@ pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 
+/// 片段模板：由 orchestrator 按运行时状态选择或追加。正文同样只存在于 md，
+/// 代码只负责判断「发不发、发哪份」并填占位符；索引见 backend/prompts/index.md。
+pub const CHAT_DOC_RULE_READONLY: &str = include_str!("../prompts/chat_doc_rule_readonly.md");
+pub const CHAT_ACTION_RULE_READONLY: &str = include_str!("../prompts/chat_action_rule_readonly.md");
+pub const CHAT_DOC_RULE_WRITABLE: &str = include_str!("../prompts/chat_doc_rule_writable.md");
+pub const CHAT_RETRY_NOTE: &str = include_str!("../prompts/chat_retry_note.md");
+pub const BACKGROUND_RULE: &str = include_str!("../prompts/background_rule.md");
+pub const CONTROL_RULE: &str = include_str!("../prompts/control_rule.md");
+pub const RETRY_DOCS: &str = include_str!("../prompts/retry_docs.md");
+pub const RETRY_PROTOTYPE: &str = include_str!("../prompts/retry_prototype.md");
+pub const RETRY_CONTEXT: &str = include_str!("../prompts/retry_context.md");
+pub const DEV_DELIVERY_BOUNDARY: &str = include_str!("../prompts/dev_delivery_boundary.md");
+pub const CHAT_IMAGE_ONLY_NOTE: &str = include_str!("../prompts/chat_image_only_note.md");
+pub const CHAT_IMAGE_ENTRY: &str = include_str!("../prompts/chat_image_entry.md");
+pub const CHAT_IMAGE_LIST: &str = include_str!("../prompts/chat_image_list.md");
+pub const CONTEXT_EXISTING_MERGE: &str = include_str!("../prompts/context_existing_merge.md");
+pub const CONTEXT_EXISTING_CREATE: &str = include_str!("../prompts/context_existing_create.md");
+
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = template.to_string();
@@ -19,6 +37,37 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
         out = out.replace(&format!("{{{{{key}}}}}"), value);
     }
     out
+}
+
+/// 一次「主模板」渲染的完整档案：模板名、注入变量、渲染结果。
+///
+/// 「提示词」页签靠它回答两个排查问题：这轮发给 agent 的是哪份模板、
+/// 每个占位符注入了什么。`text` 是真正发给 agent 的正文；调用方往正文
+/// 追加片段模板（如重试原因、交付边界）时直接改 `text`，记录里以
+/// 主模板名为准，追加部分在全文里本来就能看到。
+pub struct RenderedPrompt {
+    pub template: &'static str,
+    pub vars: Vec<(String, String)>,
+    pub text: String,
+}
+
+impl RenderedPrompt {
+    /// 追加片段（重试原因、交付边界等）：只改正文，档案里的主模板名不变。
+    pub fn push_str(&mut self, extra: &str) {
+        self.text.push_str(extra);
+    }
+}
+
+/// 与 [`render`] 相同，但把模板名与变量一并留档。
+pub fn render_meta(template: &'static str, vars: &[(&str, &str)]) -> RenderedPrompt {
+    RenderedPrompt {
+        template,
+        vars: vars
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+        text: render(template, vars),
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +150,13 @@ mod tests {
             ("REPORT_FILE", "report/REPORT-1.md"),
             ("PREV_REPORT_FILE", "report/REPORT-1.md"),
             ("FIRST_REPORT_FILE", "report/REPORT-1.md"),
+            ("BASE", "http://base"),
+            ("EXEC_BASE", "http://base/exec"),
+            ("TOKEN", "tk"),
+            ("BYTES", "123"),
+            ("INDEX", "1"),
+            ("PATH", "p.png"),
+            ("IMAGE_ENTRIES", "1. p.png\n"),
         ];
         for template in [
             PM_CHAT,
@@ -113,6 +169,21 @@ mod tests {
             PM_DELIVER,
             DEV_IMPLEMENT,
             DEV_FIX,
+            CHAT_DOC_RULE_READONLY,
+            CHAT_ACTION_RULE_READONLY,
+            CHAT_DOC_RULE_WRITABLE,
+            CHAT_RETRY_NOTE,
+            BACKGROUND_RULE,
+            CONTROL_RULE,
+            RETRY_DOCS,
+            RETRY_PROTOTYPE,
+            RETRY_CONTEXT,
+            DEV_DELIVERY_BOUNDARY,
+            CHAT_IMAGE_ONLY_NOTE,
+            CHAT_IMAGE_ENTRY,
+            CHAT_IMAGE_LIST,
+            CONTEXT_EXISTING_MERGE,
+            CONTEXT_EXISTING_CREATE,
         ] {
             let rendered = render(template, &vars);
             assert!(
@@ -124,5 +195,40 @@ mod tests {
                     .unwrap_or_default()
             );
         }
+    }
+
+    /// 片段模板渲染冒烟检查：关键标记出现、嵌套的背景规则成功嵌入。
+    #[test]
+    fn fragment_templates_render_key_markers() {
+        let bg = render(
+            BACKGROUND_RULE,
+            &[("EXEC_BASE", "http://b/exec"), ("TOKEN", "tk")],
+        );
+        assert!(bg.contains("http://b/exec"));
+        assert!(bg.contains("X-AiTeam-Token: tk"));
+        assert!(!bg.contains("{{"));
+
+        let control = render(
+            CONTROL_RULE,
+            &[
+                ("BASE", "http://b"),
+                ("TOKEN", "tk"),
+                ("DOCS_DIR", "D"),
+                ("TASK_DIR", "T"),
+                ("BACKGROUND_RULE", &bg),
+            ],
+        );
+        assert!(control.contains("# 控制接口（你唯一的执行方式）"));
+        assert!(control.contains("-X POST http://b/dev"));
+        assert!(control.contains("判定标准只有一条"));
+        assert!(!control.contains("{{"));
+
+        let boundary = render(
+            DEV_DELIVERY_BOUNDARY,
+            &[("WORK_DIR", "W"), ("TASK_DIR", "T"), ("REPORT_FILE", "R")],
+        );
+        assert!(boundary.contains("`W` 里的源码"));
+        assert!(boundary.contains("`T/docs`"));
+        assert!(boundary.contains("`R`"));
     }
 }

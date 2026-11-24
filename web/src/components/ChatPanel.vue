@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { api, type ActivityEvent, type ChatDraftImage, type ChatMessage, type Task } from '../api'
+import { api, type ActivityEvent, type ChatDraftImage, type ChatMessage, type PromptRecord, type Task } from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
@@ -17,6 +17,13 @@ const props = defineProps<{
   traceStart: number
   /** 轨迹正在翻页（挡住滚动期间的重复请求）。 */
   traceLoading: boolean
+  /**
+   * 提示词注入记录整表：框架每次给 PM / 开发注入提示词的完整档案。
+   * 切到「提示词」页签时由上层重拉，这里只做展示与本地筛选。
+   */
+  promptRecords: PromptRecord[]
+  /** 提示词记录拉取中。 */
+  promptLoading: boolean
   pendingMessage?: string | null
   sending: boolean
   /** 排队等待发送的消息条数（执行中发消息不再被拦，直接排队）。 */
@@ -50,6 +57,8 @@ const emit = defineEmits<{
   traceNewer: []
   /** 「回到最新」时窗口不在尾部：让上层直接取最后一页。 */
   traceLatest: []
+  /** 切到「提示词」页签：交给上层重拉注入记录整表（记录只增不减）。 */
+  loadPrompts: []
 }>()
 const draft = ref('')
 
@@ -515,13 +524,90 @@ const traceRows = computed<TraceRow[]>(() =>
   })),
 )
 
-const tab = ref<'chat' | 'trace'>('chat')
+const tab = ref<'chat' | 'trace' | 'prompt'>('chat')
 /** 轨迹条数用整条时间线的总数，而不是当前窗口里的行数——它只增不减。 */
-const counts = computed(() => ({ chat: chatRows.value.length, trace: props.traceTotal }))
+const counts = computed(() => ({
+  chat: chatRows.value.length,
+  trace: props.traceTotal,
+  prompt: props.promptRecords.length,
+}))
 /** 上方还有更早的轨迹可翻。 */
 const traceHasOlder = computed(() => props.traceStart > 0)
 /** 下方还有更新的轨迹可翻。 */
 const traceHasNewer = computed(() => props.traceStart + props.events.length < props.traceTotal)
+
+/* ---------- 提示词页签：注入记录的本地筛选、展开与复制 ---------- */
+
+const promptRole = ref<'all' | 'pm' | 'dev'>('all')
+const promptCli = ref('all')
+const promptQuery = ref('')
+/** 当前展开哪条记录（按 seq 定位，同一时刻只展开一条）。 */
+const promptOpen = ref<number | null>(null)
+/** 展开行里的视图：渲染全文 / 注入变量。 */
+const promptView = ref<'prompt' | 'vars'>('prompt')
+/** 复制成功标记：按钮短暂显示「已复制」。 */
+const promptCopied = ref<number | null>(null)
+let promptCopyTimer: number | undefined
+
+/**
+ * CLI 筛选选项：来自本会话实际出现过的 agent，不写死——
+ * 以后接入新 CLI（或某个会话换用别的 agent）时列表自动跟上。
+ */
+const promptCliOptions = computed(() =>
+  [...new Set(props.promptRecords.map((record) => record.cli))].sort(),
+)
+
+const promptRows = computed(() => {
+  const query = promptQuery.value.trim().toLowerCase()
+  return props.promptRecords.filter((record) => {
+    if (promptRole.value !== 'all' && record.role !== promptRole.value) return false
+    if (promptCli.value !== 'all' && record.cli !== promptCli.value) return false
+    if (!query) return true
+    return (
+      record.template.toLowerCase().includes(query) ||
+      record.stage.toLowerCase().includes(query) ||
+      record.prompt.toLowerCase().includes(query)
+    )
+  })
+})
+
+/** 列表行的一句话摘要：跳过空行与 markdown 标题，取第一行正文截断。 */
+function promptSummary(record: PromptRecord): string {
+  const line = record.prompt
+    .split('\n')
+    .map((text) => text.trim())
+    .find((text) => text && !text.startsWith('#'))
+  return (line ?? '').slice(0, 140)
+}
+
+/** 注入时刻是「2026-11-24 19:52:03」，列表里只显示时刻，日期放 title。 */
+function promptTime(at: string): string {
+  return at.length >= 19 ? at.slice(11) : at
+}
+
+/** 切到提示词页签的同时让上层重拉记录：执行中新产生的注入也能带进来。 */
+function openPromptTab() {
+  tab.value = 'prompt'
+  emit('loadPrompts')
+}
+
+function togglePrompt(record: PromptRecord) {
+  if (promptOpen.value === record.seq) {
+    promptOpen.value = null
+    return
+  }
+  promptOpen.value = record.seq
+  promptView.value = 'prompt'
+}
+
+function copyPrompt(record: PromptRecord) {
+  void navigator.clipboard?.writeText(record.prompt).catch(() => {})
+  promptCopied.value = record.seq
+  if (promptCopyTimer) window.clearTimeout(promptCopyTimer)
+  promptCopyTimer = window.setTimeout(() => {
+    promptCopied.value = null
+  }, 1400)
+}
 
 /* ---------- 实时状态：单行原地刷新，不堆叠 ---------- */
 
@@ -559,6 +645,7 @@ onMounted(() => {
 onUnmounted(() => {
   if (ticker) window.clearInterval(ticker)
   if (copyTimer) window.clearTimeout(copyTimer)
+  if (promptCopyTimer) window.clearTimeout(promptCopyTimer)
   window.removeEventListener('keydown', onKeydownEsc)
   window.removeEventListener('pagehide', onPageHide)
   flushDraft(draftTaskId, true)
@@ -598,7 +685,7 @@ const showPending = computed(() => {
 
 /* ---------- 滚动跟随：只有你停在底部时才跟着新数据走 ---------- */
 
-type StreamTab = 'chat' | 'trace'
+type StreamTab = 'chat' | 'trace' | 'prompt'
 
 /** 距底部多少像素内算「停在底部」，留点余量吸收亚像素误差。 */
 const BOTTOM_GAP = 24
@@ -607,11 +694,11 @@ const BOTTOM_GAP = 24
  * 两个页签共用一个滚动容器，但各记各的状态：
  * 在轨迹里上翻、切去对话再切回来，两边的阅读位置都还在原处。
  */
-const pinned = reactive<Record<StreamTab, boolean>>({ chat: true, trace: true })
+const pinned = reactive<Record<StreamTab, boolean>>({ chat: true, trace: true, prompt: true })
 /** 上翻期间新到达的条数，显示在「回到最新」按钮上。 */
-const unseen = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0 })
+const unseen = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0, prompt: 0 })
 /** 离开页签时记下的位置，切回来仍在原处。 */
-const savedTop = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0 })
+const savedTop = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0, prompt: 0 })
 
 const currentPinned = computed(() => pinned[tab.value])
 const currentUnseen = computed(() => unseen[tab.value])
@@ -805,10 +892,13 @@ watch(
     // 换会话等于换了两条流：两边都重新从「停在底部」开始。
     pinned.chat = true
     pinned.trace = true
+    pinned.prompt = true
     unseen.chat = 0
     unseen.trace = 0
+    unseen.prompt = 0
     savedTop.chat = 0
     savedTop.trace = 0
+    savedTop.prompt = 0
     // 待发送的图片跟着各自会话的草稿走，由 `loadDraft` 还原，这里不再统一清空。
     // 轨迹基线归零：切过来的会话如果本来就在跑，直接显示它最后一条动作。
     liveBaseline.value = 0
@@ -878,6 +968,15 @@ function onKeydown(event: KeyboardEvent) {
       >
         轨迹 <span class="n">{{ counts.trace }}</span>
       </button>
+      <button
+        type="button"
+        class="ctab"
+        :class="{ on: tab === 'prompt' }"
+        title="框架注入给 agent 的提示词记录"
+        @click="openPromptTab"
+      >
+        提示词 <span class="n">{{ counts.prompt }}</span>
+      </button>
       <span class="spacer"></span>
       <span v-if="running" class="live-chip"><i></i>执行中</span>
     </div>
@@ -938,6 +1037,119 @@ function onKeydown(event: KeyboardEvent) {
           >
             {{ traceLoading ? '正在加载更新的轨迹…' : '向下滚动加载更新的轨迹' }}
           </button>
+        </template>
+
+        <!-- 提示词：框架注入给 agent 的完整提示词，一行一次注入，点开看全文与变量 -->
+        <template v-else-if="tab === 'prompt'">
+          <div class="prompt-toolbar">
+            <div class="pseg" role="group" aria-label="按角色筛选">
+              <button type="button" :class="{ on: promptRole === 'all' }" @click="promptRole = 'all'">全部</button>
+              <button type="button" :class="{ on: promptRole === 'pm' }" @click="promptRole = 'pm'">PM</button>
+              <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">开发</button>
+            </div>
+            <div v-if="promptCliOptions.length" class="pseg" role="group" aria-label="按 CLI 筛选">
+              <button type="button" :class="{ on: promptCli === 'all' }" @click="promptCli = 'all'">全部 CLI</button>
+              <button
+                v-for="cli in promptCliOptions"
+                :key="cli"
+                type="button"
+                :class="{ on: promptCli === cli }"
+                @click="promptCli = cli"
+              >
+                {{ cli }}
+              </button>
+            </div>
+            <button
+              type="button"
+              class="prompt-refresh"
+              :disabled="promptLoading"
+              title="重新拉取注入记录（执行中的新注入也会带进来）"
+              @click="emit('loadPrompts')"
+            >
+              {{ promptLoading ? '加载中…' : '刷新' }}
+            </button>
+            <label class="prompt-search">
+              <svg viewBox="0 0 24 24" class="i"><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></svg>
+              <input v-model="promptQuery" type="text" placeholder="搜索模板名 / 提示词内容…">
+            </label>
+          </div>
+
+          <div v-if="!promptRows.length && !promptLoading" class="placeholder">
+            <h2>{{ promptRecords.length ? '没有匹配的提示词记录' : '还没有提示词记录' }}</h2>
+            <p>
+              {{
+                promptRecords.length
+                  ? '换个筛选条件试试。'
+                  : '框架每次给 PM / 开发注入提示词都会在这里留档，跑一轮后回来看。'
+              }}
+            </p>
+          </div>
+          <div v-else class="prompt-list">
+            <div
+              v-for="record in promptRows"
+              :key="record.seq"
+              class="prompt-rec"
+              :class="{ open: promptOpen === record.seq }"
+            >
+              <div
+                class="prompt-head"
+                role="button"
+                tabindex="0"
+                :title="`${record.at} · 阶段 ${record.stage} · 点击${promptOpen === record.seq ? '收起' : '展开'}`"
+                @click="togglePrompt(record)"
+                @keydown.enter.prevent="togglePrompt(record)"
+                @keydown.space.prevent="togglePrompt(record)"
+              >
+                <span class="prompt-time">{{ promptTime(record.at) }}</span>
+                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : '开发' }}</span>
+                <span class="prompt-cli">{{ record.cli }}</span>
+                <span class="prompt-tpl">{{ record.template }}</span>
+                <span class="prompt-summary">{{ promptSummary(record) }}</span>
+                <span class="prompt-meta">{{ record.chars }} 字 · #{{ record.seq }}</span>
+                <svg viewBox="0 0 24 24" class="i prompt-chev"><path d="m6 9 6 6 6-6" /></svg>
+              </div>
+              <div v-if="promptOpen === record.seq" class="prompt-body">
+                <div v-if="record.vars.length && promptView === 'prompt'" class="prompt-vars">
+                  <span
+                    v-for="[key, value] in record.vars"
+                    :key="key"
+                    class="prompt-var"
+                    :title="value"
+                  >
+                    <b>{{ key }}</b>
+                    <span>{{ value }}</span>
+                  </span>
+                </div>
+                <div class="prompt-box">
+                  <div class="prompt-box-bar">
+                    <span class="label">{{ promptView === 'prompt' ? '渲染后的完整提示词' : '注入变量' }}</span>
+                    <span class="count">{{ record.chars }} 字符</span>
+                    <span class="spacer"></span>
+                    <div class="pseg" role="group" aria-label="切换视图">
+                      <button type="button" :class="{ on: promptView === 'prompt' }" @click="promptView = 'prompt'">全文</button>
+                      <button type="button" :class="{ on: promptView === 'vars' }" @click="promptView = 'vars'">注入变量</button>
+                    </div>
+                    <button
+                      type="button"
+                      class="prompt-copy"
+                      :class="{ copied: promptCopied === record.seq }"
+                      @click.stop="copyPrompt(record)"
+                    >
+                      {{ promptCopied === record.seq ? '已复制' : '复制' }}
+                    </button>
+                  </div>
+                  <pre v-if="promptView === 'prompt'" class="prompt-pre">{{ record.prompt }}</pre>
+                  <div v-else class="prompt-vars-view">
+                    <div v-for="[key, value] in record.vars" :key="key" class="prompt-kv">
+                      <div class="k">{{ key }}</div>
+                      <div class="v">{{ value }}</div>
+                    </div>
+                    <p v-if="!record.vars.length" class="prompt-kv-empty">这条记录没有留档变量（如压缩指令）。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </template>
 
         <!-- 对话：PM/你的消息与事件 -->

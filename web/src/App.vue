@@ -6,6 +6,7 @@ import {
   type ActivityEvent,
   type ChatMessage,
   type FileEntry,
+  type PromptRecord,
   type Task,
   type Workspace,
 } from './api'
@@ -40,6 +41,12 @@ const traceLoading = ref(false)
 const TRACE_PAGE = 100
 /** 内存里最多保留多少条，超出按滚动方向丢弃另一头。 */
 const TRACE_WINDOW = 300
+/**
+ * 提示词注入记录：整表加载（一个会话几十条、单条几 KB），
+ * 切到「提示词」页签时才拉取，不在首屏占用带宽。
+ */
+const promptRecords = ref<PromptRecord[]>([])
+const promptLoading = ref(false)
 const files = ref<FileEntry[]>([])
 const tab = ref<'tele' | 'files' | 'code' | 'diff'>('tele')
 const selectedPath = ref<string | null>(null)
@@ -522,6 +529,9 @@ function resetTrace() {
   traceTotal.value = 0
   traceStart.value = 0
   traceLoading.value = false
+  // 提示词记录同理：切会话先清空，等用户点到「提示词」页签再重新拉取。
+  promptRecords.value = []
+  promptLoading.value = false
 }
 
 /** 裁到窗口上限，`keep` 决定保留哪一端：看旧内容丢新的，看新内容丢旧的。 */
@@ -916,6 +926,28 @@ async function loadTraceNewer(id: string) {
 
 function loadOlderTrace() {
   if (currentId.value) void loadTraceOlder(currentId.value)
+}
+
+/**
+ * 拉取提示词注入记录整表。用户每次切到「提示词」页签都会触发：
+ * 记录只增不减，重拉一次最省心，也顺便把执行中新产生的记录带进来。
+ */
+async function loadPrompts(id: string) {
+  promptLoading.value = true
+  try {
+    const page = await api.prompts(id)
+    if (currentId.value !== id) return
+    promptRecords.value = page.items
+  } catch (error) {
+    // 读不到不清空已有记录：离线时用户手里的内容别弄丢。
+    if (!isOfflineError(error)) notifyError(error)
+  } finally {
+    if (currentId.value === id) promptLoading.value = false
+  }
+}
+
+function loadCurrentPrompts() {
+  if (currentId.value) void loadPrompts(currentId.value)
 }
 
 function loadNewerTrace() {
@@ -1545,6 +1577,8 @@ onUnmounted(() => {
         :trace-total="traceTotal"
         :trace-start="traceStart"
         :trace-loading="traceLoading"
+        :prompt-records="promptRecords"
+        :prompt-loading="promptLoading"
         :pending-message="pendingForCurrent"
         :sending="sendingHere"
         :queued="queuedForCurrent"
@@ -1561,6 +1595,7 @@ onUnmounted(() => {
         @trace-older="loadOlderTrace"
         @trace-newer="loadNewerTrace"
         @trace-latest="loadTraceTail"
+        @load-prompts="loadCurrentPrompts"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"
       >

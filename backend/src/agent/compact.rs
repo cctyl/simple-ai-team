@@ -169,6 +169,9 @@ async fn codebuddy_compact(
         kind,
         cli: CliKind::Codebuddy,
         stage: stage.to_string(),
+        // 压缩不是模板驱动的调用：没有主模板与变量，记录里留空档。
+        template: "COMPACT",
+        vars: Vec::new(),
         prompt,
         cwd: cwd.to_path_buf(),
         log_dir: logs_dir.to_path_buf(),

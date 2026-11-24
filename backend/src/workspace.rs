@@ -44,6 +44,28 @@ fn git_command() -> Command {
     command
 }
 
+/// 仓库级 git 调用：带上 `-c safe.directory=<项目目录>`。
+/// 项目目录属主与当前用户不同（跨盘、他人目录很常见）时，git 会以
+/// dubious ownership 拒绝一切子命令；只对仓库根声明信任，不动用户全局配置。
+fn repo_git(repo: &Path) -> Command {
+    let mut command = git_command();
+    command.arg("-c").arg(format!(
+        "safe.directory={}",
+        repo.display().to_string().replace('\\', "/")
+    ));
+    command
+}
+
+/// 提取 git 子进程的 stderr，压成一行。git 的真实失败原因（dubious ownership、
+/// 路径不存在等）都在 stderr 里，不透传的话接口只剩一句「git add 失败」让人猜。
+fn git_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).trim().to_string();
+    if text.is_empty() {
+        return "（git 没有输出错误原因）".to_string();
+    }
+    crate::protocol::one_line(&text, 200)
+}
+
 /// 给目录拍一张快照（相对路径 → 大小 + 修改时间）。
 #[allow(dead_code)]
 pub fn snapshot_tree(root: &Path) -> Result<TreeSnapshot> {
@@ -1164,7 +1186,10 @@ impl TaskWorkspace {
     /// - 项目目录不是 git 仓库时直接报错，不会自动 `git init` 污染用户仓库；
     /// - 只 `git add` 传入的路径，不扫无关改动；
     /// - `message` 由调用方（PM）原样给出，框架不拼时间戳和会话标题；
-    /// - 使用本次命令的临时身份，不修改用户的全局 git 配置；不 push、不 force。
+    /// - 使用本次命令的临时身份，不修改用户的全局 git 配置；不 push、不 force；
+    /// - 每条命令带 `-c safe.directory=<项目目录>`：目录属主与当前用户不同时
+    ///   （dubious ownership）git 会拒绝一切操作，只对本次命令声明信任；
+    /// - 失败时把 git 的 stderr 原因带进错误信息，PM 与用户不用猜。
     pub fn commit_paths(&self, message: &str, paths: &[PathBuf]) -> Result<String> {
         let repo = self.code_dir();
         if !repo.join(".git").exists() {
@@ -1190,31 +1215,34 @@ impl TaskWorkspace {
             bail!("本次没有可提交的项目文件改动");
         }
 
-        let mut add = git_command();
+        let mut add = repo_git(&repo);
         add.arg("-C")
             .arg(&repo)
             .args(["add", "-A", "--"])
             .args(&rels);
-        let status = add.status().with_context(|| "执行 git add 失败")?;
-        if !status.success() {
-            bail!("git add 失败");
+        let out = add.output().with_context(|| "执行 git add 失败")?;
+        if !out.status.success() {
+            bail!("git add 失败：{}", git_stderr(&out.stderr));
         }
 
-        let cached = git_command()
+        let cached = repo_git(&repo)
             .arg("-C")
             .arg(&repo)
             .args(["diff", "--cached", "--quiet"])
-            .status()
+            .output()
             .with_context(|| "检查 git 暂存区失败")?;
-        if cached.success() {
-            bail!("没有可提交的改动");
+        match cached.status.code() {
+            // --quiet 语义：0 = 暂存区为空；1 = 有改动，正常继续。
+            Some(0) => bail!("没有可提交的改动"),
+            Some(1) => {}
+            _ => bail!("检查 git 暂存区失败：{}", git_stderr(&cached.stderr)),
         }
 
         let message = message.trim();
         if message.is_empty() {
             bail!("提交说明不能为空");
         }
-        let status = git_command()
+        let out = repo_git(&repo)
             .args([
                 "-c",
                 "user.name=AI Team",
@@ -1224,20 +1252,20 @@ impl TaskWorkspace {
             ])
             .arg(&repo)
             .args(["commit", "-q", "-m", &message])
-            .status()
+            .output()
             .with_context(|| "执行 git commit 失败")?;
-        if !status.success() {
-            bail!("git commit 失败");
+        if !out.status.success() {
+            bail!("git commit 失败：{}", git_stderr(&out.stderr));
         }
 
-        let output = git_command()
+        let output = repo_git(&repo)
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "--short", "HEAD"])
             .output()
             .with_context(|| "读取 commit hash 失败")?;
         if !output.status.success() {
-            bail!("读取 commit hash 失败");
+            bail!("读取 commit hash 失败：{}", git_stderr(&output.stderr));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }

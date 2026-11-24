@@ -166,13 +166,19 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ├── input/REQUIREMENT.md      框架从聊天汇总（背景与追溯）
 ├── docs/                     REQUIREMENT / ACCEPTANCE / HANDOFF / CHANGELOG / archive
 ├── report/                   REPORT-<n>（每轮开发一份）/ REVIEW-<n> / DELIVERY
-├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、scheduler.log
+├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、prompts.jsonl、scheduler.log
 ├── chat.jsonl                user / pm / event / report
 ├── control.token
 └── state.json                状态台账（原子写）
 ```
 
 旧会话的 `docs/iterations/REQ-xxx/` 会自动读取最新的那一份，不需要搬迁。
+
+**提示词留档**：框架每次给 PM / 开发注入提示词，都在 `logs/prompts.jsonl` 追加一条
+（序号、时刻、角色、CLI、阶段、模板名、注入变量、渲染后全文）；单次存档仍在
+`logs/<阶段>.prompt.md`。网页「对话 / 轨迹」旁的「提示词」页签读整张表
+（`GET /api/tasks/{id}/prompts`），可按角色、CLI、模板名与内容筛选，用于排查
+「agent 到底收到了什么」。记录从本版本起才有，旧会话该文件不存在属正常。
 
 跨会话共享的数据在项目级：`<项目>/.ai-team/runtime/`（后台进程台账与日志），
 同一项目的所有会话都能查、能停这些进程。

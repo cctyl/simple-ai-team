@@ -173,6 +173,39 @@ export interface ActivityPage {
   events: ActivityEvent[]
 }
 
+/**
+ * 一条提示词注入记录：框架每次给 PM / 开发注入提示词时在 `logs/prompts.jsonl` 留下的一行。
+ *
+ * 排查「agent 到底收到了什么」用：模板名说明这轮发的是哪份模板，
+ * `vars` 是注入的占位符，`prompt` 是 agent 实际收到的渲染后全文。
+ */
+export interface PromptRecord {
+  /** 本会话内的递增序号（从 1 起）。 */
+  seq: number
+  /** 注入时刻（本地时间，含日期）。 */
+  at: string
+  /** 角色：pm / dev。 */
+  role: 'pm' | 'dev'
+  /** 实际启动的 CLI：pi / codebuddy / opencode … */
+  cli: string
+  /** 日志阶段名（chat、dev-2、review-1 …）。 */
+  stage: string
+  /** 主模板名（prompts.rs 的常量名）。 */
+  template: string
+  /** 提示词正文字符数。 */
+  chars: number
+  /** 注入的占位符变量（键值对）。 */
+  vars: [string, string][]
+  /** 渲染后的完整提示词。 */
+  prompt: string
+}
+
+/** 提示词记录整表：一个会话几十条、单条几 KB，直接整表返回，前端本地筛选。 */
+export interface PromptPage {
+  total: number
+  items: PromptRecord[]
+}
+
 /** 遥测面板里的托管进程：本工作区里由框架托管的长跑进程（如 dev server）。 */
 export interface ProcessInfo {
   name: string
@@ -502,6 +535,8 @@ export const api = {
     const offset = opts.offset === undefined ? '' : `&offset=${opts.offset}`
     return request<ActivityPage>(`/tasks/${id}/activity?limit=${limit}${offset}`)
   },
+  /** 提示词注入记录整表：框架每次给 PM / 开发注入提示词的完整档案。 */
+  prompts: (id: string) => request<PromptPage>(`/tasks/${id}/prompts`),
   files: (id: string) => request<FileEntry[]>(`/tasks/${id}/files`),
   /** 用系统默认文件管理器打开本会话的产物目录（`.ai-team/task-*`）。 */
   openArtifactDir: (id: string) => request<void>(`/tasks/${id}/open`, { method: 'POST' }),
