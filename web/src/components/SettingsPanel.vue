@@ -213,8 +213,8 @@ onUnmounted(() => {
         <div>
           <h3>调度设置</h3>
           <p>
-            这里是默认值：新建会话会自动继承。会话开始后 agent 就固定了（CLI 的会话记录不通用），
-            但模型仍可在聊天输入框旁随时更换。
+            这里是默认值：新建会话会自动继承。会话内也能换 agent：换 PM 会把完整聊天记录交给新 agent，
+            换开发则从全新上下文开始；模型同样可在聊天输入框旁更换。
           </p>
         </div>
         <button type="button" class="settings-close" aria-label="关闭" @click="emit('close')">

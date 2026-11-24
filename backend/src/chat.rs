@@ -379,4 +379,33 @@ mod tests {
             "- （附图：paste-20261108-203000-02.jpg）"
         );
     }
+
+    /// 换 PM agent 后的全量回放：上限传 `usize::MAX` 时一条不截，
+    /// event / report 仍然不进上下文。
+    #[test]
+    fn transcript_with_unlimited_limit_replays_everything() {
+        let messages: Vec<ChatMessage> = (0..30)
+            .map(|i| {
+                if i % 2 == 0 {
+                    ChatMessage::new("user", &format!("第 {i} 句用户消息"))
+                } else {
+                    ChatMessage::new("pm", &format!("第 {i} 句 PM 回复"))
+                }
+            })
+            .collect();
+        let mut with_noise = messages.clone();
+        with_noise.push(ChatMessage::new("event", "原型已产出"));
+        with_noise.push(ChatMessage::new("report", "# REPORT-001.md"));
+
+        let full = transcript(&with_noise, usize::MAX);
+        assert!(full.contains("第 0 句用户消息"), "最早的消息也要出现");
+        assert!(full.contains("第 29 句 PM 回复"), "最新的消息也要出现");
+        assert!(!full.contains("原型已产出"));
+        assert!(!full.contains("REPORT-001"));
+
+        // 对照：正常轮次的上限 24 会截掉最早的 6 条。
+        let trimmed = transcript(&with_noise, 24);
+        assert!(!trimmed.contains("第 0 句用户消息"));
+        assert!(trimmed.contains("第 29 句 PM 回复"));
+    }
 }

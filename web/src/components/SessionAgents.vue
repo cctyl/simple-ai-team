@@ -56,12 +56,12 @@ const refreshing = reactive<Record<CliKind, boolean>>({
   opencode: false,
 })
 
-/** 页面上可能还留着旧版本的 task 快照（字段缺失），缺字段时退回状态判断，别误报「还没开始聊天」。 */
+/** 页面上可能还留着旧版本的 task 快照（字段缺失），缺字段时退回忙闲判断，别误报「正在执行」。 */
 const locked = computed(() => {
   const task = props.task
   if (!task) return false
   if (typeof task.agentsLocked === 'boolean') return task.agentsLocked
-  return task.status !== 'chatting'
+  return Boolean(task.busy)
 })
 /**
  * 弹层只看「有没有会话」：模型在进程启动时就被取走，改它不影响已经在跑的那一轮，
@@ -340,11 +340,11 @@ onBeforeUnmount(() => {
         </header>
 
         <p v-if="locked" class="agents-lock">
-          会话已经跑过：agent 已锁定（换 CLI 会读不到原来的对话），模型仍可随时更换。
+          PM / 开发正在执行：等这一轮结束再换 agent，模型仍可随时更换。
         </p>
         <p v-else class="agents-unlock">
-          这个会话还没有任何记录，可以连同 agent 一起换；只要跑过一次（聊过、生成过文档或原型），
-          就只剩模型能改。
+          agent 可以随时换：换 PM 会重开会话，下一轮把完整聊天记录交给新 agent；
+          换开发则从全新上下文开始，PM 的任务书和文档就是它的全部输入。
         </p>
 
         <section class="agent-block">

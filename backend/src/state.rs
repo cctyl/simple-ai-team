@@ -217,6 +217,11 @@ pub struct TaskState {
     /// 重新生成同一个 ID、resume 回旧对话。旧 state.json 没有这个字段，默认 0。
     #[serde(default)]
     pub dev_session_seq: u32,
+    /// 换 PM agent 后的一次性标记：下一轮聊天把全部文字消息（而不是最近 24 条）
+    /// 塞进 HISTORY，让新 agent 接上完整来龙去脉；发完那一轮就清除。
+    /// 旧 state.json 没有这个字段，默认 false。
+    #[serde(default)]
+    pub pm_full_replay: bool,
     /// 会话建立时绑定的 PM / 开发 CLI 类型。
     ///
     /// CLI 的会话记录存在各自的程序里（pi 的会话 ID 在 pi 里，codebuddy 的在 codebuddy 里），
@@ -275,6 +280,7 @@ impl TaskState {
             pm_session_id,
             dev_session_id: None,
             dev_session_seq: 0,
+            pm_full_replay: false,
             pm_cli: None,
             dev_cli: None,
             pm_model: None,
@@ -313,13 +319,19 @@ impl TaskState {
     }
 
     /// 切到另一个 CLI 后，原来的会话 ID 与模型标识都不再有意义，一并重置。
+    ///
+    /// 同时置上 `pm_full_replay`：CLI 侧的会话记忆随旧 agent 一起作废，
+    /// 下一轮聊天要把全部文字消息塞进上下文，新 agent 才能接上完整来龙去脉。
     pub fn reset_pm_session(&mut self, cli: CliKind) {
         self.pm_cli = Some(cli);
         self.pm_session_id = format!("{}-pm", self.task_id);
         self.pm_model = None;
+        self.pm_full_replay = true;
         self.updated_at = timestamp();
     }
 
+    /// 切到另一个 CLI 后开发从全新上下文开始：PM 的任务书和三份文档就是它的
+    /// 全部输入，不需要回放任何会话，清掉旧会话 ID 即可。
     pub fn reset_dev_session(&mut self, cli: CliKind) {
         self.dev_cli = Some(cli);
         self.dev_session_id = None;
@@ -556,15 +568,18 @@ mod tests {
         assert_eq!(loaded.pm_cli, Some(CliKind::Pi));
         assert_eq!(loaded.dev_cli, Some(CliKind::Codebuddy));
 
-        // 换 CLI 会同时丢掉旧会话 ID 与旧 CLI 的模型标识。
+        // 换 CLI 会同时丢掉旧会话 ID 与旧 CLI 的模型标识，并要求下一轮全量回放。
         loaded.reset_pm_session(CliKind::Codebuddy);
         assert_eq!(loaded.pm_cli, Some(CliKind::Codebuddy));
         assert_eq!(loaded.pm_session_id, "task-bind-pm");
         assert!(loaded.pm_model.is_none());
+        assert!(loaded.pm_full_replay);
 
         loaded.reset_dev_session(CliKind::Pi);
         assert_eq!(loaded.dev_cli, Some(CliKind::Pi));
         assert!(loaded.dev_session_id.is_none());
+        // 开发不需要回放：换 dev 不动 PM 的回放标记。
+        assert!(loaded.pm_full_replay);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

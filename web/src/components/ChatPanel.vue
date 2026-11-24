@@ -354,8 +354,10 @@ const canRetry = computed(() => {
  * 不能用 `task.hasChat`：那是「chat.jsonl 存在」，而新建会话就会写一条系统事件，
  * 文件立刻就有了。这里改看消息里有没有 user / pm。
  */
-const pmReady = computed(() =>
-  props.messages.some((message) => message.role === 'user' || message.role === 'pm'),
+const pmReady = computed(
+  () =>
+    !props.task?.pmFullReplay &&
+    props.messages.some((message) => message.role === 'user' || message.role === 'pm'),
 )
 const canCompactPm = computed(() => pmReady.value)
 const compactPmBusy = computed(() => Boolean(props.compactingPm))

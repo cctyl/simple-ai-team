@@ -90,8 +90,10 @@ export interface Task {
   /** 会话实际使用的模型（空串 = 交给 CLI 自选）。 */
   pmModel: string
   devModel: string
-  /** true = 已开始聊天，agent 类型锁定，只能改模型。 */
+  /** true = 正在执行，此时不能换 agent（改模型不受限）。 */
   agentsLocked: boolean
+  /** true = 刚换过 PM agent、新 agent 还没聊过，没有可压缩的新会话。 */
+  pmFullReplay?: boolean
   /** 所属工作区；旧会话固定为 legacy。 */
   workspaceId: string
   /** 代码所在的目标目录。 */

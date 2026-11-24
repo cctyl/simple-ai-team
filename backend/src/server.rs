@@ -562,8 +562,10 @@ struct TaskDto {
     /// 会话实际使用的模型（空串 = 交给 CLI 自选）。
     pm_model: String,
     dev_model: String,
-    /// true = 会话已经有聊天记录/已进入执行阶段，agent 类型锁定，只能改模型。
+    /// true = PM / 开发正在执行，此时不能换 agent（改模型不受限）。
     agents_locked: bool,
+    /// true = 刚换过 PM agent、新 agent 还没聊过：没有可压缩的新会话上下文。
+    pm_full_replay: bool,
     /// 会话所属工作区；旧会话固定为 `legacy`。
     workspace_id: String,
     /// 代码所在的目标目录。
@@ -658,7 +660,6 @@ fn task_dto(
     } else {
         state.title.clone()
     };
-    let started = agent_has_run(ws);
     TaskDto {
         id: state.task_id.clone(),
         title,
@@ -689,8 +690,10 @@ fn task_dto(
             .dev_model
             .clone()
             .unwrap_or_else(|| cfg.config.dev.model.clone().unwrap_or_default()),
-        // 已经有聊天记录，或者已经离开讨论阶段：CLI 会话语义已经绑定，不能再换 agent。
-        agents_locked: started || state.status != StageStatus::Chatting,
+        // 只有没人在跑时才允许换 agent：换 PM 会重开会话并全量回放聊天记录，
+        // 换开发则从全新上下文开始（PM 的文档就是开发的全部输入）。
+        agents_locked: state.status.is_busy() || chat_running,
+        pm_full_replay: state.pm_full_replay,
         // 归属以扫描到的目录为准（`ws.workspace_id` 由调用方按 scope 填入）；
         // state.json 里的历史值只是兜底——工作区记录被移除后又重新打开会拿到新 ID。
         workspace_id: ws
@@ -1364,10 +1367,11 @@ fn requested_cli(patch: &AgentPatch) -> Result<Option<CliKind>, ApiError> {
 
 /// `PUT /api/tasks/{id}/agents`：会话内改模型（随时可改）与 CLI 类型。
 ///
-/// CLI 只能在该会话还没开始聊天时切换：CLI 的会话记录存在各自程序里
-/// （pi 的 ID 在 pi 中，codebuddy 的在 codebuddy 中），换 CLI 就续不上原对话。
+/// CLI 随时可换（只挡「正在执行」）：换 PM 会重开会话并置上全量回放标记，
+/// 下一轮聊天把全部文字消息交给新 agent；换开发则从全新上下文开始——
+/// PM 的任务书和三份文档就是开发的全部输入，不依赖 CLI 侧的会话记忆。
 ///
-/// 模型反过来随时可改：模型在进程启动时就被取走，改它不影响已经在跑的那一轮，
+/// 模型同样随时可改：模型在进程启动时就被取走，改它不影响已经在跑的那一轮，
 /// 只对下一次运行生效——开发跑着的时候用户照样能换模型。
 async fn update_task_agents(
     State(app): State<Arc<AppState>>,
@@ -1378,9 +1382,8 @@ async fn update_task_agents(
     let state = load_state(&ws)?;
     let cfg = app.cfg();
     let flags = app.compacting(&id);
-    // 换 CLI 要独占会话（换完会重置会话 ID），改模型不用。
+    // 换 CLI 要独占会话（换完会重置会话 ID），改模型不用；没人在跑就允许换。
     let any_running = state.status.is_busy() || app.is_executing(&id);
-    let locked = state.status != StageStatus::Chatting || agent_has_run(&ws);
 
     // 校验阶段只算出「要改成什么」，落盘阶段再应用到磁盘上的最新快照：
     // 拿请求开始时读到的旧快照整份覆盖，会把后台任务刚写的阶段字段冲掉。
@@ -1399,9 +1402,9 @@ async fn update_task_agents(
         }
         if let Some(cli) = requested_cli(patch)? {
             if cli != current {
-                if locked || any_running {
+                if any_running {
                     return Err(ApiError::conflict(
-                        "会话已经跑过或正在执行，PM 的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                        "PM 正在执行，等这一轮结束再换 agent；模型可以随时改",
                     ));
                 }
                 pm_cli = Some(cli);
@@ -1424,9 +1427,9 @@ async fn update_task_agents(
         }
         if let Some(cli) = requested_cli(patch)? {
             if cli != current {
-                if locked || any_running {
+                if any_running {
                     return Err(ApiError::conflict(
-                        "会话已经跑过或正在执行，开发的 agent 不能切换，只能改模型；换 agent 请新建会话",
+                        "开发正在执行，等这一轮结束再换 agent；模型可以随时改",
                     ));
                 }
                 dev_cli = Some(cli);

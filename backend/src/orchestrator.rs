@@ -124,8 +124,8 @@ impl Runner {
         let mut state = TaskState::new(&ws.task_id, title, cfg.config.max_reject_count);
         let work_dir = ws.work_dir.as_deref().map(crate::workspace::display_path);
         state.set_workspace(ws.workspace_id.as_deref(), work_dir.as_deref());
-        // 新建会话就把 agent 类型钉死：CLI 的会话记录只存在于各自程序里，
-        // 开聊之后再换 CLI 会续不上记忆。
+        // 新建会话就绑定 agent 类型：CLI 的会话记录只存在于各自程序里。
+        // 运行中允许换，但换 PM 会置全量回放标记、换开发会清会话 ID。
         state.bind_agents(
             cfg.config.pm.cli_kind(CliKind::Pi),
             cfg.config.dev.cli_kind(CliKind::Codebuddy),
@@ -199,6 +199,7 @@ impl Runner {
         // 否则 dev 在聊天中途启动后，聊天收尾的一次 save 会把状态覆盖回讨论态。
         disk.title = next.title;
         disk.pm_session_id = next.pm_session_id;
+        disk.pm_full_replay = next.pm_full_replay;
         disk.artifacts.requirement_doc = next.artifacts.requirement_doc;
         disk.artifacts.acceptance_doc = next.artifacts.acceptance_doc;
         disk.artifacts.handoff_doc = next.artifacts.handoff_doc;
@@ -588,6 +589,21 @@ impl Runner {
 
         let recent = self.ws.recent_timeline(12);
         let prototype_dir = self.ws.prototype_display();
+        // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
+        // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
+        // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
+        let full_replay = self.state.pm_full_replay;
+        if full_replay {
+            self.state.pm_full_replay = false;
+            self.reporter.info(&format!(
+                "已切换 PM agent：本次回放全部聊天记录（{} 条消息）",
+                messages
+                    .iter()
+                    .filter(|msg| msg.role != "event" && msg.role != "report")
+                    .count()
+            ));
+        }
+        let history = chat::transcript(&messages, if full_replay { usize::MAX } else { 24 });
         let mut rendered = prompts::render_meta(
             prompts::PM_CHAT,
             &[
@@ -602,7 +618,7 @@ impl Runner {
                 ("DOC_EDIT_RULE", &doc_edit_rule),
                 ("ACTION_RULE", &action_rule),
                 ("RECENT", &recent),
-                ("HISTORY", &chat::transcript(&messages, 24)),
+                ("HISTORY", &history),
                 ("MESSAGE", message_for_model),
             ],
         );
@@ -1856,6 +1872,36 @@ mod tests {
         assert_eq!(merged.dev_cli, Some(CliKind::Codebuddy));
         // 阶段字段仍然来自 Runner 自己的状态。
         assert_eq!(merged.status, StageStatus::DevRunning);
+    }
+
+    /// 全量回放标记在聊天收尾时必须落盘清掉，否则每轮都回放全部历史。
+    #[test]
+    fn chat_save_persists_cleared_full_replay_flag() {
+        let base = std::env::temp_dir().join(format!("ai-team-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, Some("ws-1"), Some("回放")).unwrap();
+        let cfg = LoadedConfig {
+            config: crate::config::Config::default(),
+            path: base.join("config.json"),
+            base_dir: base.clone(),
+            existed: false,
+            store: crate::store::SettingsStore::new(base.join("ai-team.db")),
+        };
+        let mut runner = Runner::start_session(&cfg, ws.clone(), "回放", None, "").unwrap();
+
+        // 模拟换 PM agent：API 层把标记写进 state.json。
+        runner.state.reset_pm_session(CliKind::Codebuddy);
+        runner.save().unwrap();
+        assert!(TaskState::load(&ws.state_path()).unwrap().pm_full_replay);
+
+        // 聊天轮用完标记后清掉并落盘；聊天模式的 save 只合并白名单字段。
+        runner.set_chat_mode(true);
+        runner.state.pm_full_replay = false;
+        runner.save().unwrap();
+        assert!(!TaskState::load(&ws.state_path()).unwrap().pm_full_replay);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
