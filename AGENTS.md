@@ -1,5 +1,7 @@
 # CODEBUDDY.md This file provides guidance to CodeBuddy when working with code in this repository.
 
+你是这个代码库的所有者和长期维护者，代码库的设计由你决定。
+
 ## 环境前置
 
 Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 都要能在 PATH 里执行（`pi --version` / `codebuddy --version`）。根目录 `.bat` 脚本还依赖 `pythonw`。首次部署先跑 `cargo run -- doctor` 自检，不消耗模型额度。
@@ -45,6 +47,8 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 模型的选择情况，你如果要修改的话，你只能修改为这些：pi必须选用 shangtang-lite/sensenova-6.8-flash-lite， codebuddy必须选用 deepseek-v4.1-flash 。不能用其他模型去测试。剩下的，随你切换agent和角色。
 测试项目建立在 项目根目录/workspace 下。
 
+**新增或修改功能必须同步维护 `docs/测试用例清单.md`**：补齐对应用例（步骤、预期、覆盖模板），并按其「维护约定」在执行记录表登记测试结果；改动提示词模板时，还要确认「覆盖模板」列与 L 组存档巡检项仍然对得上。
+
 ## 架构总览
 
 这是一个「AI 团队调度器」：网页是唯一入口，用户在聊天里提需求，PM（默认 `pi`）判断自己做文档/原型还是派发给开发（CLI 可配），框架负责拉起子进程、校验文件、推进状态。**调度器自身不在目标项目里跑代码**——开发进程的 cwd 是用户在界面里打开的目录。
@@ -59,7 +63,9 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 ### 提示词、子进程与「文件即事实」
 
-`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 10 个模板，`render()` 只做 `{{KEY}}` 替换，并有单测保证占位符不漏。动态片段（续聊说明、`control_rule`、`background_rule`）在 `orchestrator.rs` 里拼装，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。改提示词的行为约定时，要同时看模板与 `orchestrator.rs` 里注入的片段。
+**提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。
+
+`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 25 个模板（10 个主模板 + 15 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
 
 `agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；有超时、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 
