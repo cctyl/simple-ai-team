@@ -1257,6 +1257,8 @@ async fn import_workspace_skill(
 }
 
 /// `DELETE /api/workspaces/{id}/skills/{name}`：删项目级技能目录与登记行。
+/// 「未登记」也会出现在右栏列表里（磁盘有目录、库里没行），删它时登记行本来就不存在，
+/// 不能因此判 404——只要目录还在就允许删。
 async fn delete_workspace_skill(
     State(app): State<Arc<AppState>>,
     Path((id, name)): Path<(String, String)>,
@@ -1265,15 +1267,23 @@ async fn delete_workspace_skill(
     if !crate::skills::valid_name(&name) {
         return Err(ApiError::bad_request("技能名不合法"));
     }
-    if !app
+    let skills_dir = crate::skills::workspace_skills_dir(&scope.meta);
+    // 框架同步下来的全局副本由分配决定：删了下次同步又回来，引导去设置页。
+    if crate::skills::owned_copies(&skills_dir).contains(&name) {
+        return Err(ApiError::bad_request(format!(
+            "「{name}」是全局技能同步下来的副本，请在「设置 → 技能管理」里取消分配或删除全局技能"
+        )));
+    }
+    let removed_row = app
         .store
         .delete_skill(&name, Some(&id))
-        .map_err(ApiError::internal)?
-    {
-        return Err(ApiError::not_found(format!("项目级技能不存在：{name}")));
+        .map_err(ApiError::internal)?;
+    let dir = skills_dir.join(&name);
+    let had_dir = dir.is_dir();
+    if !removed_row && !had_dir {
+        return Err(ApiError::not_found(format!("技能不存在：{name}")));
     }
-    let dir = crate::skills::workspace_skills_dir(&scope.meta).join(&name);
-    if dir.is_dir() {
+    if had_dir {
         std::fs::remove_dir_all(&dir)
             .map_err(|err| ApiError::internal(format!("删除技能目录失败：{err}")))?;
     }
