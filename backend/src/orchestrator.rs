@@ -85,6 +85,31 @@ pub struct Runner {
 }
 
 impl Runner {
+    /// 技能简介段：按角色过滤本工作区已启用的技能，渲染成提示词片段。
+    /// 没有启用的技能（含副本还没同步到位）时注入空态文案而不是整段省略：
+    /// 少这几行换来 agent 能明确回答「本项目没启用技能」，不会拿内置能力瞎编。
+    fn skill_brief_section(&self, role: Role) -> String {
+        let none = || prompts::SKILL_NONE.trim_end().to_string();
+        let Some(workspace_id) = self.state.workspace_id.as_deref() else {
+            return none();
+        };
+        let Ok(assignments) = self.cfg.store.assignments_for_workspace(workspace_id) else {
+            return none();
+        };
+        // 副本在工作区元数据目录的 skills/ 下（`<work>/.ai-team/skills`），
+        // 不是会话目录 `ws.root`（`.../task-*`）——后者每个任务一个，技能不按任务分。
+        let lines = crate::skills::brief_lines(
+            &crate::skills::workspace_skills_dir(&self.ws.meta_base()),
+            &assignments,
+            role,
+        );
+        if lines.is_empty() {
+            return none();
+        }
+        let list = lines.join("\n");
+        prompts::render(prompts::SKILL_BRIEF, &[("SKILL_LIST", &list)])
+    }
+
     pub fn open(
         cfg: &LoadedConfig,
         ws: TaskWorkspace,
@@ -377,7 +402,11 @@ impl Runner {
         }
     }
 
-    async fn run_pm(&mut self, stage: &str, rendered: prompts::RenderedPrompt) -> Result<AgentRunResult> {
+    async fn run_pm(
+        &mut self,
+        stage: &str,
+        rendered: prompts::RenderedPrompt,
+    ) -> Result<AgentRunResult> {
         // 同一任务的 PM 会话一次只能有一个进程：只读聊天与后台复审不会互相踩上下文。
         let gate = self.pm_gate.clone();
         let _gate = match gate.as_ref() {
@@ -589,6 +618,8 @@ impl Runner {
 
         let recent = self.ws.recent_timeline(12);
         let prototype_dir = self.ws.prototype_display();
+        // 技能简介段：工作区没有登记任何技能时为空，占位符替换成空串。
+        let skill_brief = self.skill_brief_section(Role::Pm);
         // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
         // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
         // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
@@ -617,6 +648,7 @@ impl Runner {
                 ("CONTROL_TOKEN", &token),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
                 ("ACTION_RULE", &action_rule),
+                ("SKILL_BRIEF", &skill_brief),
                 ("RECENT", &recent),
                 ("HISTORY", &history),
                 ("MESSAGE", message_for_model),
@@ -722,7 +754,10 @@ impl Runner {
                 ));
             }
 
-            let result = match self.run_pm(&format!("docs-{}", attempt + 1), rendered).await {
+            let result = match self
+                .run_pm(&format!("docs-{}", attempt + 1), rendered)
+                .await
+            {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
@@ -1065,6 +1100,8 @@ impl Runner {
                 ]
             )
         ));
+        rendered.push_str("\n\n");
+        rendered.push_str(&self.skill_brief_section(Role::Dev));
 
         let session_id = self.state.dev_session_id.clone();
         let session = match session_id.as_deref() {
@@ -1073,7 +1110,10 @@ impl Runner {
         };
         // 派过几次活就用第几份日志，别让第二轮的提示词覆盖第一轮。
         let round = self.ws.assign_round().max(1);
-        let result = match self.run_dev(&format!("dev-{round}"), rendered, session).await {
+        let result = match self
+            .run_dev(&format!("dev-{round}"), rendered, session)
+            .await
+        {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -1380,10 +1420,7 @@ impl Runner {
                     ("REVIEW_NO", &round.to_string()),
                 ],
             );
-            match self
-                .run_pm(&format!("review-{round}-report"), remind)
-                .await
-            {
+            match self.run_pm(&format!("review-{round}-report"), remind).await {
                 Ok(remind) => {
                     if let Some(err) = &remind.error {
                         self.reporter.warn(err);
@@ -1463,7 +1500,7 @@ impl Runner {
             self.ws.dev_report_with_run_guide()
         };
         let prev_report = self.ws.relative_display(&prev_report.display().to_string());
-        let rendered = prompts::render_meta(
+        let mut rendered = prompts::render_meta(
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1477,6 +1514,8 @@ impl Runner {
                 ("BACKGROUND_RULE", &background),
             ],
         );
+        rendered.push_str("\n\n");
+        rendered.push_str(&self.skill_brief_section(Role::Dev));
 
         let dev_session = self.state.dev_session_id.clone();
         let session = match dev_session.as_deref() {

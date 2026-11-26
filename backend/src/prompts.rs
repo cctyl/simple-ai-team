@@ -29,6 +29,11 @@ pub const CHAT_IMAGE_ENTRY: &str = include_str!("../prompts/chat_image_entry.md"
 pub const CHAT_IMAGE_LIST: &str = include_str!("../prompts/chat_image_list.md");
 pub const CONTEXT_EXISTING_MERGE: &str = include_str!("../prompts/context_existing_merge.md");
 pub const CONTEXT_EXISTING_CREATE: &str = include_str!("../prompts/context_existing_create.md");
+/// 技能简介段：清单是运行时数据（`skills::brief_lines`），这里只有固定规则文字。
+pub const SKILL_BRIEF: &str = include_str!("../prompts/skill_brief.md");
+/// 空清单时的技能段：明确告诉 agent「本项目没启用技能」，
+/// 否则被问「你有什么技能」时它会拿自己的内置能力瞎答。
+pub const SKILL_NONE: &str = include_str!("../prompts/skill_brief_none.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
@@ -89,6 +94,7 @@ mod tests {
                 ("CONTROL_TOKEN", "abc"),
                 ("DOC_EDIT_RULE", "RULE-DOC"),
                 ("ACTION_RULE", "RULE-ACTION"),
+                ("SKILL_BRIEF", "SKILL-BRIEF"),
                 ("RECENT", "RECENT"),
                 ("HISTORY", "HISTORY"),
                 ("MESSAGE", "开始开发吧"),
@@ -137,6 +143,7 @@ mod tests {
             ("CONTROL_TOKEN", "K"),
             ("DOC_EDIT_RULE", "1"),
             ("ACTION_RULE", "2"),
+            ("SKILL_BRIEF", "3"),
             ("REJECT_COUNT", "4"),
             ("REVIEW_NO", "5"),
             ("VERDICT", "PASS"),
@@ -157,6 +164,10 @@ mod tests {
             ("INDEX", "1"),
             ("PATH", "p.png"),
             ("IMAGE_ENTRIES", "1. p.png\n"),
+            (
+                "SKILL_LIST",
+                "- tdd — 先写测试（D:/p/.ai-team/skills/tdd/SKILL.md）",
+            ),
         ];
         for template in [
             PM_CHAT,
@@ -184,6 +195,8 @@ mod tests {
             CHAT_IMAGE_LIST,
             CONTEXT_EXISTING_MERGE,
             CONTEXT_EXISTING_CREATE,
+            SKILL_BRIEF,
+            SKILL_NONE,
         ] {
             let rendered = render(template, &vars);
             assert!(

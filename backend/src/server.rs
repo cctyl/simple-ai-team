@@ -71,6 +71,8 @@ pub struct AppState {
     created: Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// 本次进程启动的标识（毫秒时间戳）：`/health` 回给前端，用来识别「后端重启过」。
     instance: u64,
+    /// 各工作区最近一次技能副本同步结果（workspace_id → 状态），右侧面板展示。
+    skill_sync: Mutex<HashMap<String, crate::skills::SkillSyncStatus>>,
 }
 
 /// 一个后台长任务的取消句柄：信号通道 + 注册序号。
@@ -156,6 +158,58 @@ impl AppState {
     /// 取当前配置快照（克隆开销可忽略：仅路径与少量标量）。
     fn cfg(&self) -> LoadedConfig {
         self.cfg.read().expect("配置读取锁不应中毒").clone()
+    }
+
+    // ---------- 技能副本同步 ----------
+
+    /// 同步一个工作区的技能副本并记录结果。阻塞调用，请放后台任务里跑。
+    fn sync_workspace_skills(&self, workspace_id: &str, meta_root: &std::path::Path) {
+        let global_dir = crate::skills::global_skills_dir(&self.cfg().base_dir);
+        let assignments = match self.store.assignments_for_workspace(workspace_id) {
+            Ok(items) => items,
+            Err(err) => {
+                self.record_skill_sync(workspace_id, false, format!("读取技能分配失败：{err:#}"));
+                return;
+            }
+        };
+        match crate::skills::sync_workspace(&global_dir, meta_root, &assignments) {
+            Ok(()) => self.record_skill_sync(workspace_id, true, String::new()),
+            Err(err) => self.record_skill_sync(workspace_id, false, format!("{err:#}")),
+        }
+    }
+
+    fn record_skill_sync(&self, workspace_id: &str, ok: bool, message: String) {
+        if !ok {
+            eprintln!("[技能同步] 工作区 {workspace_id} 失败：{message}");
+        }
+        let status = crate::skills::SkillSyncStatus {
+            at: crate::state::timestamp(),
+            ok,
+            message,
+        };
+        if let Ok(mut map) = self.skill_sync.lock() {
+            map.insert(workspace_id.to_string(), status);
+        }
+    }
+
+    /// 后台同步一个工作区，不阻塞调用方。
+    fn spawn_skill_sync(self: &Arc<Self>, workspace_id: &str, meta_root: std::path::PathBuf) {
+        let app = self.clone();
+        let ws_id = workspace_id.to_string();
+        tokio::spawn(async move {
+            app.sync_workspace_skills(&ws_id, &meta_root);
+        });
+    }
+
+    /// 后台同步全部已登记工作区（技能配置变更后广播）。
+    fn spawn_skill_sync_all(self: &Arc<Self>) {
+        let Ok(workspaces) = self.store.list_workspaces() else {
+            return;
+        };
+        for record in workspaces {
+            let meta_root = workspace::meta_base(std::path::Path::new(&record.path));
+            self.spawn_skill_sync(&record.id, meta_root);
+        }
     }
 
     /// 幂等键对应的已建任务（十分钟内有效）。
@@ -857,6 +911,8 @@ async fn open_workspace(
                 .unwrap_or(false)
         })
         .count();
+    // 打开项目时后台同步一次技能副本；不阻塞打开动作本身。
+    app.spawn_skill_sync(&record.id, meta);
     Ok(Json(WorkspaceDto {
         id: record.id,
         name: record.name,
@@ -873,6 +929,390 @@ struct OpenExternal {
     /// explorer / vscode / terminal；留空按文件管理器处理。
     #[serde(default)]
     target: String,
+}
+
+// ---------- 技能管理（设置页 + 右侧面板） ----------
+
+#[derive(Debug, Deserialize)]
+struct ImportSkillBody {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterSkillBody {
+    /// 不带 `path` 时为登记磁盘上已有的技能目录。
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignSkillBody {
+    #[serde(default)]
+    pm: bool,
+    #[serde(default)]
+    dev: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillDto {
+    name: String,
+    source: &'static str,
+    workspace_id: Option<String>,
+    description: String,
+    files: usize,
+    pm_enabled: bool,
+    dev_enabled: bool,
+    /// 登记行是否存在（磁盘上有、库里没登记的目录也会出现在工作区列表里）。
+    registered: bool,
+    on_disk: bool,
+    /// `SKILL.md` 绝对路径；不在磁盘上时为空。
+    skill_md: String,
+}
+
+fn global_skills_dir_of(app: &AppState) -> std::path::PathBuf {
+    crate::skills::global_skills_dir(&app.cfg().base_dir)
+}
+
+/// `GET /api/skills`：全局技能列表（登记行 join 磁盘扫描）。
+async fn list_skills(
+    State(app): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let global_dir = global_skills_dir_of(&app);
+    let on_disk: HashMap<String, crate::skills::SkillBrief> =
+        crate::skills::scan_skills(&global_dir)
+            .into_iter()
+            .map(|brief| (brief.name.clone(), brief))
+            .collect();
+    let records: HashMap<String, crate::store::SkillRecord> = app
+        .store
+        .list_skills()
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter(|record| record.source == crate::skills::SkillSource::Global)
+        .map(|record| (record.name.clone(), record))
+        .collect();
+    // 登记行 ∪ 磁盘目录：手工放进全局库的技能（未登记）也出现在列表里，
+    // 勾选即自动登记，不需要单独的「登记」动作。
+    let mut names: Vec<&String> = records.keys().collect();
+    for name in on_disk.keys() {
+        if !records.contains_key(name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let items: Vec<SkillDto> = names
+        .into_iter()
+        .map(|name| {
+            let record = records.get(name);
+            let brief = on_disk.get(name);
+            SkillDto {
+                skill_md: if brief.is_some() {
+                    global_dir.join(name).join("SKILL.md").display().to_string()
+                } else {
+                    String::new()
+                },
+                source: "global",
+                workspace_id: None,
+                description: brief
+                    .map(|brief| brief.description.clone())
+                    .unwrap_or_default(),
+                files: brief.map(|brief| brief.files).unwrap_or(0),
+                registered: record.is_some(),
+                on_disk: brief.is_some(),
+                name: name.clone(),
+                pm_enabled: record.map(|r| r.pm_enabled).unwrap_or(false),
+                dev_enabled: record.map(|r| r.dev_enabled).unwrap_or(false),
+            }
+        })
+        .collect();
+    Ok(Json(json!({ "skills": items })))
+}
+
+/// `POST /api/skills/import`：从本地目录导入技能到全局库，导入后全工作区广播同步。
+async fn import_global_skill(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<ImportSkillBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let src = workspace::canonical_dir(&req.path)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    // 先登记（重名冲突在碰磁盘之前就能报出来），再拷贝；拷贝失败回滚登记。
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ApiError::bad_request("源路径没有目录名"))?
+        .to_string();
+    app.store
+        .insert_skill(&name, crate::skills::SkillSource::Global, None)
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let brief = crate::skills::import_skill(&src, &global_skills_dir_of(&app)).map_err(|err| {
+        let _ = app.store.delete_skill(&name, None);
+        ApiError::bad_request(format!("{err:#}"))
+    })?;
+    app.spawn_skill_sync_all();
+    Ok(Json(json!({ "name": brief.name, "files": brief.files })))
+}
+
+/// `DELETE /api/skills/{name}`：删全局库目录与登记行，全工作区广播同步。
+async fn delete_global_skill(
+    State(app): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !crate::skills::valid_name(&name) {
+        return Err(ApiError::bad_request("技能名不合法"));
+    }
+    let dir = global_skills_dir_of(&app).join(&name);
+    let deleted_row = app
+        .store
+        .delete_skill(&name, None)
+        .map_err(ApiError::internal)?;
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|err| ApiError::internal(format!("删除技能目录失败：{err}")))?;
+    } else if !deleted_row {
+        return Err(ApiError::not_found(format!("全局技能不存在：{name}")));
+    }
+    app.spawn_skill_sync_all();
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `PUT /api/skills/{name}/assign`：全局技能对 PM / 开发的勾选（一处勾选全项目生效）。
+/// 磁盘上有目录但还没登记的技能，勾选即自动登记。
+async fn assign_global_skill(
+    State(app): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(req): Json<AssignSkillBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !crate::skills::valid_name(&name) {
+        return Err(ApiError::bad_request("技能名不合法"));
+    }
+    app.store
+        .set_skill_assign(
+            &name,
+            crate::skills::SkillSource::Global,
+            None,
+            req.pm,
+            req.dev,
+        )
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    app.spawn_skill_sync_all();
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/workspaces/{id}/skills`：本工作区已加载的技能副本（右侧面板数据源）。
+async fn list_workspace_skills(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let scope = workspace_scope(&app, &id)?;
+    let skills_dir = crate::skills::workspace_skills_dir(&scope.meta);
+    let assignments = app
+        .store
+        .assignments_for_workspace(&id)
+        .map_err(ApiError::internal)?;
+    let project_names: Vec<&str> = assignments
+        .iter()
+        .filter(|a| a.source == crate::skills::SkillSource::Project)
+        .map(|a| a.name.as_str())
+        .collect();
+    let global_names: Vec<&crate::skills::SkillAssignment> = assignments
+        .iter()
+        .filter(|a| a.source == crate::skills::SkillSource::Global)
+        .collect();
+    // 来源判定以同步清单为准：清单里的是框架写入的全局副本，其余（登记为项目级、
+    // 或用户手放的同名目录）都是项目级——不然同名项目目录会被全局登记行盖住，界面认错来源。
+    let owned = crate::skills::owned_copies(&skills_dir);
+    let mut items: Vec<SkillDto> = crate::skills::scan_skills(&skills_dir)
+        .into_iter()
+        .map(|brief| {
+            let name = brief.name.clone();
+            let is_project = project_names.contains(&name.as_str()) || !owned.contains(&name);
+            let global = global_names.iter().find(|a| a.name == name);
+            let (pm_on, dev_on) = if is_project {
+                let assignment = assignments
+                    .iter()
+                    .find(|a| a.name == name && a.source == crate::skills::SkillSource::Project);
+                (
+                    assignment.map(|a| a.pm_enabled).unwrap_or(false),
+                    assignment.map(|a| a.dev_enabled).unwrap_or(false),
+                )
+            } else {
+                (
+                    global.map(|a| a.pm_enabled).unwrap_or(false),
+                    global.map(|a| a.dev_enabled).unwrap_or(false),
+                )
+            };
+            SkillDto {
+                skill_md: skills_dir
+                    .join(&name)
+                    .join("SKILL.md")
+                    .display()
+                    .to_string(),
+                source: if is_project { "project" } else { "global" },
+                workspace_id: if is_project { Some(id.clone()) } else { None },
+                description: brief.description,
+                files: brief.files,
+                // 未登记 ≠ 不是项目级：手放进来的目录也是项目级，只是还没进库。
+                // 只有真正存在登记行（项目级或全局）才算已登记，否则界面上「未登记」永远出不来。
+                registered: project_names.contains(&name.as_str()) || global.is_some(),
+                on_disk: true,
+                name,
+                pm_enabled: pm_on,
+                dev_enabled: dev_on,
+            }
+        })
+        .collect();
+    // 全局库里「还没同步到本项目」的技能也要列出来：全局有技能但右栏显示 0，
+    // 用户会以为全局技能丢了。没分配给任何角色的全局技能本来就不会同步出项目副本，
+    // 这里按全局库补齐，标 on_disk=false，前端显示「未同步」。
+    let global_dir = crate::skills::global_skills_dir(&app.cfg().base_dir);
+    let present: std::collections::HashSet<String> =
+        items.iter().map(|skill| skill.name.clone()).collect();
+    let mut global_assignments = app.store.list_skills().map_err(ApiError::internal)?;
+    global_assignments.retain(|a| a.source == crate::skills::SkillSource::Global);
+    for brief in crate::skills::scan_skills(&global_dir) {
+        if present.contains(brief.name.as_str()) {
+            continue;
+        }
+        let assignment = global_assignments.iter().find(|a| a.name == brief.name);
+        items.push(SkillDto {
+            skill_md: global_dir
+                .join(&brief.name)
+                .join("SKILL.md")
+                .display()
+                .to_string(),
+            source: "global",
+            workspace_id: None,
+            description: brief.description,
+            files: brief.files,
+            registered: assignment.is_some(),
+            on_disk: false,
+            name: brief.name,
+            pm_enabled: assignment.map(|a| a.pm_enabled).unwrap_or(false),
+            dev_enabled: assignment.map(|a| a.dev_enabled).unwrap_or(false),
+        });
+    }
+    let sync = app
+        .skill_sync
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&id).cloned());
+    Ok(Json(
+        json!({ "skills": items, "sync": sync, "skillsDir": skills_dir.display().to_string() }),
+    ))
+}
+
+/// `POST /api/workspaces/{id}/skills/import`：导入或登记项目级技能。
+async fn import_workspace_skill(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<RegisterSkillBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let scope = workspace_scope(&app, &id)?;
+    let skills_dir = crate::skills::workspace_skills_dir(&scope.meta);
+    let name = match &req.path {
+        Some(path) => {
+            let src = workspace::canonical_dir(path)
+                .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+            app.store
+                .insert_skill(
+                    &name_from_dir(&src)?,
+                    crate::skills::SkillSource::Project,
+                    Some(&id),
+                )
+                .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+            crate::skills::import_skill(&src, &skills_dir).map_err(|err| {
+                let _ = app
+                    .store
+                    .delete_skill(&name_from_dir(&src).unwrap_or_default(), Some(&id));
+                ApiError::bad_request(format!("{err:#}"))
+            })?
+        }
+        None => {
+            let name = req.name.trim().to_string();
+            if !crate::skills::valid_name(&name) {
+                return Err(ApiError::bad_request("技能名不合法"));
+            }
+            let skill_md = skills_dir.join(&name).join("SKILL.md");
+            if !skill_md.is_file() {
+                return Err(ApiError::not_found(format!(
+                    "工作区里没有这个技能目录：{}",
+                    skills_dir.join(&name).display()
+                )));
+            }
+            app.store
+                .insert_skill(&name, crate::skills::SkillSource::Project, Some(&id))
+                .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+            crate::skills::SkillBrief {
+                name,
+                description: String::new(),
+                files: 0,
+            }
+        }
+    };
+    app.spawn_skill_sync(&id, scope.meta);
+    Ok(Json(json!({ "name": name.name })))
+}
+
+/// `DELETE /api/workspaces/{id}/skills/{name}`：删项目级技能目录与登记行。
+async fn delete_workspace_skill(
+    State(app): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let scope = workspace_scope(&app, &id)?;
+    if !crate::skills::valid_name(&name) {
+        return Err(ApiError::bad_request("技能名不合法"));
+    }
+    if !app
+        .store
+        .delete_skill(&name, Some(&id))
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::not_found(format!("项目级技能不存在：{name}")));
+    }
+    let dir = crate::skills::workspace_skills_dir(&scope.meta).join(&name);
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|err| ApiError::internal(format!("删除技能目录失败：{err}")))?;
+    }
+    app.spawn_skill_sync(&id, scope.meta);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `PUT /api/workspaces/{id}/skills/{name}/assign`：项目级技能的勾选（仅本工作区）。
+async fn assign_workspace_skill(
+    State(app): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<AssignSkillBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let scope = workspace_scope(&app, &id)?;
+    app.store
+        .set_skill_assign(
+            &name,
+            crate::skills::SkillSource::Project,
+            Some(&id),
+            req.pm,
+            req.dev,
+        )
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    app.spawn_skill_sync(&id, scope.meta);
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn workspace_scope(app: &AppState, id: &str) -> Result<workspace::WorkspaceScope, ApiError> {
+    app.scopes()
+        .into_iter()
+        .find(|scope| scope.workspace_id == id)
+        .ok_or_else(|| ApiError::not_found(format!("工作区不存在：{id}")))
+}
+
+fn name_from_dir(dir: &std::path::Path) -> Result<String, ApiError> {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::bad_request("源路径没有目录名"))
 }
 
 /// `POST /api/workspaces/{id}/open`：用外部程序打开工作区目录。
@@ -2388,10 +2828,11 @@ async fn git_branch_commits(
         )));
     }
     let branch = query.branch;
-    let commits = tokio::task::spawn_blocking(move || crate::git::branch_commits(&dir, &branch, 30))
-        .await
-        .map_err(|err| ApiError::internal(format!("提交查询任务失败：{err}")))?
-        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    let commits =
+        tokio::task::spawn_blocking(move || crate::git::branch_commits(&dir, &branch, 30))
+            .await
+            .map_err(|err| ApiError::internal(format!("提交查询任务失败：{err}")))?
+            .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     Ok(Json(json!({
         "branch": commits.branch,
         "isCurrent": commits.is_current,
@@ -3371,11 +3812,15 @@ pub async fn serve(
         control_url: format!("http://127.0.0.1:{port}"),
         create_gate: tokio::sync::Mutex::new(()),
         created: Mutex::new(HashMap::new()),
+        skill_sync: Mutex::new(HashMap::new()),
         instance: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
     });
+
+    // 启动时对已登记工作区各同步一次技能副本（后台，不阻塞启动）。
+    app_state.spawn_skill_sync_all();
 
     let api = Router::new()
         .route("/health", get(health))
@@ -3384,6 +3829,23 @@ pub async fn serve(
         .route("/workspaces", get(list_workspaces).post(open_workspace))
         .route("/workspaces/{id}", delete(remove_workspace))
         .route("/workspaces/{id}/open", post(open_workspace_external))
+        .route("/skills", get(list_skills))
+        .route("/skills/import", post(import_global_skill))
+        .route("/skills/{name}", delete(delete_global_skill))
+        .route("/skills/{name}/assign", put(assign_global_skill))
+        .route("/workspaces/{id}/skills", get(list_workspace_skills))
+        .route(
+            "/workspaces/{id}/skills/import",
+            post(import_workspace_skill),
+        )
+        .route(
+            "/workspaces/{id}/skills/{name}",
+            delete(delete_workspace_skill),
+        )
+        .route(
+            "/workspaces/{id}/skills/{name}/assign",
+            put(assign_workspace_skill),
+        )
         .route("/browse", get(browse_dir))
         .route("/tasks", get(list_tasks).post(create_task))
         .route(
@@ -3492,6 +3954,40 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    /// 前端接口类型全是 camelCase：DTO 少写 rename_all 会让字段静默变 undefined，
+    /// 表现为「目录缺失」「勾选取消不掉」这类假象。这里把技能 DTO 钉死。
+    #[test]
+    fn skill_dto_serializes_as_camel_case() {
+        let dto = SkillDto {
+            name: "debugging".into(),
+            source: "global",
+            workspace_id: Some("ws-1".into()),
+            description: "先找根因".into(),
+            files: 3,
+            pm_enabled: true,
+            dev_enabled: false,
+            registered: true,
+            on_disk: true,
+            skill_md: "D:/p/.ai-team/skills/debugging/SKILL.md".into(),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["pmEnabled"], true);
+        assert_eq!(json["devEnabled"], false);
+        assert_eq!(json["onDisk"], true);
+        assert_eq!(json["workspaceId"], "ws-1");
+        assert_eq!(json["skillMd"], dto.skill_md);
+        assert!(json.get("pm_enabled").is_none(), "不能残留 snake_case 字段");
+
+        let status = crate::skills::SkillSyncStatus {
+            at: "2026-11-25 10:00:00".into(),
+            ok: true,
+            message: String::new(),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["message"], "");
+    }
 
     /// PM 压缩只看「PM 自己闲不闲」：开发长任务在跑时应该放行。
     #[test]

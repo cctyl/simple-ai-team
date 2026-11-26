@@ -13,6 +13,7 @@ mod procs;
 mod prompts;
 mod protocol;
 mod server;
+mod skills;
 mod state;
 mod store;
 mod timeline;

@@ -1,7 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { api, type AgentSettings, type AppConfig, type CliKind, type ModelInfo } from '../api'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  api,
+  type AgentSettings,
+  type AppConfig,
+  type CliKind,
+  type ModelInfo,
+} from '../api'
 import ModelCombobox from './ModelCombobox.vue'
+import SkillManager from './SkillManager.vue'
+
+const props = defineProps<{
+  /** 打开时停在哪个页签：右栏「去设置管理」要直接落到技能管理。 */
+  initialTab?: 'general' | 'skills'
+}>()
 
 const emit = defineEmits<{
   close: []
@@ -193,8 +205,22 @@ async function save() {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') emit('close')
+  if (event.key !== 'Escape') return
+  // 导入弹窗开着时，Esc 先关弹窗，不直接退掉整个设置页。
+  if (skillManager.value?.closeOverlay()) return
+  emit('close')
 }
+
+/* ---------- 技能管理 ---------- */
+
+const tab = ref<'general' | 'skills'>(props.initialTab === 'skills' ? 'skills' : 'general')
+const globalSkillCount = ref(0)
+const skillManager = ref<InstanceType<typeof SkillManager> | null>(null)
+
+watch(tab, (value) => {
+  // 切回技能页时重读一次；组件内部自己按 3 秒轮询同步状态。
+  if (value === 'skills') void skillManager.value?.reload()
+})
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
@@ -207,25 +233,83 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="modal-mask settings-mask" @click.self="emit('close')">
-    <div class="settings-modal">
-      <header class="settings-head">
-        <div>
-          <h3>调度设置</h3>
-          <p>
-            这里是默认值：新建会话会自动继承。会话内也能换 agent：换 PM 会把完整聊天记录交给新 agent，
-            换开发则从全新上下文开始；模型同样可在聊天输入框旁更换。
-          </p>
-        </div>
-        <button type="button" class="settings-close" aria-label="关闭" @click="emit('close')">
-          ×
-        </button>
-      </header>
+  <div class="settings-page">
+    <header class="settings-topbar">
+      <button type="button" class="settings-back" @click="emit('close')">
+        <span class="back-arrow">←</span>
+        返回
+      </button>
+      <div class="settings-title">
+        <h2>设置</h2>
+        <p>
+          这里是默认值：新建会话会自动继承。会话内也能换 agent：换 PM 会把完整聊天记录交给新 agent，
+          换开发则从全新上下文开始；模型同样可在聊天输入框旁更换。
+        </p>
+      </div>
+    </header>
 
-      <div v-if="loading" class="settings-loading">正在读取配置…</div>
+    <div class="settings-body">
+      <!-- 左侧一级导航 -->
+      <nav class="settings-nav">
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: tab === 'general' }"
+          @click="tab = 'general'"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+          >
+            <path d="M4 6h10" />
+            <circle cx="16" cy="6" r="2" />
+            <path d="M4 12h4" />
+            <circle cx="10" cy="12" r="2" />
+            <path d="M14 12h6" />
+            <path d="M4 18h10" />
+            <circle cx="16" cy="18" r="2" />
+          </svg>
+          调度设置
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: tab === 'skills' }"
+          @click="tab = 'skills'"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+            <path d="m3.3 7 8.7 5 8.7-5" />
+            <path d="M12 22V12" />
+          </svg>
+          技能管理
+          <span class="nav-count">{{ globalSkillCount }}</span>
+        </button>
+      </nav>
+
+      <div class="settings-main">
+        <div class="settings-scroll">
+          <div class="settings-content">
+            <div v-if="loading" class="settings-loading">正在读取配置…</div>
 
       <template v-else>
-        <section class="settings-group">
+        <!-- 调度设置（原有内容） -->
+        <template v-if="tab === 'general'">
+          <section class="settings-group">
           <div class="settings-group-head">
             <span class="settings-badge pm">PM</span>
             <span class="settings-role">项目经理</span>
@@ -292,60 +376,122 @@ onUnmounted(() => {
         <p class="settings-path" :title="settingsDb">设置存储：{{ settingsDb }}（SQLite）</p>
         <p class="settings-path" :title="configPath">静态配置：{{ configPath }}</p>
         <p v-if="modelsHint" class="settings-models-hint">{{ modelsHint }}</p>
+        </template>
+
+        <!-- 技能管理：与右栏「技能」页共用同一个面板组件 -->
+        <template v-else>
+          <SkillManager ref="skillManager" scope="global" @count="globalSkillCount = $event" />
+        </template>
       </template>
 
-      <p v-if="error" class="settings-error">{{ error }}</p>
+            <p v-if="tab === 'general' && error" class="settings-error">{{ error }}</p>
+          </div>
+        </div>
 
-      <footer class="settings-actions">
-        <button type="button" class="btn ghost" :disabled="saving" @click="emit('close')">
-          取消
-        </button>
-        <button
-          type="button"
-          class="btn primary"
-          :disabled="saving || loading"
-          @click="save"
-        >
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
-      </footer>
+        <footer class="settings-footer">
+          <button type="button" class="btn ghost" :disabled="saving" @click="emit('close')">
+            {{ tab === 'general' ? '取消' : '关闭' }}
+          </button>
+          <button
+            v-if="tab === 'general'"
+            type="button"
+            class="btn primary"
+            :disabled="saving || loading"
+            @click="save"
+          >
+            {{ saving ? '保存中…' : '保存' }}
+          </button>
+        </footer>
+      </div>
     </div>
+
   </div>
 </template>
 
 <style scoped>
-.settings-mask {
+/* 整页设置：不再是模态弹窗，占满窗口、自己滚动 */
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
   animation: fade-in 0.15s ease;
 }
 
-.settings-modal {
-  width: min(640px, 100%);
-  max-height: 90vh;
-  overflow-y: auto;
-  padding: 20px;
-  border-radius: 12px;
-  background: var(--card);
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
-  animation: rise-in 0.15s ease;
-}
-
-.settings-head {
+.settings-topbar {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 14px;
+  flex: none;
+  padding: 16px 24px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
 }
 
-.settings-head h3 {
+.settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-top: 2px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--muted-fg);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.settings-back:hover {
+  color: var(--fg);
+  border-color: var(--faint);
+  background: var(--bg-soft);
+}
+
+.back-arrow {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.settings-title {
+  min-width: 0;
+}
+
+.settings-title h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 17px;
 }
 
-.settings-head p {
+.settings-title p {
   margin: 4px 0 0;
   font-size: 12px;
   color: var(--muted-fg);
   line-height: 1.5;
+}
+
+/* 内容区自己滚，底部操作栏常驻 */
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 28px;
+}
+
+.settings-content {
+  max-width: 860px;
+}
+
+.settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex: none;
+  padding: 12px 28px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
 }
 
 .settings-close {
@@ -506,14 +652,83 @@ onUnmounted(() => {
   margin-top: 14px;
 }
 
-@keyframes rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+/* ---------- 左侧一级导航 ---------- */
+.settings-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
 }
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+  width: 190px;
+  padding: 14px 10px;
+  border-right: 1px solid var(--border);
+  background: var(--card);
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-item:hover {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+
+.nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.nav-item svg {
+  flex: none;
+  opacity: 0.75;
+}
+
+.nav-item.active svg {
+  opacity: 1;
+}
+
+.nav-count {
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--pill);
+  color: var(--muted-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.nav-item.active .nav-count {
+  background: var(--card);
+  color: var(--accent);
+}
+
+.settings-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+
 </style>

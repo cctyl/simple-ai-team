@@ -48,7 +48,7 @@ const TRACE_WINDOW = 300
 const promptRecords = ref<PromptRecord[]>([])
 const promptLoading = ref(false)
 const files = ref<FileEntry[]>([])
-const tab = ref<'tele' | 'files' | 'code' | 'diff'>('tele')
+const tab = ref<'tele' | 'files' | 'code' | 'diff' | 'skills'>('tele')
 const selectedPath = ref<string | null>(null)
 /** 正在预览的项目目录文件，与会话数据文件分开记，避免高亮串台。 */
 const codePath = ref<string | null>(null)
@@ -106,6 +106,13 @@ const pendingForCurrent = computed(() =>
 const toast = ref('')
 const showPanel = ref(true)
 const showSettings = ref(false)
+/** 打开设置时停在哪个页签：右栏「去设置管理」直接落到技能管理。 */
+const settingsTab = ref<'general' | 'skills'>('general')
+
+function openSettings(tab: 'general' | 'skills' = 'general') {
+  settingsTab.value = tab
+  showSettings.value = true
+}
 
 /* ---- 右侧面板宽度：拖动分隔条调整，记住上次的值 ---- */
 
@@ -1454,7 +1461,15 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <!-- 设置是完整页面，不是弹窗：打开时替换整个主界面，返回后主界面重新挂载。 -->
+  <SettingsPanel
+    v-if="showSettings"
+    :initial-tab="settingsTab"
+    @close="showSettings = false"
+    @saved="onSettingsSaved"
+  />
   <div
+    v-else
     class="layout"
     :class="{ 'panel-hidden': !panelVisible }"
     :style="{ '--panel-width': `${panelWidth}px` }"
@@ -1472,7 +1487,7 @@ onUnmounted(() => {
       @delete="deleteTask"
       @remove-workspace="removeWorkspace"
       @open-dir="showPicker = true"
-      @open-settings="showSettings = true"
+      @open-settings="openSettings('general')"
     />
 
     <main class="main">
@@ -1626,12 +1641,14 @@ onUnmounted(() => {
       :diff-path="diffPath"
       :code-path="codePath"
       :work-dir="currentWorkspacePath"
+      :workspace-name="currentWorkspace?.name"
       @tab="tab = $event"
       @open-file="openFile"
       @open-code="openCodeFile"
       @open-diff="openDiff"
       @open-dir="openArtifactDir"
       @stop-agent="stopTask($event)"
+      @open-settings="openSettings('skills')"
     />
 
     <FilePreviewModal
@@ -1653,12 +1670,6 @@ onUnmounted(() => {
       :task-id="currentId ?? ''"
       :project-root="currentWorkspacePath"
       @close="closeDiff"
-    />
-
-    <SettingsPanel
-      v-if="showSettings"
-      @close="showSettings = false"
-      @saved="onSettingsSaved"
     />
 
     <WorkspacePicker

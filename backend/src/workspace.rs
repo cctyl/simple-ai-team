@@ -646,6 +646,17 @@ impl TaskWorkspace {
         self.root.join(self.docs_relative())
     }
 
+    /// 工作区元数据目录（新布局 `<work>/.ai-team`，旧布局就是工作区根）。
+    ///
+    /// 技能副本、`control.token` 这类「工作区级共享」的东西放在这里，
+    /// 不能放进会话目录 `root`——会话是按任务分的，技能副本全工作区共用一份。
+    pub fn meta_base(&self) -> PathBuf {
+        self.root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone())
+    }
+
     pub fn docs_relative(&self) -> String {
         if self.root.join("docs/REQUIREMENT.md").is_file() {
             return "docs".to_string();
@@ -2922,6 +2933,8 @@ mod tests {
         let ws = TaskWorkspace::create_in(&project, 2, Some("ws-2"), Some("改造项目")).unwrap();
         assert!(ws.task_id.starts_with("task-2-"));
         assert_eq!(ws.root, project.join(META_DIR).join(&ws.task_id));
+        // 工作区级共享资源（技能副本等）落在元数据根，不是会话目录里。
+        assert_eq!(ws.meta_base(), project.join(META_DIR));
         assert_eq!(ws.code_dir(), project);
         assert_eq!(ws.workspace_id.as_deref(), Some("ws-2"));
         assert!(ws.docs_dir().is_dir());

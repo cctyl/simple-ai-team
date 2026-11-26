@@ -289,6 +289,32 @@ export interface ModelInfo {
   images?: boolean
 }
 
+/** 技能来源：全局库复制而来（global），或项目级原生存放（project）。 */
+export type SkillSource = 'global' | 'project'
+
+/** 设置页 / 右侧面板里的一条技能。 */
+export interface SkillInfo {
+  name: string
+  source: SkillSource
+  workspaceId?: string | null
+  description: string
+  files: number
+  pmEnabled: boolean
+  devEnabled: boolean
+  /** 登记行是否存在（磁盘上有、库里没登记的目录也会出现在工作区列表里）。 */
+  registered: boolean
+  onDisk: boolean
+  /** SKILL.md 绝对路径；不在磁盘上时为空串。 */
+  skillMd: string
+}
+
+/** 某工作区最近一次技能副本同步的结果。 */
+export interface SkillSyncStatus {
+  at: string
+  ok: boolean
+  message: string
+}
+
 /** 项目目录里的一个 git 改动。 */
 export interface GitChange {
   /** 相对项目目录的路径（正斜杠）。 */
@@ -603,5 +629,44 @@ export const api = {
     request<void>(`/tasks/${id}/stop`, {
       method: 'POST',
       body: JSON.stringify({ target }),
+    }),
+
+  // ---------- 技能管理 ----------
+
+  /** 全局技能列表。 */
+  listSkills: () => request<{ skills: SkillInfo[] }>('/skills'),
+  /** 从本地目录导入技能到全局库（目录名即技能名）。 */
+  importSkill: (path: string) =>
+    request<{ name: string; files: number }>('/skills/import', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  deleteSkill: (name: string) => request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  /** 全局技能分配：一处勾选所有项目生效。 */
+  assignSkill: (name: string, pm: boolean, dev: boolean) =>
+    request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}/assign`, {
+      method: 'PUT',
+      body: JSON.stringify({ pm, dev }),
+    }),
+  /** 本工作区已加载的技能副本（右侧面板数据源，磁盘实际内容）。 */
+  workspaceSkills: (id: string) =>
+    request<{ skills: SkillInfo[]; sync?: SkillSyncStatus | null; skillsDir: string }>(
+      `/workspaces/${id}/skills`,
+    ),
+  /** 导入（带 path）或登记磁盘上已有的项目级技能。 */
+  importWorkspaceSkill: (id: string, body: { name?: string; path?: string }) =>
+    request<{ name: string }>(`/workspaces/${id}/skills/import`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteWorkspaceSkill: (id: string, name: string) =>
+    request<{ ok: boolean }>(`/workspaces/${id}/skills/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  /** 项目级技能分配：仅本工作区生效。 */
+  assignWorkspaceSkill: (id: string, name: string, pm: boolean, dev: boolean) =>
+    request<{ ok: boolean }>(`/workspaces/${id}/skills/${encodeURIComponent(name)}/assign`, {
+      method: 'PUT',
+      body: JSON.stringify({ pm, dev }),
     }),
 }

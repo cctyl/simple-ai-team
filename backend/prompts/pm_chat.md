@@ -7,6 +7,8 @@
 
 {{ACTION_RULE}}
 
+{{SKILL_BRIEF}}
+
 # 目录
 
 - 会话数据目录：`{{TASK_DIR}}`

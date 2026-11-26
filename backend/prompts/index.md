@@ -8,7 +8,7 @@
 
 | 文件 | 用途 | 占位符 | 使用位置 |
 | --- | --- | --- | --- |
-| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
+| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `SKILL_BRIEF` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
 | `pm_docs.md` | 生成三份需求文档 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
 | `pm_prototype.md` | 生成原型交接包（HTML + tokens.css + DESIGN.md） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | 原型生成阶段，校验失败重试时配合 `retry_prototype.md` |
 | `pm_context.md` | 生成/更新项目 `AGENTS.md` | `TASK_DIR` `WORK_DIR` `AGENTS_FILE` `TODAY` `EXISTING_RULE` | 说明书阶段，校验失败重试时配合 `retry_context.md` |
@@ -38,6 +38,7 @@
 | `chat_image_list.md` | 图片清单头尾说明（读图工具提醒） | `IMAGE_ENTRIES` | 聊天带图片时拼在 `MESSAGE` 末尾 |
 | `context_existing_merge.md` | 说明书已存在：先读再增量合并，不推倒重写 | `BYTES` | 项目 `AGENTS.md` 已存在时填入 `pm_context.md` 的 `{{EXISTING_RULE}}` |
 | `context_existing_create.md` | 说明书不存在：直接创建 | 无 | 项目 `AGENTS.md` 不存在时填入 `{{EXISTING_RULE}}` |
+| `skill_brief.md` | 技能简介段：清单规则文字（按需读 `SKILL.md`，不用不读） | `SKILL_LIST` | `skills::brief_lines` 生成清单后渲染；空清单整段不注入。PM 填入 `pm_chat.md` 的 `{{SKILL_BRIEF}}`；开发在 `dev_implement.md` / `dev_fix.md` 渲染结果之后追加 |
 
 ## 约定
 

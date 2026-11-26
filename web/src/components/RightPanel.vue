@@ -12,8 +12,9 @@ import {
   type Task,
 } from '../api'
 import FileTree from './FileTree.vue'
+import SkillManager from './SkillManager.vue'
 
-type PanelTab = 'tele' | 'files' | 'code' | 'diff'
+type PanelTab = 'tele' | 'files' | 'code' | 'diff' | 'skills'
 
 const props = defineProps<{
   tab: PanelTab
@@ -26,6 +27,8 @@ const props = defineProps<{
   codePath?: string | null
   /** 会话数据目录与代码目录，帮助用户分清“文档在哪、代码在哪”。 */
   workDir?: string
+  /** 当前项目名：项目技能属于具体项目，管理入口要带上名字。 */
+  workspaceName?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -37,6 +40,8 @@ const emit = defineEmits<{
   openDir: []
   /** 停止某个角色：pm 停这一轮回复，dev 停开发长任务。 */
   stopAgent: [target: 'pm' | 'dev']
+  /** 全局技能只能去设置页改：技能页里的「去设置管理」走这里。 */
+  openSettings: []
 }>()
 
 /* ---- 目录 tab：项目目录里的文件（二进制不给预览） ---- */
@@ -586,6 +591,14 @@ const agents = computed<AgentRow[]>(() => {
       <button type="button" :class="{ active: tab === 'diff' }" @click="emit('tab', 'diff')">
         改动 <span class="count">{{ gitFiles.length }}</span>
       </button>
+      <button
+        type="button"
+        :class="{ active: tab === 'skills' }"
+        title="本项目的技能：导入、分配给 PM / 开发、删除"
+        @click="emit('tab', 'skills')"
+      >
+        技能
+      </button>
     </header>
 
     <section v-show="tab === 'tele'" class="panel-body tele">
@@ -994,5 +1007,18 @@ const agents = computed<AgentRow[]>(() => {
         </div>
       </div>
     </div>
+
+    <!-- 技能：本项目的技能管理，与设置页的技能面板是同一个组件 -->
+    <section v-show="tab === 'skills'" class="panel-body skills">
+      <SkillManager
+        v-if="task?.workspaceId"
+        scope="project"
+        :workspace-id="task.workspaceId"
+        :workspace-name="workspaceName"
+        compact
+        @open-settings="emit('openSettings')"
+      />
+      <p v-else class="empty">选择会话后，这里管理该项目的技能。</p>
+    </section>
   </aside>
 </template>
