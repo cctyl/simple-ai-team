@@ -179,9 +179,10 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
                         })
                     })
                     .or_else(|| {
-                        value.get("errors").and_then(|v| v.as_array()).and_then(|arr| {
-                            arr.iter().find_map(|e| e.as_str().map(str::to_string))
-                        })
+                        value
+                            .get("errors")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.iter().find_map(|e| e.as_str().map(str::to_string)))
                     })
                     .or_else(|| {
                         value

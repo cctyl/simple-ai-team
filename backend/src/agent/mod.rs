@@ -253,10 +253,7 @@ fn append_prompt_record(invocation: &AgentInvocation, reporter: &Reporter) {
         .open(&path)
         .and_then(|mut file| writeln!(file, "{line}"));
     if let Err(err) = result {
-        reporter.warn(&format!(
-            "提示词记录写入失败（{}）：{err}",
-            path.display()
-        ));
+        reporter.warn(&format!("提示词记录写入失败（{}）：{err}", path.display()));
     }
 }
 
@@ -826,7 +823,10 @@ mod tests {
         let actions = crate::agent::codebuddy::parse_event(&event, &mut acc);
         let error = acc.error.expect("应解析出错误信息");
         assert!(error.contains("429"), "错误详情应包含真实原因：{error}");
-        assert!(error.contains("频率限制"), "错误详情应包含真实原因：{error}");
+        assert!(
+            error.contains("频率限制"),
+            "错误详情应包含真实原因：{error}"
+        );
         assert!(!actions.is_empty(), "result 事件应产生动作摘要");
     }
 

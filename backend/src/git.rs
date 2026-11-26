@@ -5,7 +5,7 @@
 //! 路径一律按项目目录解析，拒绝 `..` 和绝对路径。
 
 use anyhow::{Context, Result, anyhow, bail};
-use gix::bstr::{ByteSlice, BString};
+use gix::bstr::{BString, ByteSlice};
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 use std::collections::BTreeMap;
@@ -169,10 +169,7 @@ fn commit_info(id: gix::Id<'_>) -> Option<GitCommitInfo> {
 
 /// 从 A 能走到、但从 B 走不到的提交数（等价 `git rev-list --count A ^B`）。
 fn count_reachable(repo: &gix::Repository, from: gix::ObjectId, hidden: gix::ObjectId) -> u64 {
-    let walk = repo
-        .rev_walk([from])
-        .with_hidden([hidden])
-        .all();
+    let walk = repo.rev_walk([from]).with_hidden([hidden]).all();
     let Ok(walk) = walk else {
         return 0;
     };
@@ -191,7 +188,9 @@ pub fn branches(dir: &Path) -> Result<GitBranches> {
         let full = gix::refs::FullName::try_from(format!("refs/heads/{short}").as_str()).ok();
         let tracking = full
             .as_ref()
-            .and_then(|f| repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push))
+            .and_then(|f| {
+                repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push)
+            })
             .and_then(|r| r.ok())
             .map(|name| name.as_bstr().to_str_lossy().to_string());
         let remote = repo
@@ -300,7 +299,9 @@ pub fn branch_commits(dir: &Path, branch: &str, limit: usize) -> Result<GitCommi
             let full = gix::refs::FullName::try_from(format!("refs/heads/{short}").as_str()).ok();
             let tracking = full
                 .as_ref()
-                .and_then(|f| repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push))
+                .and_then(|f| {
+                    repo.branch_remote_tracking_ref_name(f.as_ref(), gix::remote::Direction::Push)
+                })
                 .and_then(|r| r.ok())
                 .map(|name| name.as_bstr().to_str_lossy().to_string());
             if let Some(tracking) = tracking {
@@ -397,7 +398,8 @@ pub async fn push_current(dir: &Path, timeout_secs: u64) -> Result<PushOutcome> 
     let Some(branch) = current.current.clone() else {
         bail!("HEAD 处于分离状态（不在任何分支上），无法推送");
     };
-    let (Some(remote), Some(upstream)) = (current.push_remote.clone(), current.upstream_branch.clone())
+    let (Some(remote), Some(upstream)) =
+        (current.push_remote.clone(), current.upstream_branch.clone())
     else {
         bail!("分支 {branch} 没有设置推送目标，请先在终端里执行一次 git push -u");
     };
