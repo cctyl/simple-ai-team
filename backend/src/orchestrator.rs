@@ -1002,10 +1002,8 @@ impl Runner {
             let mut rendered = prompts::render_meta(
                 prompts::PM_CONTEXT,
                 &[
-                    ("TASK_DIR", &self.ws.display_root()),
                     ("WORK_DIR", &self.ws.code_display()),
                     ("AGENTS_FILE", &self.ws.agents_md_display()),
-                    ("TODAY", &timestamp()),
                     ("EXISTING_RULE", &existing_rule),
                 ],
             );
