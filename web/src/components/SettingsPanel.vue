@@ -23,7 +23,6 @@ const emit = defineEmits<{
 interface RoleForm {
   cli: CliKind
   model: string
-  timeoutMinutes: number
 }
 
 const loading = ref(true)
@@ -32,8 +31,8 @@ const error = ref('')
 const configPath = ref('')
 const settingsDb = ref('')
 
-const pm = reactive<RoleForm>({ cli: 'pi', model: '', timeoutMinutes: 20 })
-const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '', timeoutMinutes: 60 })
+const pm = reactive<RoleForm>({ cli: 'pi', model: '' })
+const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '' })
 
 // 各 CLI 的可选模型列表：打开弹窗不自动拉取，由用户点「刷新」按钮按需获取；
 // 获取结果存 localStorage（按 CLI 类型），下次打开直接可用。拉取失败不影响手输。
@@ -140,7 +139,6 @@ function hint(role: 'pm' | 'dev'): string {
 function fill(target: RoleForm, source: AgentSettings) {
   target.cli = CLIS.includes(source.cli) ? source.cli : 'pi'
   target.model = source.model?.trim() ?? ''
-  target.timeoutMinutes = source.timeoutMinutes && source.timeoutMinutes > 0 ? source.timeoutMinutes : 0
 }
 
 async function load() {
@@ -162,22 +160,9 @@ async function load() {
 
 const modelInvalid = computed(() => pm.model.trim().length > 200 || dev.model.trim().length > 200)
 
-const timeoutInvalid = computed(() => {
-  return (
-    !Number.isFinite(pm.timeoutMinutes) ||
-    pm.timeoutMinutes < 1 ||
-    !Number.isFinite(dev.timeoutMinutes) ||
-    dev.timeoutMinutes < 1
-  )
-})
-
 async function save() {
   if (modelInvalid.value) {
     error.value = '模型标识过长（上限 200 字符）'
-    return
-  }
-  if (timeoutInvalid.value) {
-    error.value = '单次超时至少为 1 分钟'
     return
   }
   saving.value = true
@@ -187,12 +172,10 @@ async function save() {
       pm: {
         cli: pm.cli,
         model: pm.model.trim() || null,
-        timeoutMinutes: Math.round(pm.timeoutMinutes),
       },
       dev: {
         cli: dev.cli,
         model: dev.model.trim() || null,
-        timeoutMinutes: Math.round(dev.timeoutMinutes),
       },
     })
     emit('saved', config)
@@ -333,10 +316,6 @@ onUnmounted(() => {
                 @refresh="refreshModels('pm')"
               />
             </label>
-            <label class="settings-narrow">
-              <span class="settings-label">单次超时（分钟）</span>
-              <input v-model.number="pm.timeoutMinutes" type="number" min="1" max="1440" />
-            </label>
           </div>
           <p class="settings-hint">{{ hint('pm') }}</p>
         </section>
@@ -364,10 +343,6 @@ onUnmounted(() => {
                 placeholder="留空使用 CLI 默认模型"
                 @refresh="refreshModels('dev')"
               />
-            </label>
-            <label class="settings-narrow">
-              <span class="settings-label">单次超时（分钟）</span>
-              <input v-model.number="dev.timeoutMinutes" type="number" min="1" max="1440" />
             </label>
           </div>
           <p class="settings-hint">{{ hint('dev') }}</p>
@@ -572,9 +547,7 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-.settings-row label.settings-narrow {
-  flex: 0 1 130px;
-}
+
 
 /* 模型列加宽：完整展示较长的模型 ID（下拉也以此列定位） */
 .settings-row label.settings-model-col {

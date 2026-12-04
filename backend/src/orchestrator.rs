@@ -9,10 +9,7 @@
 
 use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
 use crate::chat::{self, ChatMessage};
-use crate::config::{
-    AgentConfig, CliKind, DEFAULT_DEV_TIMEOUT_MINUTES, DEFAULT_PM_TIMEOUT_MINUTES, LoadedConfig,
-    Role,
-};
+use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict, has_marker};
 use crate::state::{StageStatus, TaskState, timestamp};
@@ -434,9 +431,6 @@ impl Runner {
             prompt: rendered.text,
             cwd: self.ws.root.clone(),
             log_dir: self.ws.logs_dir(),
-            timeout_minutes: self
-                .agent_cfg(Role::Pm)
-                .timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES),
         };
         let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
         // codebuddy / opencode 的会话 ID 由 CLI 生成，只能从这里回写；pi 是自己预生成的。
@@ -495,9 +489,6 @@ impl Runner {
             // 开发直接在用户的项目目录里写代码，不在调度器的元数据目录里。
             cwd: self.ws.code_dir(),
             log_dir: self.ws.logs_dir(),
-            timeout_minutes: self
-                .agent_cfg(Role::Dev)
-                .timeout_minutes(DEFAULT_DEV_TIMEOUT_MINUTES),
         };
         agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await
     }

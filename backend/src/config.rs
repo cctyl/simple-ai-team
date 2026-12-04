@@ -87,8 +87,6 @@ impl CliKind {
         }
     }
 }
-pub const DEFAULT_PM_TIMEOUT_MINUTES: u64 = 20;
-pub const DEFAULT_DEV_TIMEOUT_MINUTES: u64 = 60;
 pub const DEFAULT_MAX_REJECT: u32 = 5;
 pub const DEFAULT_ARTIFACT_RETRY: u32 = 2;
 
@@ -126,10 +124,6 @@ pub struct AgentConfig {
     #[serde(default)]
     pub model: Option<String>,
 
-    /// 单次执行超时（分钟）。省略时 PM 默认 20、开发默认 60。
-    #[serde(default)]
-    pub timeout_minutes: Option<u64>,
-
     /// 追加到命令行的额外参数（高级用法）。
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -141,17 +135,12 @@ impl Default for AgentConfig {
             cli: None,
             command: None,
             model: None,
-            timeout_minutes: None,
             extra_args: Vec::new(),
         }
     }
 }
 
 impl AgentConfig {
-    pub fn timeout_minutes(&self, fallback: u64) -> u64 {
-        self.timeout_minutes.unwrap_or(fallback).max(1)
-    }
-
     /// 实际使用的 CLI 类型：显式配置 > command 首参数推断 > 角色默认值。
     pub fn cli_kind(&self, fallback: CliKind) -> CliKind {
         self.cli.unwrap_or_else(|| {
@@ -163,7 +152,7 @@ impl AgentConfig {
         })
     }
 
-    /// 用设置库/设置面板的值覆盖：CLI 类型、模型、超时。
+    /// 用设置库/设置面板的值覆盖：CLI 类型、模型。
     ///
     /// `command` 指向另一个 CLI 时改回自动探测，避免把 pi 的参数喂给 codebuddy
     /// （反之亦然）；自定义命令（node 直连等）无法识别时保持原样。
@@ -181,9 +170,6 @@ impl AgentConfig {
         }
         self.cli = Some(settings.cli);
         self.model = settings.model.clone();
-        if settings.timeout_minutes.is_some() {
-            self.timeout_minutes = settings.timeout_minutes;
-        }
     }
 }
 
@@ -218,14 +204,6 @@ impl Role {
         }
     }
 
-    /// 该角色未配置超时时的兜底分钟数。
-    pub fn default_timeout_minutes(self) -> u64 {
-        match self {
-            Role::Pm => DEFAULT_PM_TIMEOUT_MINUTES,
-            Role::Dev => DEFAULT_DEV_TIMEOUT_MINUTES,
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "pm" => Some(Role::Pm),
@@ -235,13 +213,12 @@ impl Role {
     }
 }
 
-/// 设置面板可编辑的三项，同时也是设置库 `agent_settings` 表的一行。
+/// 设置面板可编辑的两项，同时也是设置库 `agent_settings` 表的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSettings {
     pub cli: CliKind,
     /// `None` 表示交给 CLI 自选模型。
     pub model: Option<String>,
-    pub timeout_minutes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -306,7 +283,6 @@ fn default_pm_agent() -> AgentConfig {
         cli: None,
         command: Some(CommandSpec::Single("pi".to_string())),
         model: Some(DEFAULT_PM_MODEL.to_string()),
-        timeout_minutes: Some(DEFAULT_PM_TIMEOUT_MINUTES),
         extra_args: Vec::new(),
     }
 }
@@ -316,7 +292,6 @@ fn default_dev_agent() -> AgentConfig {
         cli: None,
         command: Some(CommandSpec::Single("codebuddy".to_string())),
         model: Some(DEFAULT_DEV_MODEL.to_string()),
-        timeout_minutes: Some(DEFAULT_DEV_TIMEOUT_MINUTES),
         extra_args: Vec::new(),
     }
 }
@@ -494,26 +469,23 @@ mod tests {
         assert_eq!(legacy.cli_kind(CliKind::Codebuddy), CliKind::Pi);
     }
 
-    fn settings(cli: CliKind, model: Option<&str>, timeout: Option<u64>) -> AgentSettings {
+    fn settings(cli: CliKind, model: Option<&str>) -> AgentSettings {
         AgentSettings {
             cli,
             model: model.map(str::to_string),
-            timeout_minutes: timeout,
         }
     }
 
     #[test]
-    fn apply_settings_overrides_cli_model_and_timeout() {
+    fn apply_settings_overrides_cli_and_model() {
         let mut agent = AgentConfig::default();
-        agent.apply_settings(&settings(CliKind::Codebuddy, Some("m1"), Some(25)));
+        agent.apply_settings(&settings(CliKind::Codebuddy, Some("m1")));
         assert_eq!(agent.cli, Some(CliKind::Codebuddy));
         assert_eq!(agent.model.as_deref(), Some("m1"));
-        assert_eq!(agent.timeout_minutes, Some(25));
 
-        // 空模型 = 交回 CLI 自选；未给超时则保留原值
-        agent.apply_settings(&settings(CliKind::Codebuddy, None, None));
+        // 空模型 = 交回 CLI 自选
+        agent.apply_settings(&settings(CliKind::Codebuddy, None));
         assert_eq!(agent.model, None);
-        assert_eq!(agent.timeout_minutes, Some(25));
     }
 
     #[test]
@@ -522,7 +494,7 @@ mod tests {
             command: Some(CommandSpec::Single("codebuddy".to_string())),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        agent.apply_settings(&settings(CliKind::Pi, None));
         assert_eq!(agent.command, None, "codebuddy→pi 应改回自动探测");
 
         // 同 CLI 的命令、以及无法识别的自定义命令都保持不动
@@ -530,7 +502,7 @@ mod tests {
             command: Some(CommandSpec::Single("pi".to_string())),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        agent.apply_settings(&settings(CliKind::Pi, None));
         assert!(agent.command.is_some());
 
         let mut agent = AgentConfig {
@@ -540,7 +512,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None, None));
+        agent.apply_settings(&settings(CliKind::Pi, None));
         assert!(agent.command.is_some(), "node 直连的自定义命令不应被重置");
     }
 
@@ -580,16 +552,12 @@ mod tests {
         // 库里只存了 PM：PM 被覆盖，开发继续用配置文件里的值。
         let store = SettingsStore::new(settings_db_path(&Config::default(), &dir));
         store
-            .save(&[(
-                Role::Pm,
-                settings(CliKind::Codebuddy, Some("db-pm"), Some(33)),
-            )])
+            .save(&[(Role::Pm, settings(CliKind::Codebuddy, Some("db-pm")))])
             .unwrap();
 
         let loaded = LoadedConfig::load(&path).unwrap();
         assert_eq!(loaded.config.pm.model.as_deref(), Some("db-pm"));
         assert_eq!(loaded.config.pm.cli, Some(CliKind::Codebuddy));
-        assert_eq!(loaded.config.pm.timeout_minutes, Some(33));
         assert_eq!(loaded.config.dev.model.as_deref(), Some("file-dev"));
     }
 }

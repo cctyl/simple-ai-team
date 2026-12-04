@@ -1,4 +1,4 @@
-//! 设置库（SQLite）：设置面板里的 CLI 类型、模型、超时存这里，不再写回 `config.json`。
+//! 设置库（SQLite）：设置面板里的 CLI 类型与模型存这里，不再写回 `config.json`。
 //!
 //! 分层：`config.json` 只放静态配置（工作区、命令、打回上限等，改动少、需要跟仓库走），
 //! 运行期频繁调整的设置落 SQLite（`data/ai-team.db`，已 gitignore）。启动时先读文件、
@@ -107,20 +107,17 @@ impl SettingsStore {
     /// 读取库里的全部角色设置；空表说明用户还没在面板里保存过。
     pub fn load_all(&self) -> Result<Vec<(Role, AgentSettings)>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT role, cli, model, timeout_minutes FROM agent_settings ORDER BY role",
-        )?;
+        let mut stmt = conn.prepare("SELECT role, cli, model FROM agent_settings ORDER BY role")?;
         let rows = stmt.query_map([], |row| {
             let role: String = row.get(0)?;
             let cli: String = row.get(1)?;
             let model: Option<String> = row.get(2)?;
-            let timeout: Option<i64> = row.get(3)?;
-            Ok((role, cli, model, timeout))
+            Ok((role, cli, model))
         })?;
 
         let mut items = Vec::new();
         for row in rows {
-            let (role, cli, model, timeout) = row?;
+            let (role, cli, model) = row?;
             let (Some(role), Some(cli)) = (Role::parse(&role), CliKind::parse(&cli)) else {
                 // 库里出现无法识别的行（旧版本或手改过）就跳过，不影响启动。
                 continue;
@@ -132,7 +129,6 @@ impl SettingsStore {
                     model: model
                         .map(|m| m.trim().to_string())
                         .filter(|m| !m.is_empty()),
-                    timeout_minutes: timeout.and_then(|v| u64::try_from(v).ok()),
                 },
             ));
         }
@@ -146,12 +142,11 @@ impl SettingsStore {
         let now = crate::state::timestamp();
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO agent_settings (role, cli, model, timeout_minutes, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO agent_settings (role, cli, model, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(role) DO UPDATE SET
                      cli = excluded.cli,
                      model = excluded.model,
-                     timeout_minutes = excluded.timeout_minutes,
                      updated_at = excluded.updated_at",
             )?;
             for (role, settings) in items {
@@ -159,7 +154,6 @@ impl SettingsStore {
                     role.as_str(),
                     settings.cli.as_str(),
                     settings.model,
-                    settings.timeout_minutes.map(|v| v as i64),
                     now,
                 ])?;
             }
@@ -443,11 +437,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 1 {
         conn.execute_batch(
+            // 老库里的 `timeout_minutes` 列已停用：超时机制整体删除，读写都不再涉及它，
+            // 残留的列留着不删，省得为一次语义回滚改表。
             "CREATE TABLE IF NOT EXISTS agent_settings (
                  role            TEXT PRIMARY KEY NOT NULL,
                  cli             TEXT NOT NULL,
                  model           TEXT,
-                 timeout_minutes INTEGER,
                  updated_at      TEXT NOT NULL
              );",
         )?;
@@ -717,12 +712,10 @@ mod tests {
         let pm = AgentSettings {
             cli: CliKind::Codebuddy,
             model: Some("m-pm".to_string()),
-            timeout_minutes: Some(30),
         };
         let dev = AgentSettings {
             cli: CliKind::Pi,
             model: None,
-            timeout_minutes: None,
         };
         store
             .save(&[(Role::Pm, pm.clone()), (Role::Dev, dev.clone())])
@@ -737,7 +730,6 @@ mod tests {
         let newer = AgentSettings {
             cli: CliKind::Pi,
             model: Some("m2".to_string()),
-            timeout_minutes: Some(45),
         };
         store.save(&[(Role::Pm, newer.clone())]).unwrap();
         let loaded = store.load_all().unwrap();

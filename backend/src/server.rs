@@ -2784,8 +2784,8 @@ async fn compact_task(
         "PM 上下文"
     };
     let instructions = req.instructions.clone();
-    let timeout =
-        Duration::from_secs(agent_cfg.timeout_minutes(role.default_timeout_minutes()) * 60);
+    // 压缩是短操作：给它自己的 10 分钟上限，和 agent 任务的时长没有关系（任务已经没有任何超时）。
+    let timeout = Duration::from_secs(600);
 
     // 先登记「压缩中」再返回 202：前端什么时候来取快照都能看到真实状态。
     app.set_compacting(&id, dev, true);
@@ -3887,8 +3887,6 @@ struct AgentSettingsDto {
     /// 空串/None 表示由 CLI 自行决定模型。
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    timeout_minutes: Option<u64>,
 }
 
 impl AgentSettingsDto {
@@ -3900,14 +3898,6 @@ impl AgentSettingsDto {
                 self.cli
             )
         })?;
-        if let Some(timeout) = self.timeout_minutes {
-            if timeout < 1 {
-                return Err(format!("{role} 的单次超时至少为 1 分钟"));
-            }
-            if timeout > 24 * 60 {
-                return Err(format!("{role} 的单次超时不能超过 1440 分钟"));
-            }
-        }
         Ok(AgentSettings {
             cli,
             model: self
@@ -3916,7 +3906,6 @@ impl AgentSettingsDto {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string),
-            timeout_minutes: self.timeout_minutes,
         })
     }
 }
@@ -3926,7 +3915,7 @@ impl AgentSettingsDto {
 struct ConfigDto {
     /// `config.json`（静态配置：工作区、命令、打回上限等）。
     path: String,
-    /// 设置库（SQLite，CLI/模型/超时的实际存储）。
+    /// 设置库（SQLite，CLI/模型的实际存储）。
     settings_db: String,
     pm: AgentSettingsDto,
     dev: AgentSettingsDto,
@@ -3947,7 +3936,6 @@ fn agent_settings_dto(cfg: &crate::config::AgentConfig, role: Role) -> AgentSett
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string),
-        timeout_minutes: Some(cfg.timeout_minutes(role.default_timeout_minutes())),
     }
 }
 
@@ -4445,11 +4433,10 @@ mod tests {
         );
     }
 
-    fn dto(cli: &str, model: Option<&str>, timeout: Option<u64>) -> AgentSettingsDto {
+    fn dto(cli: &str, model: Option<&str>) -> AgentSettingsDto {
         AgentSettingsDto {
             cli: cli.to_string(),
             model: model.map(str::to_string),
-            timeout_minutes: timeout,
         }
     }
 
@@ -4469,22 +4456,20 @@ mod tests {
     }
 
     #[test]
-    fn settings_dto_rejects_bad_cli_and_timeout() {
-        assert!(dto("claude", None, None).validate("PM").is_err());
-        assert!(dto("pi", None, Some(0)).validate("PM").is_err());
-        assert!(dto("pi", None, Some(24 * 60 + 1)).validate("PM").is_err());
+    fn settings_dto_rejects_bad_cli() {
+        assert!(dto("claude", None).validate("PM").is_err());
+        assert!(dto("pi", None).validate("PM").is_ok());
     }
 
     #[test]
     fn apply_settings_trims_model_and_updates_cli() {
         let mut agent = AgentConfig::default();
-        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("  m1  "), Some(15))).unwrap();
+        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("  m1  "))).unwrap();
         assert_eq!(agent.cli, Some(CliKind::Pi));
         assert_eq!(agent.model.as_deref(), Some("m1"));
-        assert_eq!(agent.timeout_minutes, Some(15));
 
         // 空模型 = 交给 CLI 自选
-        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("   "), None)).unwrap();
+        apply_agent_settings(&mut agent, Role::Pm, &dto("pi", Some("   "))).unwrap();
         assert_eq!(agent.model, None);
     }
 

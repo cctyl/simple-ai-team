@@ -3,7 +3,7 @@
 //! - pi：只能走 RPC。`/compact` 是 TUI 专属命令，`--mode json` 的提示词进不了
 //!   命令分发，必须起一次 `--mode rpc` 的短命进程发 `{"type":"compact"}`。
 //! - codebuddy：`/compact` 在无头模式下同样被识别，直接复用 [`super::run`]
-//!   （一次性进程 + prompt 走 stdin），超时/杀进程/落盘全都是现成的。
+//!   （一次性进程 + prompt 走 stdin），杀进程/落盘全都是现成的。
 //! - opencode：没有任何压缩子命令，`run` 里发 `/compact` 只会被当成用户原话交给模型。
 //!   只能调服务端接口 `POST /api/session/{id}/compact`（经 `opencode api` 转发），
 //!   再按返回的消息 ID 轮询 `GET /api/session/{id}/message/{mid}` 等它出结果。
@@ -62,7 +62,6 @@ pub async fn run(
                 cwd,
                 session_id,
                 instructions,
-                (timeout.as_secs() / 60).max(1),
                 logs_dir,
                 reporter,
                 stage,
@@ -154,7 +153,6 @@ async fn codebuddy_compact(
     cwd: &Path,
     session_id: &str,
     instructions: Option<&str>,
-    timeout_minutes: u64,
     logs_dir: &Path,
     reporter: &Reporter,
     stage: &str,
@@ -175,7 +173,6 @@ async fn codebuddy_compact(
         prompt,
         cwd: cwd.to_path_buf(),
         log_dir: logs_dir.to_path_buf(),
-        timeout_minutes,
     };
     // 取消通道传 None：压缩是短操作，不接入暂停。
     let result = super::run(invocation, plan, reporter, None).await?;
@@ -236,7 +233,7 @@ async fn opencode_compact(
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("OpenCode 没有返回压缩消息 ID，无法确认结果"))?;
 
-    // 解密摘要是模型调用，正常几十秒；给 10 分钟上限，别跟着角色的单次超时干等一小时。
+    // 解密摘要是模型调用，正常几十秒；给 10 分钟上限，别跟着角色的命令超时干等一小时。
     let deadline = Instant::now() + timeout.min(Duration::from_secs(600));
     loop {
         if Instant::now() >= deadline {

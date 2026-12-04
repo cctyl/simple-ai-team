@@ -3,13 +3,11 @@
   "pm": {
     "cli": "pi",
     "command": null,
-    "timeoutMinutes": 120,
     "extraArgs": []
   },
   "dev": {
     "cli": "pi",
     "command": null,
-    "timeoutMinutes": 300,
     "extraArgs": []
   },
   "maxRejectCount": 5,

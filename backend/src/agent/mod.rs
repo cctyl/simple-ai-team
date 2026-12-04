@@ -1,4 +1,9 @@
-//! Agent 进程适配层：启动 CLI、通过 stdin 传提示词、并发读事件流、超时杀进程。
+//! Agent 进程适配层：启动 CLI、通过 stdin 传提示词、并发读事件流、暂停时杀进程树。
+//!
+//! 这里**没有任何超时**。一轮跑多久完全由 agent 自己决定，卡住了只能靠用户
+//! 在界面上停止或 PM 调控制接口停止，框架不会按时间自动杀。唯一保留的终止
+//! 是「stdout 已关闭但进程 30 秒还没退出」的收尾兜底，防的是残留子进程卡死
+//! 调度器，与任务跑了多久无关。
 
 pub mod codebuddy;
 pub mod command;
@@ -107,7 +112,6 @@ pub struct AgentInvocation {
     pub prompt: String,
     pub cwd: PathBuf,
     pub log_dir: PathBuf,
-    pub timeout_minutes: u64,
 }
 
 #[derive(Debug)]
@@ -115,7 +119,6 @@ pub struct AgentRunResult {
     pub stage: String,
     pub kind: AgentKind,
     pub exit_code: Option<i32>,
-    pub timed_out: bool,
     pub cancelled: bool,
     /// 谁触发的停止（"user" / "pm"）：由调度器收尾层用于归因，
     /// 不再把所有取消都记成「用户手动暂停」。None 表示来源未知。
@@ -130,14 +133,11 @@ pub struct AgentRunResult {
 }
 
 impl AgentRunResult {
-    /// 失败时的一行诊断：角色、阶段、退出码、超时、错误、日志位置。
+    /// 失败时的一行诊断：角色、阶段、退出码、错误、日志位置。
     pub fn describe_failure(&self) -> String {
         let mut parts = vec![format!("{} 阶段 {}", self.kind.label(), self.stage)];
         if let Some(code) = self.exit_code {
             parts.push(format!("退出码 {code}"));
-        }
-        if self.timed_out {
-            parts.push("执行超时".to_string());
         }
         if let Some(err) = &self.error {
             parts.push(err.clone());
@@ -149,6 +149,8 @@ impl AgentRunResult {
         parts.join("；")
     }
 }
+
+
 
 /// 解析器产出的一条动作。
 ///
@@ -325,10 +327,9 @@ pub async fn run(
     let cli = invocation.cli;
     let stdout_log_for_task = stdout_log.clone();
     let tx_for_task = tx.clone();
-    let parse_handle =
-        tokio::spawn(
-            async move { parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await },
-        );
+    let parse_handle = tokio::spawn(async move {
+        parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await
+    });
 
     let stderr_log_for_task = stderr_log.clone();
     let stderr_handle = tokio::spawn(async move {
@@ -354,11 +355,8 @@ pub async fn run(
     drop(tx);
 
     let pid = child.id();
-    let mut timed_out = false;
     let mut cancelled = false;
     let mut cancelled_by: Option<String> = None;
-    let deadline = tokio::time::sleep(Duration::from_secs(invocation.timeout_minutes * 60));
-    tokio::pin!(deadline);
 
     // 通道里的值是「谁触发的停止」：None = 还没停，Some("user"/"pm") = 停止并带来源。
     // 来源要一路带到 AgentRunResult，供调度器收尾层正确归因。
@@ -394,10 +392,6 @@ pub async fn run(
                     None => break,
                 }
             }
-            _ = &mut deadline => {
-                timed_out = true;
-                break;
-            }
             source = &mut pause_changed => {
                 cancelled = true;
                 cancelled_by = source;
@@ -407,7 +401,7 @@ pub async fn run(
     }
 
     let mut abnormal_exit: Option<String> = None;
-    let status = if timed_out || cancelled {
+    let status = if cancelled {
         if let Some(pid) = pid {
             kill_tree(pid).await;
         }
@@ -447,12 +441,7 @@ pub async fn run(
     let stderr_tail = read_tail(&stderr_log, 15);
     let mut error = accumulator.error.clone();
 
-    if timed_out {
-        error = Some(format!(
-            "执行超时（超过 {} 分钟，已终止）",
-            invocation.timeout_minutes
-        ));
-    } else if cancelled {
+    if cancelled {
         // 归因由收尾层（orchestrator）按 cancelled_by 决定，这里只留中性诊断，
         // 不再把所有停止都写成「用户手动暂停」。
         error = Some(match cancelled_by.as_deref() {
@@ -484,7 +473,6 @@ pub async fn run(
         stage: invocation.stage,
         kind: invocation.kind,
         exit_code,
-        timed_out,
         cancelled,
         cancelled_by,
         session_id: accumulator.session_id,

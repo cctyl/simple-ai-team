@@ -275,7 +275,6 @@ export type CliKind = 'pi' | 'codebuddy' | 'opencode'
 export interface AgentSettings {
   cli: CliKind
   model?: string | null
-  timeoutMinutes?: number | null
 }
 
 /** 会话内改 agent：`cli` 省略 = 只改模型，`model` 空串 = 交给 CLI 自选。 */
@@ -287,7 +286,7 @@ export interface AgentPatch {
 export interface AppConfig {
   /** config.json：静态配置（工作区、命令、打回上限等）。 */
   path: string
-  /** 设置库（SQLite）：CLI/模型/超时的实际存储。 */
+  /** 设置库（SQLite）：CLI/模型的实际存储。 */
   settingsDb: string
   pm: AgentSettings
   dev: AgentSettings

@@ -192,9 +192,14 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 
 ## 7. 配置
 
-- `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`timeoutMinutes`、`extraArgs`，
+- `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`extraArgs`，
   `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`。
-- 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型、超时。
+- 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
+
+**agent 执行没有任何超时。** 一轮 PM 聊天、一轮开发跑多久都由它自己决定，框架不按
+时间自动杀。真卡住了只有两条出路：用户在界面上点暂停，或 PM 调 `/control/stop`。
+唯一保留的强制终止是「stdout 已关闭但进程 30 秒还没退出」——那是残留子进程把调度器
+卡死的收尾兜底，与任务时长无关。
 
 网页「⚙ 设置」读写 `/api/config`；保存不改写 `config.json`。设置里的是**默认值**：
 新建会话时写进 `state.json` 的 `pmCli`/`devCli`（模型同理，但只有会话里显式改过才落

@@ -1,6 +1,6 @@
 //! 环境自检：不消耗模型额度，只验证命令能否启动、目录能否写。
 
-use crate::agent::{AgentKind, command};
+use crate::agent::command;
 use crate::config::{AgentConfig, CliKind, LoadedConfig};
 use crate::timeline::Reporter;
 use anyhow::Result;
@@ -34,22 +34,20 @@ pub async fn run(
 
     let agents = [
         (
-            AgentKind::Pm,
             loaded.config.pm.cli_kind(CliKind::Pi),
             "PM",
             &loaded.config.pm,
         ),
         (
-            AgentKind::Dev,
             loaded.config.dev.cli_kind(CliKind::Codebuddy),
             "开发",
             &loaded.config.dev,
         ),
     ];
 
-    for (kind, cli, role, cfg) in agents {
+    for (cli, role, cfg) in agents {
         let name = format!("{role}（{}）", cli.label());
-        all_ok &= check_agent(&reporter, kind, cli, &name, cfg).await;
+        all_ok &= check_agent(&reporter, cli, &name, cfg).await;
     }
 
     reporter.stage("工作区检查");
@@ -114,7 +112,6 @@ fn check_work_dir(reporter: &Reporter, dir: &Path) -> bool {
 
 async fn check_agent(
     reporter: &Reporter,
-    kind: AgentKind,
     cli: CliKind,
     name: &str,
     cfg: &AgentConfig,
@@ -127,13 +124,6 @@ async fn check_agent(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or("未配置（使用 CLI 默认模型）")
-    ));
-    reporter.info(&format!(
-        "单次超时：{} 分钟",
-        cfg.timeout_minutes(match kind {
-            AgentKind::Pm => crate::config::DEFAULT_PM_TIMEOUT_MINUTES,
-            AgentKind::Dev => crate::config::DEFAULT_DEV_TIMEOUT_MINUTES,
-        })
     ));
 
     let resolved = match command::resolve(cfg, cli) {

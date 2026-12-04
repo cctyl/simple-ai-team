@@ -327,7 +327,7 @@ async fn pi_compact(…) -> Result<CompactReport> {
 ```rust
 async fn codebuddy_compact(
     cfg: &AgentConfig, cwd: &Path, session_id: &str, instructions: Option<&str>,
-    timeout_minutes: u64, logs_dir: &Path, reporter: &Reporter, stage: &str,
+    logs_dir: &Path, reporter: &Reporter, stage: &str,
 ) -> Result<CompactReport> {
     let plan = codebuddy::compact_plan(cfg, session_id)?;
     let prompt = match instructions.map(str::trim).filter(|t| !t.is_empty()) {
@@ -341,7 +341,6 @@ async fn codebuddy_compact(
         prompt,                       // 走 stdin，已实测可被识别
         cwd: cwd.to_path_buf(),
         log_dir: logs_dir.to_path_buf(),
-        timeout_minutes,
     };
     // 取消通道传 None：Phase 1 不支持中途取消
     let result = agent::run(invocation, plan, reporter, None).await?;
@@ -355,7 +354,7 @@ async fn codebuddy_compact(
 }
 ```
 
-`agent::run` 已经提供：超时、`kill_tree`、stderr 落盘、事件流解析、`AgentRunResult.error` 汇总。codebuddy 分支因此只有十几行。
+`agent::run` 已经提供：`kill_tree`、stderr 落盘、事件流解析、`AgentRunResult.error` 汇总。codebuddy 分支因此只有十几行。
 
 ### 5.3 `codebuddy.rs` 增加 `compact_plan`
 
@@ -472,11 +471,8 @@ async fn compact_task(
     let app_bg = app.clone();
     let task_id = id.clone();
     let stage = if dev { "compact-dev" } else { "compact-pm" };
-    let timeout_minutes = if dev {
-        cfg.config.dev.timeout_minutes(DEFAULT_DEV_TIMEOUT_MINUTES)
-    } else {
-        cfg.config.pm.timeout_minutes(DEFAULT_PM_TIMEOUT_MINUTES)
-    };
+    // 压缩是短操作，给它自己的 10 分钟上限；agent 任务本身没有任何超时。
+    let timeout = Duration::from_secs(600);
 
     tokio::spawn(async move {
         let _task_guard = _task_guard;
@@ -485,7 +481,7 @@ async fn compact_task(
         let result = match reporter {
             Ok(reporter) => compact::run(
                 cli, &agent_cfg, &cwd, &session_id, req.instructions.as_deref(),
-                Duration::from_secs(timeout_minutes * 60), &logs_dir, &reporter, stage,
+                timeout, &logs_dir, &reporter, stage,
             ).await,
             Err(err) => Err(err),
         };
