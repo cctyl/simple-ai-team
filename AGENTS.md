@@ -65,7 +65,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 **提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。
 
-`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 25 个模板（10 个主模板 + 15 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
+`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 27 个模板（11 个主模板 + 16 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
 
 `agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；有超时、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 

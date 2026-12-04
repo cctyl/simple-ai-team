@@ -52,6 +52,8 @@ const emit = defineEmits<{
   taskRefreshed: [task: Task]
   /** 手动压缩某个角色的会话上下文；工具行只发 pm，dev 由模型弹层发起。 */
   compact: [target: 'pm' | 'dev']
+  /** 目标模式已开启：交给上层刷新会话快照。 */
+  goalStarted: []
   /** 轨迹向上 / 向下滚动换页：交给上层按绝对序号补一页。 */
   traceOlder: []
   traceNewer: []
@@ -377,6 +379,62 @@ const compactPmTitle = computed(() => {
   return '压缩与 PM 的对话上下文（开发在跑时也能压，不影响开发；开发会话在左侧「模型」弹层里压缩）'
 })
 
+/* ---------- 目标模式 ---------- */
+
+/**
+ * 目标模式：用户在弹窗里填好目标再开启，之后每个长任务正常结束框架都会追问
+ * PM「达成了一个吗」。这里只负责开关与目标输入，进度展示以服务端事件为准。
+ */
+const goalActive = computed(() => props.task?.goal?.status === 'active')
+const goalEnded = computed(() => props.task?.goal?.status === 'ended')
+
+const goalDisabled = computed(() => !props.task || goalActive.value)
+
+const goalLabel = computed(() => {
+  if (!props.task) return '目标'
+  if (goalActive.value) return '目标 · 进行中'
+  return '目标'
+})
+
+const goalTitle = computed(() => {
+  if (!props.task) return '先选择或新建会话'
+  if (goalActive.value) {
+    return `目标推进中：${props.task.goal?.text ?? ''}`
+  }
+  if (goalEnded.value) {
+    const reason = props.task.goal?.endedReason
+    return reason ? `上一个目标已结束：${reason}；点击设定新目标` : '点击设定新目标'
+  }
+  return '设定一个目标：PM 自己设计并安排，直到达成为止'
+})
+
+const goalOpen = ref(false)
+const goalDraft = ref('')
+const goalSubmitting = ref(false)
+
+function openGoalDialog() {
+  if (goalDisabled.value) return
+  goalDraft.value = ''
+  goalOpen.value = true
+}
+
+async function submitGoal() {
+  const task = props.task
+  const text = goalDraft.value.trim()
+  if (!task || !text || goalSubmitting.value) return
+  goalSubmitting.value = true
+  try {
+    await api.setGoal(task.id, text)
+    goalOpen.value = false
+    goalDraft.value = ''
+    emit('goalStarted')
+  } catch (error) {
+    emit('notice', error instanceof Error ? error.message : String(error))
+  } finally {
+    goalSubmitting.value = false
+  }
+}
+
 const queueHint = computed(() => {
   const queued = props.queued ?? 0
   if (queued > 0) return `已排队 ${queued} 条，当前回复结束后自动发送`
@@ -629,7 +687,12 @@ const running = computed(() => pmRunning.value || devRunning.value)
 const liveBaseline = ref(0)
 
 function onKeydownEsc(event: KeyboardEvent) {
-  if (event.key === 'Escape' && traceDetail.value) closeTrace()
+  if (event.key !== 'Escape') return
+  if (goalOpen.value) {
+    goalOpen.value = false
+    return
+  }
+  if (traceDetail.value) closeTrace()
 }
 
 onMounted(() => {
@@ -1429,6 +1492,22 @@ function onKeydown(event: KeyboardEvent) {
             </svg>
             <span class="compact-label">{{ compactPmBusy ? '压缩中…' : '压缩' }}</span>
           </button>
+          <!-- 目标模式：点开后填目标，PM 自己设计并一直推进到达成为止 -->
+          <button
+            type="button"
+            class="composer-goal"
+            :class="{ active: goalActive }"
+            :disabled="goalDisabled"
+            :title="goalTitle"
+            @click="openGoalDialog"
+          >
+            <svg viewBox="0 0 24 24" class="i">
+              <circle cx="12" cy="12" r="8.5" />
+              <circle cx="12" cy="12" r="4" />
+              <circle cx="12" cy="12" r="0.6" fill="currentColor" />
+            </svg>
+            <span class="goal-label">{{ goalLabel }}</span>
+          </button>
           <!-- 一个按钮两种状态：PM 回复 / PM 长任务在跑 = 停止 PM，空闲 = 发送；发送始终可按 Enter -->
           <button
             v-if="canStop"
@@ -1455,6 +1534,42 @@ function onKeydown(event: KeyboardEvent) {
       <p class="composer-hint">
         <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · 截图直接粘贴或拖进输入框
       </p>
+    </div>
+
+    <!-- 目标模式：目标在这里填，填完才开启 -->
+    <div v-if="goalOpen" class="modal-mask" @click.self="goalOpen = false">
+      <div class="modal goal-modal" role="dialog" aria-modal="true" aria-label="设定目标">
+        <h3>设定目标</h3>
+        <p class="modal-hint">
+          PM 自己拆解和安排，每一步做完由它判断「达成没有」，一直做到达成为止。
+          把「做成什么样、怎么算做成」写清楚，中途它会自己派活，不用你一句句催。
+        </p>
+        <textarea
+          v-model="goalDraft"
+          rows="6"
+          class="goal-input"
+          placeholder="例如：做一个能记录每日饮水量的网页，可以添加、删除记录，刷新后数据还在，手机上也能正常使用"
+          @keydown.ctrl.enter="submitGoal"
+        ></textarea>
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="btn ghost"
+            :disabled="goalSubmitting"
+            @click="goalOpen = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn primary"
+            :disabled="goalSubmitting || !goalDraft.trim()"
+            @click="submitGoal"
+          >
+            {{ goalSubmitting ? '开启中…' : '开启目标模式' }}
+          </button>
+        </div>
+      </div>
     </div>
   </section>
 </template>

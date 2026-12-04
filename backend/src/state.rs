@@ -135,8 +135,43 @@ impl JobState {
             "dev" => "开发正在实现",
             "review" => "PM 正在检查",
             "fix" => "开发正在修复",
+            "goal" => "PM 正在核对目标",
             _ => "正在执行",
         }
+    }
+}
+
+/// 目标模式的开关状态。
+///
+/// 只有「进行中」与「已结束」两档：结束即终态，再次开启会覆盖掉旧目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalStatus {
+    /// 仍在推进：每一步长任务结束后由框架追问 PM「达成了吗」。
+    Active,
+    /// 已结束：达成 / 出错 / 用户停止，`ended_reason` 说明原因。
+    Ended,
+}
+
+/// 用户设定的目标。存在会话里而不是单独文件：
+/// 它是开关状态的一部分，随 `state.json` 一起原子落盘、随会话列表一起返回。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalState {
+    /// 目标原文（用户开启时填的那段话）。
+    pub text: String,
+    pub status: GoalStatus,
+    pub started_at: String,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    /// 结束原因：达成 / 具体错误（给用户看的一句话）。
+    #[serde(default)]
+    pub ended_reason: Option<String>,
+}
+
+impl GoalState {
+    pub fn is_active(&self) -> bool {
+        self.status == GoalStatus::Active
     }
 }
 
@@ -245,6 +280,10 @@ pub struct TaskState {
     pub history: Vec<Transition>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// 目标模式：`None` = 从未开启；`Some` 时按 `status` 区分进行中 / 已结束。
+    /// 旧 state.json 没有该字段，默认 `None`（等于从未开启）。
+    #[serde(default)]
+    pub goal: Option<GoalState>,
     /// 当前正在跑的长任务；空闲时为 None。开发运行中派发靠它拦截。
     #[serde(default)]
     pub job: Option<JobState>,
@@ -290,6 +329,7 @@ impl TaskState {
             artifacts: Artifacts::default(),
             history: Vec::new(),
             last_error: None,
+            goal: None,
             job: None,
             context_prev: None,
             control_token: String::new(),
@@ -394,6 +434,48 @@ impl TaskState {
         self.updated_at = timestamp();
     }
 
+    /// 开启目标模式：目标原文落盘，状态置为进行中。
+    ///
+    /// 再次开启会整体覆盖上一条（包括它的结束原因），语义是「换一个新目标」。
+    pub fn start_goal(&mut self, text: impl Into<String>) {
+        let now = timestamp();
+        self.goal = Some(GoalState {
+            text: text.into(),
+            status: GoalStatus::Active,
+            started_at: now.clone(),
+            ended_at: None,
+            ended_reason: None,
+        });
+        self.updated_at = now;
+    }
+
+    /// 结束目标模式。已经是结束态时只补原因，不改首次结束时间。
+    ///
+    /// 达成、出错、客户停止都走这里：结束即终态，目标模式下不再追问。
+    pub fn end_goal(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        let now = timestamp();
+        match &mut self.goal {
+            Some(goal) => {
+                if goal.status == GoalStatus::Ended {
+                    goal.ended_reason = Some(reason);
+                } else {
+                    goal.status = GoalStatus::Ended;
+                    goal.ended_at = Some(now.clone());
+                    goal.ended_reason = Some(reason);
+                }
+            }
+            // 从未开启过目标：没有可结束的东西，不凭空造一条记录。
+            None => {}
+        }
+        self.updated_at = now;
+    }
+
+    /// 目标是否仍在推进（决定长任务结束后要不要追问 PM）。
+    pub fn goal_active(&self) -> bool {
+        self.goal.as_ref().is_some_and(GoalState::is_active)
+    }
+
     pub fn set_dev_session(&mut self, session_id: Option<String>) {
         self.dev_session_id = session_id;
         self.updated_at = timestamp();
@@ -444,17 +526,22 @@ impl TaskState {
         }
     }
 
-    /// 只改会话级的 agent / 模型字段：重读磁盘 → 应用改动 → 原子写。
+    /// 重读磁盘 → 应用改动 → 原子写，返回写后的状态。
     ///
-    /// `PUT /tasks/{id}/agents` 专用。这四个字段是纯用户设置，和状态机无关；
-    /// 拿请求开始时读到的旧快照整份覆盖，会把后台任务此刻正在推进的
-    /// status / job / history 写回旧值。
-    pub fn patch_agents(state_path: &Path, apply: impl FnOnce(&mut TaskState)) -> Result<Self> {
+    /// 用于「只改一两个字段」的旁路操作（换 agent / 模型、结束目标）：拿请求
+    /// 开始时读到的旧快照整份覆盖，会把后台任务此刻正在推进的 status / job /
+    /// history 写回旧值。
+    pub fn patch(state_path: &Path, apply: impl FnOnce(&mut TaskState)) -> Result<Self> {
         let mut state = Self::load(state_path)?;
         apply(&mut state);
         state.updated_at = timestamp();
         state.save(state_path)?;
         Ok(state)
+    }
+
+    /// 只改会话级的 agent / 模型字段，语义同 [`Self::patch`]。
+    pub fn patch_agents(state_path: &Path, apply: impl FnOnce(&mut TaskState)) -> Result<Self> {
+        Self::patch(state_path, apply)
     }
 
     pub fn save(&self, state_path: &Path) -> Result<()> {
@@ -676,6 +763,51 @@ mod tests {
         .unwrap();
         let state = TaskState::load(&path).unwrap();
         assert_eq!(state.status, StageStatus::Chatting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目标模式：开启即进行中，结束带原因；结束后不再算进行中。
+    #[test]
+    fn goal_lifecycle_records_end_reason() {
+        let mut state = TaskState::new("task-goal", "目标", 5);
+        assert!(state.goal.is_none());
+        assert!(!state.goal_active());
+
+        state.start_goal("做一个记账页面");
+        assert!(state.goal_active());
+        assert_eq!(state.goal.as_ref().unwrap().text, "做一个记账页面");
+
+        state.end_goal("目标已达成");
+        assert!(!state.goal_active());
+        let goal = state.goal.as_ref().unwrap();
+        assert_eq!(goal.status, GoalStatus::Ended);
+        assert_eq!(goal.ended_reason.as_deref(), Some("目标已达成"));
+        assert!(goal.ended_at.is_some());
+    }
+
+    /// 旧 state.json 没有 goal 字段：按「从未开启」读入，不影响其它字段。
+    #[test]
+    fn legacy_state_without_goal_is_none() {
+        let dir = std::env::temp_dir().join(format!("ai-team-goal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "taskId": "task-old",
+                "title": "旧任务",
+                "status": "delivered",
+                "pmSessionId": "task-old-pm",
+                "rejectCount": 0,
+                "maxRejectCount": 5,
+                "createdAt": "2026-11-01 10:00:00",
+                "updatedAt": "2026-11-01 10:01:00"
+            }"#,
+        )
+        .unwrap();
+        let state = TaskState::load(&path).unwrap();
+        assert!(state.goal.is_none());
+        assert!(!state.goal_active());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

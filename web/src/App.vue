@@ -1257,6 +1257,21 @@ function onTaskRefreshed(task: Task) {
   syncCompactState(task)
 }
 
+/**
+ * 目标模式已开启：后端已落盘目标并开始首次追问，这里只拉一次最新快照与对话，
+ * 之后的进度全部由 SSE 事件驱动（与普通聊天同一条链路）。
+ */
+async function onGoalStarted() {
+  const id = currentId.value
+  if (!id) return
+  try {
+    await Promise.all([loadTask(id), loadChat(id)])
+  } catch (error) {
+    if (!isOfflineError(error)) notifyError(error)
+  }
+  void loadTasks()
+}
+
 /** 会话里换了模型 / agent：后端是唯一事实源，把最新快照写回列表与当前会话。 */
 function onAgentsSaved(task: Task) {
   const index = tasks.value.findIndex((item) => item.id === task.id)
@@ -1613,6 +1628,7 @@ onUnmounted(() => {
         @load-prompts="loadCurrentPrompts"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"
+        @goal-started="onGoalStarted"
       >
       </ChatPanel>
     </main>

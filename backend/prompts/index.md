@@ -15,7 +15,8 @@
 | `pm_review.md` | PM 验收检查并写 `REVIEW-n.md` | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
 | `pm_recheck.md` | 未解析到 CHECK 结论时补发格式要求 | `REVIEW_FILE` | 验收阶段补发 |
 | `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
-| `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段 |
+| `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段（非目标模式；目标模式由 `pm_goal_check.md` 一并汇报） |
+| `pm_goal_check.md` | 目标模式追问：对照目标核对成果，宣告达成（末行 `GOAL: DONE`）或安排下一步 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` `RECENT` `HISTORY` | 目标开启时追问一次；此后每个长任务正常结束后追问一次 |
 | `dev_implement.md` | 开发首次实现 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
 | `dev_fix.md` | 开发按检查意见修复 | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
 
@@ -26,6 +27,7 @@
 | `chat_doc_rule_readonly.md` | 只读聊天：禁写文件、只许回答 | `STATUS` | 开发/PM 执行中聊天，填入 `pm_chat.md` 的 `{{DOC_EDIT_RULE}}` |
 | `chat_action_rule_readonly.md` | 只读聊天：仅允许 `/control/stop` | `BASE` `TOKEN` | 开发/PM 执行中聊天，填入 `{{ACTION_RULE}}` |
 | `chat_doc_rule_writable.md` | 可写聊天：可改文档不改源码 | `STATUS` | 空闲聊天，填入 `{{DOC_EDIT_RULE}}` |
+| `chat_goal_note.md` | 目标模式进行中的聊天提醒：不宣布「已完成」，进度以目标追问为准 | `GOAL` | 目标进行中时的聊天（只读/可写聊天都注入），填入 `pm_chat.md` 的 `{{GOAL_NOTE}}`；没有目标时为空串 |
 | `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/status` `/stop` `/commit` 与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
 | `background_rule.md` | 长跑进程托管规则（PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
 | `retry_docs.md` | 文档校验失败补丁 | `REASON` | 文档生成重试轮（attempt > 0）追加在提示词末尾 |

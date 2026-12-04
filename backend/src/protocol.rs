@@ -52,6 +52,47 @@ pub fn has_marker(text: &str, marker: &str) -> bool {
         .contains(&marker.to_ascii_uppercase())
 }
 
+/// 目标模式的达成标记。PM 判定目标达成时，回复的最后一行必须单独输出它。
+pub const GOAL_DONE: &str = "GOAL: DONE";
+
+/// 某一行是不是达成标记行：容忍大小写、首尾空白与常见的引号/加粗包裹。
+fn is_goal_done_line(line: &str) -> bool {
+    let normalized = line
+        .trim()
+        .trim_matches('`')
+        .trim_matches('*')
+        .trim_matches('"')
+        .trim()
+        .to_ascii_uppercase();
+    normalized == GOAL_DONE
+}
+
+/// PM 最终回复是否宣告「目标已达成」。
+///
+/// 只认最后一行：正文里顺口提到 `GOAL: DONE` 不算，避免把解释性文字误判成结论。
+pub fn goal_done(text: &str) -> bool {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(is_goal_done_line)
+}
+
+/// 剥掉末尾的达成标记行，返回给用户看的正文。
+///
+/// 标记是框架与 PM 之间的协议，不进聊天记录：用户看到的应该是成果汇报，
+/// 而不是一行给机器读的结论。
+pub fn strip_goal_marker(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(last) = lines.iter().rposition(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
+    if is_goal_done_line(lines[last]) {
+        lines[..last].join("\n").trim().to_string()
+    } else {
+        text.trim().to_string()
+    }
+}
+
 /// 按字符截断，避免切坏中文。
 pub fn truncate(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -105,5 +146,26 @@ mod tests {
     #[test]
     fn truncates_by_chars() {
         assert_eq!(truncate("一二三四", 2), "一二…");
+    }
+
+    /// 达成标记只看最后一行，容忍包裹符号；正文里提到不算。
+    #[test]
+    fn goal_done_reads_only_the_last_line() {
+        assert!(goal_done("做完了，以下是成果\n\nGOAL: DONE"));
+        assert!(goal_done("做完了\n\n`goal: done`\n"));
+        assert!(!goal_done("GOAL: DONE 这个标记我等下再输出\n还有一段正文"));
+        assert!(!goal_done("还没做完"));
+        assert!(!goal_done(""));
+    }
+
+    /// 标记行要从给用户看的正文里剥掉，其余内容原样保留。
+    #[test]
+    fn goal_marker_is_stripped_from_visible_text() {
+        assert_eq!(
+            strip_goal_marker("第一段\n\n第二段\n\nGOAL: DONE"),
+            "第一段\n\n第二段"
+        );
+        assert_eq!(strip_goal_marker("GOAL: DONE"), "");
+        assert_eq!(strip_goal_marker("还没做完"), "还没做完");
     }
 }

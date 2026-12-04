@@ -5,7 +5,7 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::opener;
 use crate::orchestrator::{self, Runner};
-use crate::state::{Artifacts, StageStatus, TaskState, Transition};
+use crate::state::{Artifacts, GoalState, StageStatus, TaskState, Transition};
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
 use crate::timeline::{EventBus, Reporter, TimelineEvent};
 use crate::workspace::{self, FileEntry, TaskWorkspace};
@@ -61,6 +61,12 @@ pub struct AppState {
     job_seq: AtomicU64,
     /// PM 通过控制接口登记的意图，等聊天请求收尾后再执行。
     intents: Mutex<HashMap<String, Intent>>,
+    /// 换单标记：`/control/dev` 替换执行中的开发时，记下被替换那一代任务句柄的
+    /// 注册序号。旧 runner 收尾时据此区分「换单」与「真的出错」——换单时任务
+    /// 会先被停掉、`last_error` 里留下停止原因，目标模式不能把它当成失败。
+    replacing_dev: Mutex<HashMap<String, u64>>,
+    /// 正在跑目标追问的会话：追问会等聊天锁，同一会话不能排两轮。
+    goal_checks: Mutex<HashSet<String>>,
     /// 每个任务一把 PM 串行锁：同一个 PM 会话不允许两个进程同时跑。
     pm_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 控制接口基地址（写进 PM 提示词）。
@@ -73,6 +79,19 @@ pub struct AppState {
     instance: u64,
     /// 各工作区最近一次技能副本同步结果（workspace_id → 状态），右侧面板展示。
     skill_sync: Mutex<HashMap<String, crate::skills::SkillSyncStatus>>,
+}
+
+/// 目标追问在途标记的自动清理：成功、放弃、出错任何一条退出路径都要放开，
+/// 否则这个会话再也等不到下一次追问。
+struct GoalCheckSlot<'a> {
+    app: &'a AppState,
+    id: &'a str,
+}
+
+impl Drop for GoalCheckSlot<'_> {
+    fn drop(&mut self) {
+        self.app.end_goal_check(self.id);
+    }
 }
 
 /// 一个后台长任务的取消句柄：信号通道 + 注册序号。
@@ -502,6 +521,40 @@ impl AppState {
         self.intents.lock().ok()?.remove(id)
     }
 
+    /// 记下「这一代开发任务即将被换单替掉」。
+    fn mark_replacing_dev(&self, id: &str, seq: u64) {
+        if let Ok(mut map) = self.replacing_dev.lock() {
+            map.insert(id.to_string(), seq);
+        }
+    }
+
+    /// 旧开发收尾时消费换单标记：命中的话，这次收尾是换单导致的停止，不是失败。
+    fn take_replacing_dev(&self, id: &str, seq: u64) -> bool {
+        let Ok(mut map) = self.replacing_dev.lock() else {
+            return false;
+        };
+        if map.get(id) == Some(&seq) {
+            map.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 抢占「本会话正在目标追问」的标记；已有追问在跑时返回 false。
+    fn begin_goal_check(&self, id: &str) -> bool {
+        self.goal_checks
+            .lock()
+            .map(|mut set| set.insert(id.to_string()))
+            .unwrap_or(false)
+    }
+
+    fn end_goal_check(&self, id: &str) {
+        if let Ok(mut set) = self.goal_checks.lock() {
+            set.remove(id);
+        }
+    }
+
     /// 扫描范围：已登记工作区 + 旧布局根目录。
     fn scopes(&self) -> Vec<workspace::WorkspaceScope> {
         workspace::workspace_scopes(&self.store, &self.root)
@@ -639,6 +692,8 @@ struct TaskDto {
     /// 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。
     compacting_pm: bool,
     compacting_dev: bool,
+    /// 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。
+    goal: Option<GoalState>,
 }
 
 /// 一行状态用的运行态信息。
@@ -767,6 +822,7 @@ fn task_dto(
         chat_running,
         compacting_pm: compacting.pm,
         compacting_dev: compacting.dev,
+        goal: state.goal.clone(),
     }
 }
 
@@ -2225,36 +2281,246 @@ async fn send_chat(
                     spawn_dev_now(&app_bg, &task_id);
                     return;
                 }
-                let Some(guard) = app_bg.locks.try_acquire(&task_id) else {
-                    return;
-                };
-                if let Err(err) = runner.reload() {
-                    eprintln!("[调度] 重新加载任务状态失败：{err:#}");
-                    return;
-                }
-                let (job_rx, job_seq) = app_bg.register_job(&task_id, "pm");
-                runner.set_cancel(job_rx);
-                runner.set_chat_mode(false);
-                let app_job = app_bg.clone();
-                let job_task_id = task_id.clone();
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let result = match intent.kind {
-                        IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
-                        IntentKind::Prototype => {
-                            runner.run_prototype(&intent.goal, &intent.feature).await
-                        }
-                        IntentKind::Dev => Ok(()), // 上面已分流，不会到这里
-                    };
-                    if let Err(err) = result {
-                        eprintln!("[调度] 执行失败：{err:#}");
-                    }
-                    app_job.clear_job(&job_task_id, job_seq);
-                });
+                spawn_pm_intent(&app_bg, &task_id, intent);
             }
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+}
+
+/// 目标模式：开启目标。目标原文由用户在界面弹窗里填好提交，不是「下一条聊天消息」。
+#[derive(Deserialize)]
+struct StartGoal {
+    #[serde(default)]
+    goal: String,
+}
+
+/// `POST /tasks/{id}/goal`：开启目标模式并立即发起首次追问。
+///
+/// 目标原文同时作为一条用户消息进聊天记录：之后每一轮追问的提示词里都能读到
+/// 它，用户翻记录也知道当初定的是什么。202 只代表受理，PM 的开场安排在追问里。
+async fn set_task_goal(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<StartGoal>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let text = req.goal.trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("目标不能为空"));
+    }
+    if text.chars().count() > 8000 {
+        return Err(ApiError::bad_request("目标太长（上限 8000 字）"));
+    }
+    let ws = open_ws(&app, &id)?;
+    let mut state = load_state(&ws)?;
+    if state.goal_active() {
+        return Err(ApiError::conflict(
+            "已经有进行中的目标，等它达成或结束再开新的",
+        ));
+    }
+    let goal_message = format!("【目标模式】{text}");
+    chat::append(&ws.chat_path(), &ChatMessage::new("user", &goal_message))
+        .map_err(|err| ApiError::internal(format!("写入聊天记录失败：{err:#}")))?;
+    state.start_goal(text);
+    if let Err(err) = state.save(&ws.state_path()) {
+        return Err(ApiError::internal(format!("写入状态失败：{err:#}")));
+    }
+    let note = format!("目标模式已开启：{}", crate::protocol::one_line(text, 60));
+    if let Ok(reporter) =
+        crate::timeline::Reporter::with_bus(&ws.logs_dir(), &id, app.bus.clone())
+    {
+        reporter.info(&note);
+    }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", &note));
+    app.publish_sync_event(&id);
+
+    spawn_goal_check(&app, &id);
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+}
+
+/// 发起一轮「目标追问」：PM 对照目标核对真实成果，决定继续派活还是宣告达成。
+///
+/// 与聊天共用聊天锁与 PM 串行门（它本质上是框架代用户说的一句话），但**不持
+/// 任务锁**：PM 在这一轮里派活时，开发要能立刻启动。反过来，用户正在聊天时
+/// 先等它说完，追问插到一轮回复中间没有意义。
+fn spawn_goal_check(app: &Arc<AppState>, id: &str) {
+    // 同一会话只允许一轮追问在途（它会等聊天锁，排队没意义）。
+    if !app.begin_goal_check(id) {
+        return;
+    }
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let _slot = GoalCheckSlot {
+            app: &app_bg,
+            id: &task_id,
+        };
+        // 等聊天锁，最多 60 秒；等不到就放弃这一轮（下一轮任务收尾还会触发）。
+        let mut guard = None;
+        for _ in 0..120 {
+            if let Some(locked) = app_bg.chat_locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(_chat_guard) = guard else {
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let Ok(state) = load_state(&ws) else {
+            return;
+        };
+        // 等待期间目标可能被结束、或又有人开始干活：交给那一轮收尾去判断。
+        if !state.goal_active() || state.status.is_busy() {
+            return;
+        }
+        let cfg = app_bg.cfg();
+        let bus = app_bg.bus.clone();
+        let control_url = app_bg.control_url.clone();
+        let pm_gate = app_bg.pm_gate(&task_id);
+        let chat_rx = app_bg.register_chat(&task_id);
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(chat_rx);
+                runner.set_pm_gate(pm_gate);
+                runner.set_chat_mode(true);
+                runner.goal_check().await
+            }
+            Err(err) => Err(err),
+        };
+        app_bg.clear_chat(&task_id);
+        match result {
+            Ok(true) => end_goal(&app_bg, &task_id, "目标已达成", "目标已达成"),
+            Ok(false) => after_goal_check(&app_bg, &task_id),
+            Err(err) => {
+                let reason = format!("目标核对失败：{err:#}");
+                end_goal(&app_bg, &task_id, &reason, &format!("目标已结束：{reason}"));
+            }
+        }
+    });
+}
+
+/// 追问没有宣告达成时的分流：派了活就照常执行；被停止或出错就结束目标；
+/// 什么也没做就保持进行中，等用户回复（不空转、也不替用户拍板）。
+fn after_goal_check(app: &Arc<AppState>, id: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    if !state.goal_active() {
+        return;
+    }
+    if let Some(err) = state.last_error.clone().filter(|text| !text.trim().is_empty()) {
+        end_goal(app, id, &err, &format!("目标已结束：{err}"));
+        return;
+    }
+    match app.take_intent(id) {
+        Some(intent) if intent.kind == IntentKind::Dev => spawn_dev_now(app, id),
+        Some(intent) => spawn_pm_intent(app, id, intent),
+        None => {}
+    }
+}
+
+/// 一次长任务正常收尾后的目标收口：有错误就结束目标，否则追问 PM。
+///
+/// 只有**正常结束**才追问：停止、失败、打回超限都会在 `last_error` 里留下原因，
+/// 那时说明这一步没做成，该停下来告诉用户，而不是让 PM 接着往下推。
+fn maybe_goal_step(app: &Arc<AppState>, id: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    if !state.goal_active() {
+        return;
+    }
+    // 已经有别的活在跑（换单后的新开发、PM 在写文档）：它的收尾会再进这里一次。
+    // 用户正在聊天则不拦——追问会等聊天锁，等它说完再问。
+    if state.status.is_busy() {
+        return;
+    }
+    if let Some(err) = state.last_error.clone().filter(|text| !text.trim().is_empty()) {
+        end_goal(app, id, &err, &format!("目标已结束：{err}"));
+        return;
+    }
+    spawn_goal_check(app, id);
+}
+
+/// 结束目标模式：写台账 + 时间线 + 聊天事件，界面上立刻看到「已结束」与原因。
+///
+/// 用 `TaskState::patch` 重读磁盘再改：结束可能发生在任意时刻（换单收尾、
+/// 用户停止、追问失败），拿旧快照整份覆盖会把阶段推进写回旧值。
+fn end_goal(app: &Arc<AppState>, id: &str, reason: &str, event: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    // 已经结束过就不再写：并发的两条收尾路径（任务收尾 + 追问收尾）都调这里，
+    // 重复写会在时间线和聊天里各留一条一模一样的结束事件。
+    if TaskState::load(&ws.state_path())
+        .map(|state| !state.goal_active())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    if let Err(err) = TaskState::patch(&ws.state_path(), |state| state.end_goal(reason)) {
+        eprintln!("[目标模式] 写结束状态失败：{err:#}");
+        return;
+    }
+    if let Ok(reporter) =
+        crate::timeline::Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone())
+    {
+        reporter.info(event);
+    }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", event));
+    app.publish_sync_event(id);
+}
+
+/// 执行 PM 侧长任务（`/control/plan`、`/control/prototype`）：持任务锁跑完，
+/// 收尾后进入目标收口。聊天轮次与目标追问共用这一条路径。
+fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
+    let Some(guard) = app.locks.try_acquire(id) else {
+        return;
+    };
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "pm");
+        let mut runner = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(runner) => runner,
+            Err(err) => {
+                eprintln!("[调度] 打开任务失败：{err:#}");
+                return;
+            }
+        };
+        runner.set_cancel(job_rx);
+        runner.set_pm_gate(pm_gate);
+        let result = match intent.kind {
+            IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
+            IntentKind::Prototype => {
+                runner.run_prototype(&intent.goal, &intent.feature).await
+            }
+            IntentKind::Dev => Ok(()), // 上面已分流，不会到这里
+        };
+        if let Err(err) = result {
+            eprintln!("[调度] 执行失败：{err:#}");
+        }
+        app_bg.clear_job(&task_id, job_seq);
+        maybe_goal_step(&app_bg, &task_id);
+    });
 }
 
 /// `POST /tasks/{id}/stop` 的请求体：`target` 指明停谁。
@@ -3099,6 +3365,11 @@ fn register_intent(
 
     if kind == IntentKind::Dev {
         if dev_busy {
+            // 先记下这一代句柄：旧 runner 收尾时据此认定「这是换单，不是失败」，
+            // 目标模式不把它当成错误结束。
+            if let Some(seq) = app.job_seq_for(id, "dev") {
+                app.mark_replacing_dev(id, seq);
+            }
             // 受理即替换：先停旧开发（归因 PM），事件写「替换旧任务」。
             app.signal_stop_targeted(id, "pm", "dev", None);
             let text = "PM 派发了新任务书，替换了执行中的旧任务";
@@ -3198,6 +3469,11 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
         }
         drop(guard);
         app_bg.clear_job(&task_id, job_seq);
+        // 被换单替掉的这一轮不算「做完」：目标不在这里收口，新任务会接着跑。
+        if app_bg.take_replacing_dev(&task_id, job_seq) {
+            return;
+        }
+        maybe_goal_step(&app_bg, &task_id);
     });
 }
 
@@ -3763,6 +4039,9 @@ fn default_static_dir(cfg: &LoadedConfig) -> Option<PathBuf> {
 
 /// 后端重启时，原来的后台 agent 已不存在；把仍标记为执行中的任务安全转回讨论态。
 /// 新语义没有「暂停档」：中断即停止，任务回空闲，重新派单即可继续。
+///
+/// 目标模式在这里一并结束：重启后没有任何进程能接着触发追问，留着「进行中」
+/// 只会让界面显示一个永远不动的东西，不如停下来说清原因。
 fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
     let mut workspaces = Vec::new();
     for scope in workspace::workspace_scopes(&cfg.store, root) {
@@ -3773,28 +4052,54 @@ fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
             continue;
         };
         // 软删除的会话不再有人操作，也不需要恢复提示。
-        if !state.status.is_busy() || state.hidden {
+        if state.hidden {
             continue;
         }
-        match Runner::open(cfg, ws, None, "") {
-            Ok(mut runner) => {
-                let stage = runner.state.status.label().to_string();
-                if let Err(err) =
-                    runner.manual_stop("后台执行", "调度器重启，进程已随上次运行中断", None)
-                {
-                    eprintln!(
-                        "[启动恢复] 任务 {} 转回讨论态失败：{err:#}",
-                        runner.state.task_id
-                    );
-                } else {
-                    println!(
-                        "[启动恢复] 任务 {} 从「{stage}」转回讨论态（停止即空闲，可重新派单）",
-                        runner.state.task_id
-                    );
-                }
-            }
-            Err(err) => eprintln!("[启动恢复] 打开任务状态失败：{err:#}"),
+        let busy = state.status.is_busy();
+        if !busy && !state.goal_active() {
+            continue;
         }
+        // 原因只写「为什么停」，事件文案统一加「目标已结束：」前缀，别让它重复。
+        let mut goal_reason = "调度器重启，未继续推进";
+        if busy {
+            match Runner::open(cfg, ws.clone(), None, "") {
+                Ok(mut runner) => {
+                    let stage = runner.state.status.label().to_string();
+                    if let Err(err) =
+                        runner.manual_stop("后台执行", "调度器重启，进程已随上次运行中断", None)
+                    {
+                        eprintln!(
+                            "[启动恢复] 任务 {} 转回讨论态失败：{err:#}",
+                            runner.state.task_id
+                        );
+                    } else {
+                        println!(
+                            "[启动恢复] 任务 {} 从「{stage}」转回讨论态（停止即空闲，可重新派单）",
+                            runner.state.task_id
+                        );
+                        goal_reason = "调度器重启，执行被中断";
+                    }
+                }
+                Err(err) => eprintln!("[启动恢复] 打开任务状态失败：{err:#}"),
+            }
+        }
+        // 手动停止只把阶段转回讨论态，目标开关还开着：这里统一收口。
+        let goal_active = TaskState::load(&ws.state_path())
+            .map(|state| state.goal_active())
+            .unwrap_or(false);
+        if !goal_active {
+            continue;
+        }
+        if let Err(err) = TaskState::patch(&ws.state_path(), |state| state.end_goal(goal_reason)) {
+            eprintln!("[启动恢复] 结束目标失败：{err:#}");
+            continue;
+        }
+        let event = format!("目标已结束：{goal_reason}");
+        // 服务还没起来、没有总线，但时间线要留痕：界面「轨迹」读的就是这个文件。
+        if let Ok(reporter) = Reporter::new(&ws.logs_dir()) {
+            reporter.info(&event);
+        }
+        let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", &event));
     }
 }
 
@@ -3818,6 +4123,8 @@ pub async fn serve(
         chats: Mutex::new(HashMap::new()),
         job_seq: AtomicU64::new(0),
         intents: Mutex::new(HashMap::new()),
+        replacing_dev: Mutex::new(HashMap::new()),
+        goal_checks: Mutex::new(HashSet::new()),
         pm_gates: Mutex::new(HashMap::new()),
         control_url: format!("http://127.0.0.1:{port}"),
         create_gate: tokio::sync::Mutex::new(()),
@@ -3864,6 +4171,8 @@ pub async fn serve(
         )
         .route("/tasks/{id}/agents", put(update_task_agents))
         .route("/tasks/{id}/chat", get(chat_history).post(send_chat))
+        // 目标模式：开启后框架在每一步收尾时追问 PM「目标达成了吗」。
+        .route("/tasks/{id}/goal", post(set_task_goal))
         .route(
             "/tasks/{id}/chat/image",
             // 图片是裸二进制；axum 默认 body 上限只有 2MB，截图很容易超。

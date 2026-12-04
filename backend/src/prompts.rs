@@ -9,6 +9,8 @@ pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
+/// 目标模式：长任务结束后追问 PM「目标达成了吗」，它据此决定派活还是宣告达成。
+pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 
@@ -17,6 +19,8 @@ pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 pub const CHAT_DOC_RULE_READONLY: &str = include_str!("../prompts/chat_doc_rule_readonly.md");
 pub const CHAT_ACTION_RULE_READONLY: &str = include_str!("../prompts/chat_action_rule_readonly.md");
 pub const CHAT_DOC_RULE_WRITABLE: &str = include_str!("../prompts/chat_doc_rule_writable.md");
+/// 目标模式进行中的聊天提醒：PM 在聊天里不许宣布「已完成」，进度以目标追问为准。
+pub const CHAT_GOAL_NOTE: &str = include_str!("../prompts/chat_goal_note.md");
 pub const CHAT_RETRY_NOTE: &str = include_str!("../prompts/chat_retry_note.md");
 pub const BACKGROUND_RULE: &str = include_str!("../prompts/background_rule.md");
 pub const CONTROL_RULE: &str = include_str!("../prompts/control_rule.md");
@@ -94,6 +98,7 @@ mod tests {
                 ("CONTROL_TOKEN", "abc"),
                 ("DOC_EDIT_RULE", "RULE-DOC"),
                 ("ACTION_RULE", "RULE-ACTION"),
+                ("GOAL_NOTE", "GOAL-NOTE"),
                 ("SKILL_BRIEF", "SKILL-BRIEF"),
                 ("RECENT", "RECENT"),
                 ("HISTORY", "HISTORY"),
@@ -143,6 +148,7 @@ mod tests {
             ("CONTROL_TOKEN", "K"),
             ("DOC_EDIT_RULE", "1"),
             ("ACTION_RULE", "2"),
+            ("GOAL_NOTE", "G"),
             ("SKILL_BRIEF", "3"),
             ("REJECT_COUNT", "4"),
             ("REVIEW_NO", "5"),
@@ -178,11 +184,13 @@ mod tests {
             PM_RECHECK,
             PM_REVIEW_REMIND,
             PM_DELIVER,
+            PM_GOAL_CHECK,
             DEV_IMPLEMENT,
             DEV_FIX,
             CHAT_DOC_RULE_READONLY,
             CHAT_ACTION_RULE_READONLY,
             CHAT_DOC_RULE_WRITABLE,
+            CHAT_GOAL_NOTE,
             CHAT_RETRY_NOTE,
             BACKGROUND_RULE,
             CONTROL_RULE,

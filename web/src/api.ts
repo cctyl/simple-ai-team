@@ -73,6 +73,16 @@ export interface BrowseResult {
   hasMeta: boolean
 }
 
+/** 目标模式的状态：`active` 推进中，`ended` 已结束（达成或出错，原因见 `endedReason`）。 */
+export interface GoalInfo {
+  /** 用户开启时填的目标原文。 */
+  text: string
+  status: 'active' | 'ended'
+  startedAt: string
+  endedAt?: string | null
+  endedReason?: string | null
+}
+
 export interface Task {
   id: string
   title: string
@@ -112,6 +122,8 @@ export interface Task {
   /** 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。 */
   compactingPm?: boolean
   compactingDev?: boolean
+  /** 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。 */
+  goal?: GoalInfo | null
 }
 
 export interface ChatMessage {
@@ -520,6 +532,15 @@ export const api = {
     }),
   retryChat: (id: string) =>
     request<{ started: boolean }>(`/tasks/${id}/chat/retry`, { method: 'POST' }),
+  /**
+   * 开启目标模式：目标原文由界面弹窗提交（不是「下一条聊天消息」）。
+   * 202 只代表受理，PM 的开场安排在随后的目标追问里。
+   */
+  setGoal: (id: string, goal: string) =>
+    request<{ started: boolean }>(`/tasks/${id}/goal`, {
+      method: 'POST',
+      body: JSON.stringify({ goal }),
+    }),
   /** 取会话草稿（没存过时是空的 text 与 images）。 */
   getChatDraft: (id: string) => request<ChatDraft>(`/tasks/${id}/draft`),
   /**

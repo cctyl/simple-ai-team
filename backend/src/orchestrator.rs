@@ -53,16 +53,21 @@ pub fn session_agent_cfg(
     cfg
 }
 
-/// 落盘前把「用户设置类」字段换成磁盘上的最新值：模型与绑定的 CLI。
+/// 落盘前把「Runner 自己不修改、只有外部会改」的字段换成磁盘上的最新值。
 ///
-/// Runner 运行期间从不修改这四个字段（换 CLI 会重置会话 ID，只在 API 层做），
-/// 所以磁盘上的才是真的。开发跑着的时候用户在界面上换了模型，下一次阶段落盘
-/// 不能把它写回旧值——否则「只影响下次运行」会变成「改了等于没改」。
-fn merge_agents_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
+/// 三类：
+/// - 模型与绑定的 CLI：只在 API 层改。开发跑着的时候用户换了模型，下一次阶段
+///   落盘不能把它写回旧值，否则「只影响下次运行」会变成「改了等于没改」；
+/// - 目标模式：只在 API 层开启 / 结束。长任务往往在目标开启**之前**就打开了，
+///   它手里那份状态里 `goal` 还是 `None`，收尾落盘会把刚设的目标写没。
+///
+/// 这三类都是「用户在别处改、Runner 从不碰」的数据，所以以磁盘为准永远是对的。
+fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
     next.pm_model = disk.pm_model.clone();
     next.dev_model = disk.dev_model.clone();
+    next.goal = disk.goal.clone();
     next
 }
 
@@ -202,10 +207,15 @@ impl Runner {
         self.pm_gate = Some(gate);
     }
 
-    /// 重新从磁盘读取状态（后台任务可能已经改过 state.json）。
-    pub fn reload(&mut self) -> Result<()> {
-        self.state = TaskState::load(&self.ws.state_path())?;
-        Ok(())
+    /// 从磁盘同步「外部会改、Runner 自己不碰」的字段（目前只有目标模式）。
+    ///
+    /// 长任务很可能在目标开启**之前**就打开了，它内存里那份 `goal` 是旧快照。
+    /// 落盘有 `merge_external_fields_from_disk` 兜底不会写坏，但「要不要走目标
+    /// 分支」的判断读的是内存，不刷新就会漏掉刚开启的目标。
+    fn sync_goal_from_disk(&mut self) {
+        if let Ok(state) = TaskState::load(&self.ws.state_path()) {
+            self.state.goal = state.goal;
+        }
     }
 
     fn save(&self) -> Result<()> {
@@ -215,7 +225,7 @@ impl Runner {
         let Ok(mut disk) = TaskState::load(&self.ws.state_path()) else {
             return self.state.save(&self.ws.state_path());
         };
-        let next = merge_agents_from_disk(self.state.clone(), &disk);
+        let next = merge_external_fields_from_disk(self.state.clone(), &disk);
         if !self.chat_mode {
             return next.save(&self.ws.state_path());
         }
@@ -620,6 +630,13 @@ impl Runner {
         let prototype_dir = self.ws.prototype_display();
         // 技能简介段：工作区没有登记任何技能时为空，占位符替换成空串。
         let skill_brief = self.skill_brief_section(Role::Pm);
+        // 目标进行中：聊天里不许宣布「已完成」，进度以目标追问那一轮为准。
+        let goal_note = match self.state.goal.as_ref().filter(|goal| goal.is_active()) {
+            Some(goal) => {
+                prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())])
+            }
+            None => String::new(),
+        };
         // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
         // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
         // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
@@ -648,6 +665,7 @@ impl Runner {
                 ("CONTROL_TOKEN", &token),
                 ("DOC_EDIT_RULE", &doc_edit_rule),
                 ("ACTION_RULE", &action_rule),
+                ("GOAL_NOTE", &goal_note),
                 ("SKILL_BRIEF", &skill_brief),
                 ("RECENT", &recent),
                 ("HISTORY", &history),
@@ -718,6 +736,68 @@ impl Runner {
             }
         }
         Ok(reply)
+    }
+
+    /// 目标追问：让 PM 对照目标核对真实成果，决定「达成」还是「继续安排」。
+    ///
+    /// 返回 true 表示 PM 宣告达成（回复末行为 `GOAL: DONE`）。标记行会从写进
+    /// 聊天的正文里剥掉——它是框架与 PM 之间的协议，用户只该看到成果汇报。
+    ///
+    /// 本方法不推进状态机：结束目标由调用方按返回值与 `last_error` 决定，
+    /// 因为它同时还要处理「PM 派了活 → 等任务跑完再问」的分流。
+    pub async fn goal_check(&mut self) -> Result<bool> {
+        let goal = self
+            .state
+            .goal
+            .as_ref()
+            .map(|goal| goal.text.trim().to_string())
+            .unwrap_or_default();
+        if goal.is_empty() {
+            bail!("目标为空，无法追问");
+        }
+        // 聊天记录与分析结果都来自磁盘：目标可能已经跨了十几个任务，不能靠会话记忆。
+        let history = chat::transcript(&chat::load(&self.ws.chat_path()), 24);
+        let recent = self.ws.recent_timeline(12);
+        let rendered = prompts::render_meta(
+            prompts::PM_GOAL_CHECK,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
+                ("GOAL", &goal),
+                ("RECENT", &recent),
+                ("HISTORY", &history),
+            ],
+        );
+
+        self.state.begin_job("goal", "pm");
+        self.save()?;
+        let result = self.run_pm("goal-check", rendered).await;
+        self.state.end_job();
+        self.save()?;
+
+        let result = result.context("调用 PM 核对目标失败")?;
+        if result.cancelled {
+            // 停止不是达成：归因写进台账，调用方按 last_error 结束目标。
+            self.manual_stop("PM 目标核对", "", result.cancelled_by.as_deref())?;
+            return Ok(false);
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+        let reply = result.final_text.trim().to_string();
+        if reply.is_empty() {
+            self.reporter.warn("PM 目标核对没有返回内容");
+            return Ok(false);
+        }
+        // 达成事件由调用方统一写（它还要落 `goal.status`），这里只解析不重复记
+        // 时间线，否则一次达成会出现两条一模一样的「目标已达成」。
+        let done = protocol::goal_done(&reply);
+        let visible = protocol::strip_goal_marker(&reply);
+        if !visible.trim().is_empty() {
+            self.append_chat(ChatMessage::new("pm", &visible));
+        }
+        Ok(done)
     }
 
     // ---------------- 阶段 ----------------
@@ -942,19 +1022,28 @@ impl Runner {
 
     /// 原型画完后的收尾：回到讨论态，等人审核，**不自动进开发**。
     fn finish_prototype(&mut self, dir: &std::path::Path) -> Result<()> {
+        self.sync_goal_from_disk();
         self.set_status(StageStatus::Chatting, "原型已就绪，等待用户审核")?;
         let dir_label = self.ws.project_relative(dir);
         let files = self.ws.prototype_files_in(dir);
         let text = if files.is_empty() {
             format!("原型已生成，但没找到可预览的 HTML：`{dir_label}`。")
+        } else if self.state.goal_active() {
+            format!(
+                "原型已生成，本次产出在 `{dir_label}`（历次原型各自独立成目录，互不覆盖），继续推进目标。点下面的文件名直接用浏览器打开；其中 `DESIGN.md` 是交给开发的规格说明。"
+            )
         } else {
             format!(
                 "原型已生成，本次产出在 `{dir_label}`（历次原型各自独立成目录，互不覆盖）。点下面的文件名直接用浏览器打开（地址是 `/api/file/<项目绝对路径>`，不含会话 ID）；其中 `DESIGN.md` 是交给开发的规格说明；确认后告诉 PM「可以开发了」；要改就直接说哪里不对。"
             )
         };
         self.append_event_with_files(&text, files);
-        self.reporter
-            .info("原型已就绪，等待用户审核（未启动开发）。");
+        if self.state.goal_active() {
+            self.reporter.info("原型已就绪，目标模式继续推进");
+        } else {
+            self.reporter
+                .info("原型已就绪，等待用户审核（未启动开发）。");
+        }
         Ok(())
     }
 
@@ -1252,11 +1341,19 @@ impl Runner {
     }
 
     /// 文档写完后的收尾：回到讨论态，等人审核，**不自动进开发**。
+    ///
+    /// 目标模式下不停等审核：写完即回到讨论态，由框架在任务收尾后追问 PM 下一步。
     fn finish_plan(&mut self) -> Result<()> {
+        self.sync_goal_from_disk();
         self.set_status(StageStatus::Chatting, "文档已就绪，等待用户审核")?;
-        self.append_event("三份文档已生成，请审核；确认后告诉 PM「可以开发了」。");
-        self.reporter
-            .info("文档已就绪，等待用户审核（未启动开发）。");
+        if self.state.goal_active() {
+            self.append_event("三份文档已生成，继续推进目标。");
+            self.reporter.info("文档已就绪，目标模式继续推进");
+        } else {
+            self.append_event("三份文档已生成，请审核；确认后告诉 PM「可以开发了」。");
+            self.reporter
+                .info("文档已就绪，等待用户审核（未启动开发）。");
+        }
         Ok(())
     }
 
@@ -1275,13 +1372,19 @@ impl Runner {
             };
 
             if verdict == CheckVerdict::Pass {
+                // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
+                self.sync_goal_from_disk();
                 self.set_status(StageStatus::Delivered, "检查通过，自动交付")?;
                 if let Err(err) = self.deliver() {
                     self.reporter
                         .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
                 }
                 // 检查通过后，让 PM 亲自向用户汇报「做完了」。
-                if let Err(err) = self.report_delivery().await {
+                // 目标模式下不单独汇报：紧接着的目标追问会把成果汇报一并说掉，
+                // 而且那句「任务已完成」与「目标还没完成」会互相打脸。
+                if self.state.goal_active() {
+                    self.reporter.info("目标模式：交付完成，接着核对目标");
+                } else if let Err(err) = self.report_delivery().await {
                     self.reporter
                         .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
                 }
@@ -1903,12 +2006,46 @@ mod tests {
         next.dev_model = Some("旧模型".to_string());
         next.status = StageStatus::DevRunning;
 
-        let merged = merge_agents_from_disk(next, &disk);
+        let merged = merge_external_fields_from_disk(next, &disk);
         assert_eq!(merged.dev_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert_eq!(merged.pm_model.as_deref(), Some("shangtang/glm-5.3"));
         assert_eq!(merged.dev_cli, Some(CliKind::Codebuddy));
         // 阶段字段仍然来自 Runner 自己的状态。
         assert_eq!(merged.status, StageStatus::DevRunning);
+    }
+
+    /// 任务执行中开启的目标不能被这个任务收尾时的落盘写没：Runner 手里那份
+    /// 状态是「开启之前」的快照，`goal` 还是 None。
+    #[test]
+    fn save_keeps_goal_set_during_a_running_task() {
+        let mut disk = TaskState::new("task-goal", "目标", 5);
+        disk.start_goal("做一个记账页面");
+
+        let mut next = TaskState::new("task-goal", "目标", 5);
+        next.status = StageStatus::DevRunning;
+        assert!(next.goal.is_none(), "Runner 手里是开启前的快照");
+
+        let merged = merge_external_fields_from_disk(next, &disk);
+        assert!(merged.goal_active());
+        assert_eq!(merged.goal.as_ref().unwrap().text, "做一个记账页面");
+    }
+
+    /// 目标在别处结束后，长任务收尾落盘也不能把它写回「进行中」。
+    #[test]
+    fn save_keeps_goal_ended_elsewhere() {
+        let mut disk = TaskState::new("task-goal-done", "目标", 5);
+        disk.start_goal("做一个记账页面");
+        disk.end_goal("目标已达成");
+
+        let mut next = TaskState::new("task-goal-done", "目标", 5);
+        next.start_goal("做一个记账页面");
+
+        let merged = merge_external_fields_from_disk(next, &disk);
+        assert!(!merged.goal_active());
+        assert_eq!(
+            merged.goal.as_ref().unwrap().ended_reason.as_deref(),
+            Some("目标已达成")
+        );
     }
 
     /// 全量回放标记在聊天收尾时必须落盘清掉，否则每轮都回放全部历史。
