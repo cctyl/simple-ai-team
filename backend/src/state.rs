@@ -437,8 +437,11 @@ impl TaskState {
     /// 开启目标模式：目标原文落盘，状态置为进行中。
     ///
     /// 再次开启会整体覆盖上一条（包括它的结束原因），语义是「换一个新目标」。
+    /// 打回计数同时清零：它不是目标模式的约束，留着只会让目标里越积越多，
+    /// 等目标结束回到普通模式时一上来就撞上限。
     pub fn start_goal(&mut self, text: impl Into<String>) {
         let now = timestamp();
+        self.reject_count = 0;
         self.goal = Some(GoalState {
             text: text.into(),
             status: GoalStatus::Active,
@@ -451,10 +454,12 @@ impl TaskState {
 
     /// 结束目标模式。已经是结束态时只补原因，不改首次结束时间。
     ///
-    /// 达成、出错、客户停止都走这里：结束即终态，目标模式下不再追问。
+    /// 达成、出错、用户停止都走这里：结束即终态，目标模式下不再追问。
+    /// 打回计数一并清零，让接下来普通模式的「5 次」从干净的起点算。
     pub fn end_goal(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
         let now = timestamp();
+        self.reject_count = 0;
         match &mut self.goal {
             Some(goal) => {
                 if goal.status == GoalStatus::Ended {
@@ -773,11 +778,17 @@ mod tests {
         assert!(state.goal.is_none());
         assert!(!state.goal_active());
 
+        state.reject_count = 3;
         state.start_goal("做一个记账页面");
         assert!(state.goal_active());
         assert_eq!(state.goal.as_ref().unwrap().text, "做一个记账页面");
+        // 打回计数不属于目标模式：进来即清零，免得普通模式的次数续到目标里。
+        assert_eq!(state.reject_count, 0);
 
+        state.reject_count = 7;
         state.end_goal("目标已达成");
+        // 目标结束后计数也归零：下一个普通任务从干净的起点算「5 次」。
+        assert_eq!(state.reject_count, 0);
         assert!(!state.goal_active());
         let goal = state.goal.as_ref().unwrap();
         assert_eq!(goal.status, GoalStatus::Ended);

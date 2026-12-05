@@ -1383,7 +1383,13 @@ impl Runner {
             }
 
             self.state.reject_count += 1;
-            if self.state.reject_count > self.state.max_reject_count {
+            // 目标可能在这次开发跑起来之后才开启，先刷新再判断要不要受上限约束。
+            self.sync_goal_from_disk();
+            if reject_limit_reached(
+                self.state.goal_active(),
+                self.state.reject_count,
+                self.state.max_reject_count,
+            ) {
                 self.stop(format!(
                     "打回次数已达上限（{} 次），需要人工介入：请检查最新检查报告后给 PM 明确指示",
                     self.state.max_reject_count
@@ -1928,6 +1934,14 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
     }
 }
 
+/// 打回次数是否已经触到上限。
+///
+/// 目标模式不设上限：目标就是「一直做到达成为止」，要不要停由 PM 判断，
+/// 用户随时可以手动停止；普通模式保留上限，避免无人值守时反复打回空转。
+fn reject_limit_reached(goal_active: bool, reject_count: u32, max: u32) -> bool {
+    !goal_active && reject_count > max
+}
+
 /// 三份文档在会话目录里的相对路径，供 `ChatMessage.files` 使用。
 ///
 /// `dir` 必须来自 `TaskWorkspace::docs_relative()`：它会自动选中老会话的
@@ -2019,6 +2033,14 @@ mod tests {
         let merged = merge_external_fields_from_disk(next, &disk);
         assert!(merged.goal_active());
         assert_eq!(merged.goal.as_ref().unwrap().text, "做一个记账页面");
+    }
+
+    /// 打回上限只约束普通模式：目标模式要做到达成为止，次数不设红线。
+    #[test]
+    fn reject_limit_only_applies_outside_goal_mode() {
+        assert!(reject_limit_reached(false, 6, 5));
+        assert!(!reject_limit_reached(false, 5, 5));
+        assert!(!reject_limit_reached(true, 99, 5));
     }
 
     /// 目标在别处结束后，长任务收尾落盘也不能把它写回「进行中」。

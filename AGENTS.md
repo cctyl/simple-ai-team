@@ -59,7 +59,11 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 没有轮询式 scheduler loop，系统完全由 HTTP 驱动。`server.rs` 是唯一的常驻进程（`AppState` 持有任务锁、聊天锁、`jobs`/`chats` 两套独立的 watch 取消通道、PM 串行门、幂等键、意图表）。`POST /chat` 立即返回 202，后台拉起短命的 PM 进程；PM 在提示词指引下用 `curl` 调用 `/api/tasks/{id}/control/*`（头 `X-AiTeam-Token`，令牌在会话目录 `control.token`），`register_intent()` 只把意图存进 `AppState.intents` 就返回 202；**等 PM 进程退出后**，后台任务 `take_intent()` 再 `tokio::spawn` 长任务交给 `orchestrator::Runner`。因此 `/dev`、`/plan`、`/prototype` 的 202 只代表「已受理/排队」，真正执行在本轮聊天结束之后；`CONTROL_RULE` 硬性禁止 PM 把 202 说成「已完成」。聊天回复经 SSE 的 `chat` 事件与前端轮询收取，刷新页面不中断。
 
-`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Delivered`，检查 FAIL 则 `DevFixing → Reviewing`，任意失败或打回超 `maxRejectCount`（默认 5）转 `Paused`。转移写 history 与 `updated_at`，`pause()` 清 `job`；`paused_from()` 从 history 反查以便精准重试。`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → 删旧 → rename 的原子写。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态；把锁交给后台任务前的 `reload()` 会重读磁盘。唯一真正的循环是 `review_loop()`（PASS 交付、FAIL 打回修复）。启动时 `pause_interrupted_tasks` 把残留 busy 任务转 Paused。
+`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Delivered`，检查 FAIL 则 `DevFixing → Reviewing`；任意失败，或普通模式下打回超 `maxRejectCount`（默认 5；目标模式不设上限），停止并回到讨论态。转移写 history 与 `updated_at`；`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → 删旧 → rename 的原子写，且落盘前把「只有外部会改」的字段（模型、CLI、目标）以磁盘为准。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态。唯一真正的循环是 `review_loop()`（PASS 交付、FAIL 打回修复）。启动时 `stop_interrupted_tasks` 把残留 busy 任务转回讨论态，并结束仍在进行中的目标。
+
+### 目标模式
+
+用户在聊天输入区设一个目标（`POST /api/tasks/{id}/goal`，目标是弹窗里填的，不是「下一条消息」），PM 自己拆解安排，框架在每个长任务**正常结束**后追问一次（`pm_goal_check.md`）：PM 回末行 `GOAL: DONE` 即结束，否则继续派活；没派活则保持进行中等人。**出错（停止 / 失败）直接结束目标并写原因**，目标模式还跳过打回上限、跳过交付汇报（汇报并在追问里）。目标状态在 `state.json` 的 `goal` 字段，只由 API 层与 `end_goal()` 改。
 
 ### 提示词、子进程与「文件即事实」
 
