@@ -69,6 +69,10 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 PM 在任务需要多步时调 `POST /control/steps` 提交 3–10 步，清单存在 `state.json` 的 `plan` 字段，**不依赖目标模式**。每个长任务正常结束后框架按清单追问当前步（`pm_plan_check.md`）；PM 带真实存在的证据调 `/control/steps/{n}` 标 `done`，框架接着提醒下一步，全部完成后自动结束清单。目标 + 清单同时存在时，`pm_goal_check.md` 注入同一份清单，**清单未完成时 `GOAL: DONE` 被驳回**。清单遇错只暂停（目标遇错仍结束），用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束。`steps` 属于外部改动字段，`merge_external_fields_from_disk` 必须一并合并，否则长任务收尾会写回旧清单。
 
+### 测试用例（提示词层，阶段 0）
+
+复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。**目前只是提示词约定**——`workspace.rs` 不校验 `TESTS.md`，缺文件不阻断交付；升级成独立 `Testing` 阶段（`Role::Test` + 状态机 + 逐条结果 UI）前，不要把它写成硬校验。
+
 ### 提示词、子进程与「文件即事实」
 
 **提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。

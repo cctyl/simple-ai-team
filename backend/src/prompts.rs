@@ -99,6 +99,7 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("TESTS_FILE", "D:/proj/.ai-team/task-1/docs/TESTS.md"),
                 ("PROTOTYPE_DIR", "D:/proj/docs/prototype"),
                 ("STATUS", "需求讨论中"),
                 ("TASK_ID", "task-1"),
@@ -129,6 +130,7 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("TESTS_FILE", "D:/proj/.ai-team/task-1/docs/TESTS.md"),
                 ("GOAL", "G"),
             ],
         );
@@ -144,6 +146,7 @@ mod tests {
                 ("TASK_DIR", "T"),
                 ("WORK_DIR", "W"),
                 ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "D/TESTS.md"),
                 ("ASSIGN_FILE", "AF"),
                 ("REVIEW_FILE", "RF"),
                 ("REPORT_FILE", "RP"),
@@ -217,6 +220,7 @@ mod tests {
                 ("TASK_DIR", "T"),
                 ("WORK_DIR", "W"),
                 ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "D/TESTS.md"),
                 ("ASSIGN_FILE", "AF"),
                 ("REPORT_FILE", "R"),
                 ("PREV_REPORT_FILE", "PR"),
@@ -283,6 +287,22 @@ mod tests {
         assert!(CONTROL_RULE.contains("根因不明要先复现/定位"));
     }
 
+    /// 复杂任务必须随需求一起写测试用例，检查阶段必须逐条执行。
+    #[test]
+    fn complex_tasks_require_written_test_cases() {
+        for template in [PM_CHAT, PM_DOCS, PM_REVIEW, PM_REPLAN, CONTROL_RULE] {
+            assert!(
+                template.contains("TESTS_FILE"),
+                "模板没有给测试用例的绝对路径占位符：{:?}",
+                &template[..template.len().min(40)]
+            );
+        }
+        assert!(PM_DOCS.contains("TC-1"));
+        assert!(PM_REVIEW.contains("测试用例执行"));
+        assert!(CONTROL_RULE.contains("TC-<n>"));
+        assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
+    }
+
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
     #[test]
     fn every_template_placeholder_is_provided() {
@@ -290,6 +310,7 @@ mod tests {
             ("TASK_DIR", "T"),
             ("WORK_DIR", "W"),
             ("DOCS_DIR", "D"),
+            ("TESTS_FILE", "D/TESTS.md"),
             ("REVIEW_DIR", "R"),
             ("REVIEW_FILE", "F"),
             ("DEV_INSTRUCTION", "DI"),
@@ -410,6 +431,7 @@ mod tests {
                 ("TOKEN", "tk"),
                 ("DOCS_DIR", "D"),
                 ("TASK_DIR", "T"),
+                ("TESTS_FILE", "T/D/TESTS.md"),
                 ("BACKGROUND_RULE", &bg),
             ],
         );

@@ -662,6 +662,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &docs_dir),
+                ("TESTS_FILE", &self.ws.tests_display()),
                 ("PROTOTYPE_DIR", &prototype_dir),
                 ("STATUS", self.state.status.label()),
                 ("TASK_ID", &self.state.task_id),
@@ -966,6 +967,7 @@ impl Runner {
                     ("TASK_DIR", &self.ws.display_root()),
                     ("WORK_DIR", &self.ws.code_display()),
                     ("DOCS_DIR", &self.ws.docs_display()),
+                    ("TESTS_FILE", &self.ws.tests_display()),
                     ("GOAL", goal_block),
                 ],
             );
@@ -1589,6 +1591,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
+                ("TESTS_FILE", &self.ws.tests_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REVIEW_DIR", &self.ws.report_display()),
                 ("REVIEW_NO", &round.to_string()),
@@ -1781,6 +1784,7 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
+                ("TESTS_FILE", &self.ws.tests_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
                 ("REPORT_FILE", &report_file),
@@ -2346,6 +2350,12 @@ fn display_forward(path: &std::path::Path) -> String {
 /// 渲染 PM 控制接口说明（正文在 backend/prompts/control_rule.md），
 /// 内部嵌套已渲染的长跑进程规则。
 fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> String {
+    // 测试用例一律给绝对路径：模型按项目根拼相对路径会把文件写错地方。
+    let tests_file = format!(
+        "{}/{}/TESTS.md",
+        task_dir.trim_end_matches('/'),
+        docs_dir.trim_matches('/')
+    );
     prompts::render(
         prompts::CONTROL_RULE,
         &[
@@ -2353,6 +2363,7 @@ fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> Stri
             ("TOKEN", token),
             ("DOCS_DIR", docs_dir),
             ("TASK_DIR", task_dir),
+            ("TESTS_FILE", &tests_file),
             (
                 "BACKGROUND_RULE",
                 &background_rule(&format!("{base}/exec"), token),

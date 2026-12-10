@@ -1104,6 +1104,14 @@ impl TaskWorkspace {
         display_path(&self.docs_dir())
     }
 
+    /// 复杂任务的测试用例文件绝对路径，供提示词使用。
+    ///
+    /// 必须给绝对路径：PM 的 cwd 是会话目录，但模型经常按项目根拼相对路径，
+    /// 实测会写成 `<项目>/docs/TESTS.md` 而检查阶段读的是会话目录。
+    pub fn tests_display(&self) -> String {
+        display_path(&self.docs_dir().join("TESTS.md"))
+    }
+
     /// 当前 REQ 报告目录的绝对路径，供提示词使用。
     pub fn report_display(&self) -> String {
         display_path(&self.report_dir())

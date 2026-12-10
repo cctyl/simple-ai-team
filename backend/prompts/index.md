@@ -8,12 +8,12 @@
 
 | 文件 | 用途 | 占位符 | 使用位置 |
 | --- | --- | --- | --- |
-| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `SKILL_BRIEF` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
-| `pm_docs.md` | 生成三份需求文档 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
+| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `SKILL_BRIEF` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
+| `pm_docs.md` | 生成三份需求文档，并额外产出复杂任务的测试用例 `TESTS.md` | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
 | `pm_prototype.md` | 生成原型交接包（HTML + tokens.css + DESIGN.md） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | 原型生成阶段，校验失败重试时配合 `retry_prototype.md` |
 | `pm_context.md` | 生成/更新项目 `AGENTS.md` | `WORK_DIR` `AGENTS_FILE` `EXISTING_RULE` | 说明书阶段，校验失败重试时配合 `retry_context.md` |
-| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md`；这是审计/裁定记录，不是给开发的施工单；截图类 AC 必须检查界面元素完整性 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
-| `pm_replan.md` | 检查不通过后的规划：在 `REVIEW-n.md` 里写四节《本轮开发指令》（本轮只做 / 怎么做 / 验收 / 不要做，≤1,200 字）和 `## 决策依据（审计）`，并决定打回/结束 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `PREV_REVIEW_FILE` `PREV_REPORT_FILE` `GOAL` | 验收不通过后、开发修复前 |
+| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md`；按 `TESTS.md` 逐条执行测试用例并写「测试用例执行」表；这是审计/裁定记录，不是给开发的施工单；截图类 AC 必须检查界面元素完整性 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
+| `pm_replan.md` | 检查不通过后的规划：在 `REVIEW-n.md` 里写四节《本轮开发指令》（本轮只做 / 怎么做 / 验收 / 不要做，≤1,200 字）和 `## 决策依据（审计）`，并决定打回/结束；可修订写错的 `TESTS.md`（须留痕） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `PREV_REVIEW_FILE` `PREV_REPORT_FILE` `GOAL` | 验收不通过后、开发修复前 |
 | `pm_recheck.md` | 未解析到 CHECK 结论时补发格式要求 | `REVIEW_FILE` | 验收阶段补发 |
 | `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
 | `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段（非目标模式；目标模式由 `pm_goal_check.md` 一并汇报） |
@@ -31,7 +31,7 @@
 | `chat_doc_rule_writable.md` | 可写聊天：可改文档不改源码 | `STATUS` | 空闲聊天，填入 `{{DOC_EDIT_RULE}}` |
 | `chat_goal_note.md` | 目标模式进行中的聊天提醒：不宣布「已完成」，进度以目标追问为准 | `GOAL` | 目标进行中时的聊天（只读/可写聊天都注入），填入 `pm_chat.md` 的 `{{GOAL_NOTE}}`；没有目标时为空串 |
 | `chat_plan_note.md` | 执行清单进行中的聊天提醒：清单没做完时不宣布全部完成 | `DONE` `TOTAL` | 清单进行中时的聊天，填入 `pm_chat.md` 的 `{{PLAN_NOTE}}`；没有清单时为空串 |
-| `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/steps` `/status` `/stop` `/commit` 与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
+| `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/steps` `/status` `/stop` `/commit`、复杂任务的测试用例约定与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
 | `plan_block.md` | 执行清单片段：清单表、进度、当前步、标记完成/标卡住/改清单的调用方式与规则 | `BASE` `TOKEN` `PLAN_TABLE` `PLAN_DONE` `PLAN_TOTAL` `STEP_ID` `STEP_TITLE` `STEP_AC` `STEP_EVIDENCE` | 填入 `pm_goal_check.md` / `pm_plan_check.md` 的 `{{PLAN_BLOCK}}`；没有进行中的清单时为空串 |
 | `background_rule.md` | 长跑进程托管规则（精简版，PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
 | `retry_docs.md` | 文档校验失败补丁 | `REASON` | 文档生成重试轮（attempt > 0）追加在提示词末尾 |
