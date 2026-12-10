@@ -623,9 +623,7 @@ impl Runner {
         let skill_brief = self.skill_brief_section(Role::Pm);
         // 目标进行中：聊天里不许宣布「已完成」，进度以目标追问那一轮为准。
         let goal_note = match self.state.goal.as_ref().filter(|goal| goal.is_active()) {
-            Some(goal) => {
-                prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())])
-            }
+            Some(goal) => prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())]),
             None => String::new(),
         };
         // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
@@ -1355,7 +1353,7 @@ impl Runner {
         self.review_loop().await
     }
 
-    /// 检查循环：每轮 PM 审查，FAIL 则打回开发并续聊修复；PASS 即交付。
+    /// 检查循环：每轮 PM 审查；不通过先由 PM 规划下一轮，再决定打回修复或结束。
     async fn review_loop(&mut self) -> Result<()> {
         loop {
             let Some((round, verdict)) = self.review_round().await? else {
@@ -1397,6 +1395,10 @@ impl Runner {
                 return Ok(());
             }
 
+            // 先让 PM 想清楚下一轮怎么走；它说打回才启动开发，说结束就停。
+            if !self.replan_round(round).await? {
+                return Ok(());
+            }
             if !self.fix_round(round, self.state.reject_count).await? {
                 return Ok(());
             }
@@ -1417,6 +1419,16 @@ impl Runner {
             .with_context(|| "创建报告目录失败")?;
         let review_path = self.ws.review_path(round);
         let report_file = self.ws.latest_dev_report().display().to_string();
+        let prev_report_file = if round > 1 && self.ws.dev_report_path(round - 1).is_file() {
+            self.ws.dev_report_display(round - 1)
+        } else {
+            "（无，首次检查）".to_string()
+        };
+        let prev_review_file = if round > 1 && self.ws.review_path(round - 1).is_file() {
+            self.ws.review_display(round - 1)
+        } else {
+            "（无，首次检查）".to_string()
+        };
 
         let rendered = prompts::render_meta(
             prompts::PM_REVIEW,
@@ -1428,6 +1440,8 @@ impl Runner {
                 ("REVIEW_DIR", &self.ws.report_display()),
                 ("REVIEW_NO", &round.to_string()),
                 ("REPORT_FILE", &report_file),
+                ("PREV_REPORT_FILE", &prev_report_file),
+                ("PREV_REVIEW_FILE", &prev_review_file),
             ],
         );
 
@@ -1576,8 +1590,153 @@ impl Runner {
         Ok(Some((round, verdict)))
     }
 
+    /// 检查不通过后、开发修复前的规划环节。
+    ///
+    /// 复用 `Reviewing` 状态，但把当前动作标成 `replan`：PM 在同一份检查报告里
+    /// 补写“下一轮安排”，并用 `CHECK:` 行之前的 `下一步：打回开发 / 结束任务` 决定后续。
+    /// 返回 true 表示打回开发，false 表示本轮结束。
+    async fn replan_round(&mut self, review_round: u32) -> Result<bool> {
+        let reject_no = self.state.reject_count;
+        self.state.begin_job("replan", "pm");
+        self.save()?;
+        self.reporter
+            .stage(&format!("阶段 3/3：PM 规划下一轮（第 {reject_no} 次打回）"));
+        self.append_event("检查未通过，PM 开始规划下一轮");
+
+        let review_path = self.ws.review_path(review_round);
+        let report_file = self.ws.latest_dev_report().display().to_string();
+        let prev_report_file =
+            if review_round > 1 && self.ws.dev_report_path(review_round - 1).is_file() {
+                self.ws.dev_report_display(review_round - 1)
+            } else {
+                "（无，首次检查）".to_string()
+            };
+        let prev_review_file =
+            if review_round > 1 && self.ws.review_path(review_round - 1).is_file() {
+                self.ws.review_display(review_round - 1)
+            } else {
+                "（无，首次检查）".to_string()
+            };
+        let goal = match self.state.goal.as_ref().filter(|goal| goal.is_active()) {
+            Some(goal) if !goal.text.trim().is_empty() => goal.text.trim().to_string(),
+            _ => "（无，当前不是目标模式）".to_string(),
+        };
+
+        let rendered = prompts::render_meta(
+            prompts::PM_REPLAN,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
+                ("ASSIGN_FILE", &self.ws.assign_display()),
+                ("REVIEW_FILE", &self.ws.review_display(review_round)),
+                ("REPORT_FILE", &report_file),
+                ("PREV_REVIEW_FILE", &prev_review_file),
+                ("PREV_REPORT_FILE", &prev_report_file),
+                ("GOAL", &goal),
+            ],
+        );
+
+        let result = match self
+            .run_pm(&format!("replan-{review_round}"), rendered)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                self.state.end_job();
+                self.stop(format!("PM 规划下一轮失败，已停下：{err:#}"))?;
+                return Ok(false);
+            }
+        };
+        if result.cancelled {
+            self.manual_stop("PM 规划下一轮", "", result.cancelled_by.as_deref())?;
+            return Ok(false);
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+        self.reporter.info(&format!(
+            "PM 规划下一轮用时 {:.0} 秒，事件 {} 条",
+            result.duration.as_secs_f64(),
+            result.event_count
+        ));
+
+        self.state.end_job();
+        self.save()?;
+
+        // 规划只允许补写检查报告；结论行必须仍是原来的 FAIL。
+        let Some(verdict) = protocol::verdict_from_file(&review_path) else {
+            self.stop(format!(
+                "PM 规划后检查报告 {} 缺少 CHECK 结论，无法继续",
+                self.ws.review_relative(review_round)
+            ))?;
+            return Ok(false);
+        };
+        if verdict != CheckVerdict::Fail {
+            self.stop(format!(
+                "规划环节改动了检查结论（{} 变成 {}），已停止；请检查 PM 是否覆盖了原报告",
+                self.ws.review_relative(review_round),
+                verdict.label()
+            ))?;
+            return Ok(false);
+        }
+
+        let review_text = std::fs::read_to_string(&review_path).unwrap_or_default();
+        let next_step = protocol::parse_next_step(&review_text);
+        if next_step.is_none() {
+            self.reporter
+                .warn("PM 没有写“下一步”，框架按默认“打回开发”处理");
+            self.append_event("PM 没有写“下一步”，框架按默认“打回开发”处理");
+        }
+        let next_step = next_step.unwrap_or(protocol::NextStep::Fix);
+        let dev_instruction = extract_dev_instruction(&review_text);
+        let reply = result.final_text.trim().to_string();
+        let review_file = self.ws.review_relative(review_round);
+
+        match next_step {
+            protocol::NextStep::End => {
+                if !reply.is_empty() {
+                    self.append_chat(ChatMessage::new("pm", &reply));
+                }
+                let summary = end_summary(&reply);
+                self.append_event_with_files(
+                    &format!("PM 决定结束任务：{summary}"),
+                    vec![review_file],
+                );
+                self.stop(format!("PM 判断无法继续：{summary}"))?;
+                Ok(false)
+            }
+            protocol::NextStep::Fix => {
+                if dev_instruction.is_none() {
+                    self.stop(format!(
+                        "PM 决定打回，但 {} 没有可注入的开发指令（缺 `## 本轮开发指令`，旧格式也没有 `## 下一轮安排` / `## 不通过项`）；已停止，不让开发去猜",
+                        self.ws.review_relative(review_round)
+                    ))?;
+                    return Ok(false);
+                }
+                self.append_event_with_files(
+                    &format!("PM 已规划下一轮：打回开发（第 {reject_no} 次）"),
+                    vec![review_file],
+                );
+                Ok(true)
+            }
+        }
+    }
+
     /// 单轮打回修复。返回 false 表示已停止。
     async fn fix_round(&mut self, review_round: u32, reject_no: u32) -> Result<bool> {
+        // 开发不再通读整份检查报告：框架只把 PM 写的施工单注入提示词。
+        // 这里再兜底一次，避免绕过规划环节或旧会话缺段时发出空指令。
+        let review_text =
+            std::fs::read_to_string(self.ws.review_path(review_round)).unwrap_or_default();
+        let Some(dev_instruction) = extract_dev_instruction(&review_text) else {
+            self.stop(format!(
+                "{} 没有可注入的开发指令，无法启动修复；请让 PM 补写 `## 本轮开发指令`",
+                self.ws.review_relative(review_round)
+            ))?;
+            return Ok(false);
+        };
+
         self.set_status(
             StageStatus::DevFixing,
             &format!("第 {reject_no} 次打回修复"),
@@ -1607,6 +1766,7 @@ impl Runner {
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
+                ("DEV_INSTRUCTION", &dev_instruction),
                 ("REPORT_FILE", &report_file),
                 ("PREV_REPORT_FILE", &prev_report),
                 ("BACKGROUND_RULE", &background),
@@ -1953,6 +2113,59 @@ fn doc_attachment_list(dir: &str) -> Vec<String> {
         .collect()
 }
 
+/// 从检查报告里取出给开发的施工单，供修复提示词直接注入。
+///
+/// 新格式优先取 `## 本轮开发指令`；旧会话没有这一段时回退到
+/// `## 下一轮安排`；再退一步只取 `## 不通过项`，保证升级前卡住的会话
+/// 仍能继续修，而不是把整份检查报告（含审计裁定和其他建议）塞给开发。
+/// 返回的是小节正文，不含标题；找不到可用内容时返回 None。
+fn extract_dev_instruction(review: &str) -> Option<String> {
+    const HEADINGS: [&str; 4] = [
+        "## 本轮开发指令",
+        "## 下一轮安排",
+        "## 不通过项（必须修复）",
+        "## 不通过项",
+    ];
+
+    for heading in HEADINGS {
+        let Some(start) = review.find(heading) else {
+            continue;
+        };
+        let rest = review[start + heading.len()..].trim_start_matches(['\r', '\n']);
+        let end = rest
+            .find("\n## ")
+            .or_else(|| rest.find("\n下一步："))
+            .or_else(|| rest.find("\nCHECK:"))
+            .unwrap_or(rest.len());
+        let body = rest[..end].trim();
+        if !body.is_empty() {
+            return Some(body.to_string());
+        }
+    }
+
+    None
+}
+
+/// 把 PM 结束任务的回复压成一条短摘要：去掉协议用的“下一步”行和 Markdown 装饰。
+///
+/// PM 的最终回复第一行通常是 `下一步：结束任务`，它属于框架协议，不该出现在
+/// 状态横幅和事件里；真正的“卡在哪/为什么”在后面。清完为空时给兜底文案。
+fn end_summary(reply: &str) -> String {
+    let visible = reply
+        .lines()
+        .filter(|line| !line.contains("下一步"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("**", "")
+        .replace('`', "");
+    let summary = protocol::one_line(visible.trim(), 80);
+    if summary.trim().is_empty() {
+        "PM 决定结束任务".to_string()
+    } else {
+        summary
+    }
+}
+
 /// 去掉 PM 收尾文本里的 `DOCS: DONE` 标记，用于贴进聊天记录。
 ///
 /// 这个标记是写给调度器看的（`pm_docs.md` 要求最后一行单独输出），
@@ -2181,6 +2394,56 @@ mod tests {
         assert_eq!(legacy[0], "docs/iterations/REQ-002/REQUIREMENT.md");
         assert!(legacy.iter().all(|path| path.ends_with(".md")));
         assert!(legacy.iter().all(|path| !path.contains("{{")));
+    }
+
+    /// 新格式只取施工单，不把审计依据、下一步和 CHECK 注入开发提示词。
+    #[test]
+    fn dev_instruction_extracts_only_the_brief() {
+        let review = "# 第 1 次检查报告\n\n\
+                      ## 本轮开发指令\n\n\
+                      ### 目标\n把 AC-4 修到通过。\n\n\
+                      ### 本轮先做（最多 3 件）\n1. 跑 A/B。\n\n\
+                      ## 决策依据（审计）\n因为日志显示 sweep 先触发。\n\n\
+                      下一步：打回开发\n\nCHECK: FAIL\n";
+        let instruction = extract_dev_instruction(review).unwrap();
+        assert!(instruction.contains("### 目标"));
+        assert!(instruction.contains("跑 A/B"));
+        assert!(!instruction.contains("决策依据"));
+        assert!(!instruction.contains("下一步"));
+        assert!(!instruction.contains("CHECK"));
+    }
+
+    /// 旧会话只有「下一轮安排」时仍能打回，避免升级后卡住历史任务。
+    #[test]
+    fn dev_instruction_falls_back_to_legacy_plan() {
+        let review = "## 下一轮安排\n\n- 修 AC-4\n\n下一步：打回开发\n\nCHECK: FAIL\n";
+        let instruction = extract_dev_instruction(review).unwrap();
+        assert!(instruction.contains("修 AC-4"));
+        assert!(!instruction.contains("CHECK"));
+    }
+
+    /// 连旧计划都没有时，只取不通过项，绝不把整份检查报告塞给开发。
+    #[test]
+    fn dev_instruction_falls_back_to_failed_items() {
+        let review = "## 逐条判定\n\n| AC-1 | 不通过 |\n\n\
+                      ## 不通过项（必须修复）\n\n- AC-1：没有构建\n\n\
+                      ## 其他建议\n\n- 给用户看的\n\nCHECK: FAIL\n";
+        let instruction = extract_dev_instruction(review).unwrap();
+        assert!(instruction.contains("AC-1"));
+        assert!(!instruction.contains("其他建议"));
+        assert!(!instruction.contains("逐条判定"));
+    }
+
+    /// 结束任务的状态摘要不能把协议行 `下一步：结束任务` 带进横幅。
+    #[test]
+    fn end_summary_skips_next_step_line() {
+        let reply =
+            "**下一步：结束任务**\n\n**卡在哪**：验收标准互相矛盾。\n\n**建议**：请删掉 AC-1。\n";
+        let summary = end_summary(reply);
+        assert!(!summary.contains("下一步"));
+        assert!(summary.contains("卡在哪"));
+        assert!(summary.contains("AC-1"));
+        assert_eq!(end_summary("下一步：结束任务"), "PM 决定结束任务");
     }
 
     /// 贴给用户看的收尾文本不该带 `DOCS: DONE` 这种调度器标记。

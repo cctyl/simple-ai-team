@@ -6,6 +6,8 @@ pub const PM_PROTOTYPE: &str = include_str!("../prompts/pm_prototype.md");
 /// 项目说明书（`AGENTS.md`）：PM 通读项目后产出给 AI 的上下文文件。
 pub const PM_CONTEXT: &str = include_str!("../prompts/pm_context.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
+/// 检查不通过后的规划环节：PM 在检查报告里写《本轮开发指令》与“下一步”。
+pub const PM_REPLAN: &str = include_str!("../prompts/pm_replan.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
@@ -127,6 +129,103 @@ mod tests {
         assert!(!rendered.contains("{{"));
     }
 
+    #[test]
+    fn replan_prompt_carries_next_step_and_boundaries() {
+        let rendered = render(
+            PM_REPLAN,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REVIEW_FILE", "RF"),
+                ("REPORT_FILE", "RP"),
+                ("PREV_REVIEW_FILE", "PRF"),
+                ("PREV_REPORT_FILE", "PRP"),
+                ("GOAL", "G"),
+            ],
+        );
+        assert!(rendered.contains("## 本轮开发指令"));
+        assert!(rendered.contains("## 决策依据（审计）"));
+        assert!(rendered.contains("### 本轮只做"));
+        assert!(rendered.contains("### 怎么做"));
+        assert!(rendered.contains("### 验收"));
+        assert!(rendered.contains("### 不要做"));
+        assert!(rendered.contains("1,200 字"));
+        assert!(rendered.contains("下一步：打回开发"));
+        assert!(rendered.contains("下一步：结束任务"));
+        assert!(rendered.contains("不要改源码、需求文档、验收标准"));
+        assert!(!rendered.contains("{{"));
+    }
+
+    /// 开发提示词走一页 + 四段报告；报告不再要求八段大表。
+    #[test]
+    fn dev_prompts_use_four_section_report() {
+        let fix = render(
+            DEV_FIX,
+            &[
+                ("REJECT_COUNT", "2"),
+                ("DEV_INSTRUCTION", "DI"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REVIEW_FILE", "RF"),
+                ("REPORT_FILE", "R"),
+                ("PREV_REPORT_FILE", "PR"),
+                ("BACKGROUND_RULE", "B"),
+            ],
+        );
+        assert!(fix.contains("## 本轮做了什么"));
+        assert!(fix.contains("## 证据"));
+        assert!(fix.contains("## 没做完 / 卡住"));
+        assert!(fix.contains("## 需要 PM 决定"));
+        assert!(!fix.contains("## 对开发指令的落实"));
+        assert!(!fix.contains("## 下一轮建议"));
+
+        let implement = render(
+            DEV_IMPLEMENT,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REPORT_FILE", "R"),
+                ("BACKGROUND_RULE", "B"),
+            ],
+        );
+        assert!(implement.contains("## 做了什么"));
+        assert!(implement.contains("## AC 完成情况"));
+        assert!(implement.contains("## 证据 / 运行方式"));
+        assert!(implement.contains("## 没做完 / 需要 PM 决定"));
+        assert!(!implement.contains("## 下一轮建议"));
+        assert!(!implement.contains("## 完成清单"));
+    }
+
+    /// 截图类 AC 必须检查界面元素，不能只凭数值放行。
+    #[test]
+    fn review_prompt_requires_visual_completeness() {
+        let rendered = render(
+            PM_REVIEW,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REPORT_FILE", "R"),
+                ("PREV_REPORT_FILE", "PR"),
+                ("PREV_REVIEW_FILE", "PV"),
+                ("REVIEW_DIR", "RD"),
+                ("REVIEW_NO", "1"),
+                ("VERDICT", "PASS"),
+            ],
+        );
+        assert!(rendered.contains("截图类 AC"));
+        assert!(rendered.contains("软键"));
+        assert!(rendered.contains("状态栏"));
+        assert!(rendered.contains("数值达标但界面不完整"));
+        assert!(!rendered.contains("{{"));
+    }
+
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
     #[test]
     fn every_template_placeholder_is_provided() {
@@ -136,6 +235,9 @@ mod tests {
             ("DOCS_DIR", "D"),
             ("REVIEW_DIR", "R"),
             ("REVIEW_FILE", "F"),
+            ("DEV_INSTRUCTION", "DI"),
+            ("PREV_REVIEW_FILE", "PF"),
+            ("PREV_REPORT_FILE", "PR"),
             ("ASSIGN_FILE", "AF"),
             ("TITLE", "I"),
             ("REASON", "N"),
@@ -181,6 +283,7 @@ mod tests {
             PM_PROTOTYPE,
             PM_CONTEXT,
             PM_REVIEW,
+            PM_REPLAN,
             PM_RECHECK,
             PM_REVIEW_REMIND,
             PM_DELIVER,

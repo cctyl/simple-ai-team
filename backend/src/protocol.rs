@@ -52,6 +52,42 @@ pub fn has_marker(text: &str, marker: &str) -> bool {
         .contains(&marker.to_ascii_uppercase())
 }
 
+/// 检查不通过后，PM 规划环节给出的下一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    /// 打回开发，按检查报告里的“下一轮安排”修。
+    Fix,
+    /// 结束当前任务，不再启动开发。
+    End,
+}
+
+/// 从检查报告里解析 `下一步：打回开发` / `下一步：结束任务`。
+///
+/// 从后往前找最后一个有效行，容忍全角冒号、空白、反引号与加粗包裹。
+/// 没有写或写了无法识别的值时返回 `None`，由调用方决定默认行为。
+pub fn parse_next_step(text: &str) -> Option<NextStep> {
+    for line in text.lines().rev() {
+        let normalized = line.trim().trim_matches('`').trim_matches('*').trim();
+        if !normalized.contains("下一步") {
+            continue;
+        }
+        let after = normalized
+            .split_once("下一步")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let after =
+            after.trim_start_matches(|ch: char| ch == ':' || ch == '：' || ch.is_whitespace());
+        // 先判“结束任务”，避免同一行同时提到两者时误判成打回。
+        if after.contains("结束任务") {
+            return Some(NextStep::End);
+        }
+        if after.contains("打回开发") {
+            return Some(NextStep::Fix);
+        }
+    }
+    None
+}
+
 /// 目标模式的达成标记。PM 判定目标达成时，回复的最后一行必须单独输出它。
 pub const GOAL_DONE: &str = "GOAL: DONE";
 
@@ -141,6 +177,35 @@ mod tests {
             Some(CheckVerdict::Fail)
         );
         assert_eq!(parse_check_verdict("没有结论"), None);
+    }
+
+    #[test]
+    fn parses_next_step_before_check_line() {
+        let fix = "## 下一轮安排\n\n下一步：打回开发\n\nCHECK: FAIL\n";
+        assert_eq!(parse_next_step(fix), Some(NextStep::Fix));
+
+        let end = "## 下一轮安排\n\n**下一步：结束任务**\n\nCHECK: FAIL\n";
+        assert_eq!(parse_next_step(end), Some(NextStep::End));
+
+        // 全角冒号、半角冒号、前后空白都容忍。
+        assert_eq!(
+            parse_next_step("  下一步：  打回开发  \nCHECK: FAIL"),
+            Some(NextStep::Fix)
+        );
+        assert_eq!(
+            parse_next_step("下一步: 结束任务\nCHECK: FAIL"),
+            Some(NextStep::End)
+        );
+    }
+
+    /// 取最后一个有效行；无关文本与缺失都返回 None。
+    #[test]
+    fn next_step_uses_last_valid_line_and_defaults_to_none() {
+        let text = "下一步：打回开发\n下一步：结束任务\nCHECK: FAIL";
+        assert_eq!(parse_next_step(text), Some(NextStep::End));
+        assert_eq!(parse_next_step("下一步：再看看\nCHECK: FAIL"), None);
+        assert_eq!(parse_next_step("没有下一步\nCHECK: FAIL"), None);
+        assert_eq!(parse_next_step(""), None);
     }
 
     #[test]

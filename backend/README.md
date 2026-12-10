@@ -64,7 +64,8 @@ npm run dev        # 8788，/api 代理到 8787
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
 4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 退出再后台执行「开发 → 检查」。
    用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。
-5. 检查 PASS 自动交付；FAIL 打回开发，超过 5 次进 `Paused`。
+5. 检查 PASS 自动交付；FAIL 时框架不立刻打回，先让 PM 在检查报告里写《本轮开发指令》（目标 / 上轮问题 / 本轮动作 / 验收 / 剩余）和 `## 决策依据（审计）`，再写「下一步：打回开发 / 结束任务」；普通模式打回超 5 次停止回讨论态，目标模式不设上限。
+   检查报告是 PM 的审计/裁定记录，还包含「PM 对开发提出问题的裁定（审计记录）」「本轮进展判定」；框架把《本轮开发指令》原文注入 `dev_fix.md` 的 `{{DEV_INSTRUCTION}}`，开发不需要通读检查报告。指令只写在本轮 `REVIEW-<n>.md` 里，不新增文件。PM 可以在规划环节更新 `HANDOFF.md` / `ASSIGN.md`，但不能改需求、验收标准或源码。
 
 ## 5. 控制接口（PM 用 curl 调用）
 
@@ -169,7 +170,7 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、prompts.jsonl、scheduler.log
 ├── chat.jsonl                user / pm / event / report
 ├── control.token
-└── state.json                状态台账（原子写）
+└── state.json                状态台账（原子写；若只剩 state.json.tmp，加载时按中断恢复并关闭目标模式）
 ```
 
 旧会话的 `docs/iterations/REQ-xxx/` 会自动读取最新的那一份，不需要搬迁。
@@ -240,7 +241,7 @@ opencode 适配的几条硬约束，改动这块代码前先看一眼：
 ## 9. 失败处理
 
 找不到 CLI、启动失败、超时、退出码非 0、文档重试后仍不合格、开发没有报告、
-检查没有 `CHECK` 结论、打回超限 → 进入 `Paused` 并记录原因。
+检查没有 `CHECK` 结论、普通模式打回超限 → 停止并回到讨论态，同时记录原因。
 
 暂停后可聊天、看日志、手动继续；右侧面板有唯一的「暂停 / 继续」按钮。
 

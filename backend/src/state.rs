@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// 会话状态。Web 是唯一入口，不存在「命令行自动确认」之类的中间态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -134,6 +135,7 @@ impl JobState {
             "context" => "PM 正在生成项目说明书",
             "dev" => "开发正在实现",
             "review" => "PM 正在检查",
+            "replan" => "PM 正在规划下一轮",
             "fix" => "开发正在修复",
             "goal" => "PM 正在核对目标",
             _ => "正在执行",
@@ -563,12 +565,77 @@ impl TaskState {
         Ok(())
     }
 
+    /// 从磁盘读状态；`state.json` 不存在但上次原子写的 `.json.tmp` 还在时，
+    /// 自动从 tmp 恢复。
+    ///
+    /// 这种残留只会在「删旧 state.json 成功、rename 失败」时出现。既然要恢复，
+    /// 就按中断处理：任务回讨论态、清掉 job，并把仍 active 的目标关闭。
+    /// tmp 刚写入不到 500ms 时视为正常保存窗口，不抢恢复。
     pub fn load(state_path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(state_path)
-            .with_context(|| format!("读取状态文件失败：{}", state_path.display()))?;
+        let raw = match std::fs::read_to_string(state_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let tmp = state_path.with_extension("json.tmp");
+                let Ok(meta) = std::fs::metadata(&tmp) else {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("读取状态文件失败：{}", state_path.display())));
+                };
+                if meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|age| age < Duration::from_millis(500))
+                {
+                    anyhow::bail!(
+                        "状态文件正在写入，暂不从临时文件恢复：{}",
+                        state_path.display()
+                    );
+                }
+
+                let raw = std::fs::read_to_string(&tmp)
+                    .with_context(|| format!("读取临时状态文件失败：{}", tmp.display()))?;
+                let mut state: Self = serde_json::from_str(&raw)
+                    .with_context(|| format!("解析临时状态文件失败：{}", tmp.display()))?;
+                state.recover_from_interrupted_tmp();
+                // 恢复出的内存状态先返回；若这一次落盘又撞上文件占用，下次 load 会重试，
+                // 不至于因为二次失败把会话继续藏起来。
+                let _ = state.save(state_path);
+                return Ok(state);
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("读取状态文件失败：{}", state_path.display())));
+            }
+        };
+
         let state: Self = serde_json::from_str(&raw)
             .with_context(|| format!("解析状态文件失败：{}", state_path.display()))?;
         Ok(state)
+    }
+
+    /// 按「中途中断」恢复：不保留任何正在跑的任务，目标模式直接关闭。
+    fn recover_from_interrupted_tmp(&mut self) {
+        let now = timestamp();
+        let from = self.status;
+        self.status = StageStatus::Chatting;
+        self.job = None;
+        if self.goal_active() {
+            self.end_goal("从 state.json.tmp 恢复：任务在中断前未完成，目标模式已关闭");
+        }
+        if from != StageStatus::Chatting {
+            self.history.push(Transition {
+                at: now.clone(),
+                from,
+                to: StageStatus::Chatting,
+                reason: "从 state.json.tmp 恢复：任务中断，目标模式关闭".to_string(),
+            });
+        }
+        self.last_error = Some(if self.goal.is_some() {
+            "检测到中断残留，已从 state.json.tmp 恢复；目标模式已关闭".to_string()
+        } else {
+            "检测到中断残留，已从 state.json.tmp 恢复；任务按中断处理".to_string()
+        });
+        self.updated_at = now;
     }
 }
 
@@ -643,6 +710,15 @@ mod tests {
         assert_eq!(state.job.as_ref().unwrap().label(), "开发正在实现");
         state.end_job();
         assert!(state.job.is_none());
+    }
+
+    /// 检查不通过后的规划环节要能在界面上显示成“PM 正在规划下一轮”，
+    /// 不能落回笼统的“正在执行”。
+    #[test]
+    fn job_label_covers_replan() {
+        let mut state = TaskState::new("task-new", "新任务", 5);
+        state.begin_job("replan", "pm");
+        assert_eq!(state.job.as_ref().unwrap().label(), "PM 正在规划下一轮");
     }
 
     #[test]
@@ -838,6 +914,38 @@ mod tests {
         state.start_new_dev_session();
         assert_eq!(state.dev_session_seq, 2);
         assert_eq!(state.fallback_dev_session_id(), "task-seq-dev-2");
+    }
+
+    /// 中断残留：state.json 缺失但 .json.tmp 完整时，按中断恢复并关闭目标模式。
+    #[test]
+    fn load_recovers_interrupted_tmp_and_closes_goal() {
+        let dir = std::env::temp_dir().join(format!("ai-team-recover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let tmp = path.with_extension("json.tmp");
+
+        let mut state = TaskState::new("task-recover", "恢复", 5);
+        state.start_goal("这个目标不应该在恢复后继续跑");
+        state.status = StageStatus::DevFixing;
+        state.begin_job("fix", "dev");
+        state.reject_count = 3;
+        std::fs::write(&tmp, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+        // 让 tmp 脱离「正在写入」的保护窗口。
+        std::thread::sleep(Duration::from_millis(700));
+
+        let loaded = TaskState::load(&path).unwrap();
+        assert_eq!(loaded.status, StageStatus::Chatting);
+        assert!(loaded.job.is_none());
+        assert!(!loaded.goal_active());
+        assert_eq!(loaded.reject_count, 0);
+        assert_eq!(
+            loaded.goal.as_ref().unwrap().ended_reason.as_deref(),
+            Some("从 state.json.tmp 恢复：任务在中断前未完成，目标模式已关闭")
+        );
+        assert!(path.is_file(), "恢复后应当把 state.json 补回磁盘");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 切新会话要落盘：重新加载后代数与会话状态保持。

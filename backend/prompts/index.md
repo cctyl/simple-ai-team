@@ -12,13 +12,14 @@
 | `pm_docs.md` | 生成三份需求文档 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
 | `pm_prototype.md` | 生成原型交接包（HTML + tokens.css + DESIGN.md） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | 原型生成阶段，校验失败重试时配合 `retry_prototype.md` |
 | `pm_context.md` | 生成/更新项目 `AGENTS.md` | `WORK_DIR` `AGENTS_FILE` `EXISTING_RULE` | 说明书阶段，校验失败重试时配合 `retry_context.md` |
-| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md` | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
+| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md`；这是审计/裁定记录，不是给开发的施工单；截图类 AC 必须检查界面元素完整性 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
+| `pm_replan.md` | 检查不通过后的规划：在 `REVIEW-n.md` 里写四节《本轮开发指令》（本轮只做 / 怎么做 / 验收 / 不要做，≤1,200 字）和 `## 决策依据（审计）`，并决定打回/结束 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `PREV_REVIEW_FILE` `PREV_REPORT_FILE` `GOAL` | 验收不通过后、开发修复前 |
 | `pm_recheck.md` | 未解析到 CHECK 结论时补发格式要求 | `REVIEW_FILE` | 验收阶段补发 |
 | `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
 | `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段（非目标模式；目标模式由 `pm_goal_check.md` 一并汇报） |
 | `pm_goal_check.md` | 目标模式追问：对照目标核对成果，宣告达成（末行 `GOAL: DONE`）或安排下一步 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` `RECENT` `HISTORY` | 目标开启时追问一次；此后每个长任务正常结束后追问一次 |
-| `dev_implement.md` | 开发首次实现 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
-| `dev_fix.md` | 开发按检查意见修复 | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
+| `dev_implement.md` | 开发首次实现（一页：工作目录 + 先读 + 任务 + 四段报告） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
+| `dev_fix.md` | 开发按《本轮开发指令》修复（一页 + 四段报告）；指令直接注入，开发不再通读 `REVIEW-n.md` | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `DEV_INSTRUCTION` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
 
 ## 片段模板（按运行时状态选择或追加，正文同样只存在于 md）
 
@@ -29,7 +30,7 @@
 | `chat_doc_rule_writable.md` | 可写聊天：可改文档不改源码 | `STATUS` | 空闲聊天，填入 `{{DOC_EDIT_RULE}}` |
 | `chat_goal_note.md` | 目标模式进行中的聊天提醒：不宣布「已完成」，进度以目标追问为准 | `GOAL` | 目标进行中时的聊天（只读/可写聊天都注入），填入 `pm_chat.md` 的 `{{GOAL_NOTE}}`；没有目标时为空串 |
 | `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/status` `/stop` `/commit` 与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
-| `background_rule.md` | 长跑进程托管规则（PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
+| `background_rule.md` | 长跑进程托管规则（精简版，PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
 | `retry_docs.md` | 文档校验失败补丁 | `REASON` | 文档生成重试轮（attempt > 0）追加在提示词末尾 |
 | `retry_prototype.md` | 原型校验失败补丁 | `REASON` | 原型生成重试轮追加 |
 | `retry_context.md` | 说明书校验失败补丁 | `REASON` | 说明书生成重试轮追加 |
@@ -47,3 +48,4 @@
 - 「发不发、发哪份」的运行时判断（只读/可写分支、重试轮次、补答标志）留在 `orchestrator.rs`，**判断逻辑不写进模板**；模板只承载文字。
 - 动态量（路径、令牌、接口地址、失败原因、状态名）一律用 `{{KEY}}` 占位符，不允许写死示例值。
 - 嵌套渲染顺序固定：先渲染 `background_rule.md`，再作为 `{{BACKGROUND_RULE}}` 嵌入 `control_rule.md`。
+- `pm_replan.md` 的 `## 本轮开发指令` 是给开发的施工单，由 `orchestrator.rs::extract_dev_instruction` 提取后注入 `dev_fix.md` 的 `{{DEV_INSTRUCTION}}`；`REVIEW-n.md` 其余部分只作审计，不要求开发通读。

@@ -10,7 +10,7 @@ export type Status =
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
-  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'fix' | 'deliver'
+  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'replan' | 'fix' | 'deliver'
   agent: 'pm' | 'dev'
   label: string
   startedAt: string
