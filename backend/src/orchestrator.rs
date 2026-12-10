@@ -12,7 +12,7 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict, has_marker};
-use crate::state::{StageStatus, TaskState, timestamp};
+use crate::state::{PlanState, StageStatus, StepStatus, TaskState, timestamp};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
@@ -57,14 +57,17 @@ pub fn session_agent_cfg(
 ///   落盘不能把它写回旧值，否则「只影响下次运行」会变成「改了等于没改」；
 /// - 目标模式：只在 API 层开启 / 结束。长任务往往在目标开启**之前**就打开了，
 ///   它手里那份状态里 `goal` 还是 `None`，收尾落盘会把刚设的目标写没。
+/// - 执行清单：PM 通过 `/control/steps` 在别的进程里改。Runner 的内存快照是旧的，
+///   不合并就会把刚标记的步骤写回未完成、把新清单整份覆盖掉。
 ///
-/// 这三类都是「用户在别处改、Runner 从不碰」的数据，所以以磁盘为准永远是对的。
+/// 这几类都是「用户在别处改、Runner 从不碰」的数据，所以以磁盘为准永远是对的。
 fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
     next.pm_model = disk.pm_model.clone();
     next.dev_model = disk.dev_model.clone();
     next.goal = disk.goal.clone();
+    next.plan = disk.plan.clone();
     next
 }
 
@@ -204,14 +207,15 @@ impl Runner {
         self.pm_gate = Some(gate);
     }
 
-    /// 从磁盘同步「外部会改、Runner 自己不碰」的字段（目前只有目标模式）。
+    /// 从磁盘同步「外部会改、Runner 自己不碰」的字段（目标模式与执行清单）。
     ///
-    /// 长任务很可能在目标开启**之前**就打开了，它内存里那份 `goal` 是旧快照。
-    /// 落盘有 `merge_external_fields_from_disk` 兜底不会写坏，但「要不要走目标
-    /// 分支」的判断读的是内存，不刷新就会漏掉刚开启的目标。
-    fn sync_goal_from_disk(&mut self) {
+    /// 长任务很可能在目标开启**之前**就打开了，它内存里那份 `goal` 是旧快照；
+    /// 清单更是随时被 PM 通过控制接口改。落盘有 `merge_external_fields_from_disk`
+    /// 兜底不会写坏，但「要不要走目标 / 清单分支」的判断读的是内存，不刷新就会漏。
+    fn sync_flags_from_disk(&mut self) {
         if let Ok(state) = TaskState::load(&self.ws.state_path()) {
             self.state.goal = state.goal;
+            self.state.plan = state.plan;
         }
     }
 
@@ -626,6 +630,17 @@ impl Runner {
             Some(goal) => prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())]),
             None => String::new(),
         };
+        // 执行清单进行中：同样不许在聊天里提前宣布全部完成。
+        let plan_note = match self.state.plan.as_ref().filter(|plan| plan.is_active()) {
+            Some(plan) => {
+                let (done, total) = plan.progress();
+                prompts::render(
+                    prompts::CHAT_PLAN_NOTE,
+                    &[("DONE", &done.to_string()), ("TOTAL", &total.to_string())],
+                )
+            }
+            None => String::new(),
+        };
         // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
         // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
         // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
@@ -655,6 +670,7 @@ impl Runner {
                 ("DOC_EDIT_RULE", &doc_edit_rule),
                 ("ACTION_RULE", &action_rule),
                 ("GOAL_NOTE", &goal_note),
+                ("PLAN_NOTE", &plan_note),
                 ("SKILL_BRIEF", &skill_brief),
                 ("RECENT", &recent),
                 ("HISTORY", &history),
@@ -727,6 +743,89 @@ impl Runner {
         Ok(reply)
     }
 
+    /// 控制接口前缀（含任务 ID），与聊天提示词里的 `{{BASE}}` 一致。
+    fn control_base(&self) -> String {
+        format!(
+            "{}/api/tasks/{}/control",
+            self.control_url.trim_end_matches('/'),
+            self.state.task_id
+        )
+    }
+
+    /// 取控制令牌；台账里没有就现建一份（与聊天轮次同一套逻辑）。
+    fn ensure_control_token(&mut self) -> Result<String> {
+        if self.state.control_token.trim().is_empty() {
+            self.state.control_token = self.ws.ensure_control_token()?;
+        }
+        Ok(self.state.control_token.clone())
+    }
+
+    /// 渲染执行清单片段：清单表 + 当前步 + 标记完成/改清单的调用方式。
+    ///
+    /// 没有进行中的清单时返回空串，调用方把 `{{PLAN_BLOCK}}` 替换成空即可。
+    fn plan_block(&mut self) -> Result<String> {
+        let Some(plan) = self.state.plan.clone().filter(PlanState::is_active) else {
+            return Ok(String::new());
+        };
+        let token = self.ensure_control_token()?;
+        let base = self.control_base();
+        let (done, total) = plan.progress();
+        let current = plan.current();
+        let last_done = plan
+            .steps
+            .iter()
+            .rev()
+            .find(|step| step.status == StepStatus::Done);
+
+        let mut table = String::from("| # | 步骤 | 验收 | 状态 |\n|---|---|---|---|\n");
+        for step in &plan.steps {
+            table.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                step.id,
+                step.title.replace('|', "\\|"),
+                step.acceptance.as_deref().unwrap_or("—"),
+                step.status.label()
+            ));
+        }
+        let (step_id, step_title, step_ac) = current
+            .map(|step| {
+                (
+                    step.id.to_string(),
+                    step.title.clone(),
+                    step.acceptance
+                        .clone()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "（未绑定 AC）".to_string()),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "—".to_string(),
+                    "（清单已全部完成）".to_string(),
+                    "—".to_string(),
+                )
+            });
+        let evidence = last_done
+            .map(|step| step.evidence.join("、"))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "（还没有已完成的步骤）".to_string());
+
+        Ok(prompts::render(
+            prompts::PLAN_BLOCK,
+            &[
+                ("BASE", &base),
+                ("TOKEN", &token),
+                ("PLAN_TABLE", &table),
+                ("PLAN_DONE", &done.to_string()),
+                ("PLAN_TOTAL", &total.to_string()),
+                ("STEP_ID", &step_id),
+                ("STEP_TITLE", &step_title),
+                ("STEP_AC", &step_ac),
+                ("STEP_EVIDENCE", &evidence),
+            ],
+        ))
+    }
+
     /// 目标追问：让 PM 对照目标核对真实成果，决定「达成」还是「继续安排」。
     ///
     /// 返回 true 表示 PM 宣告达成（回复末行为 `GOAL: DONE`）。标记行会从写进
@@ -747,6 +846,8 @@ impl Runner {
         // 聊天记录与分析结果都来自磁盘：目标可能已经跨了十几个任务，不能靠会话记忆。
         let history = chat::transcript(&chat::load(&self.ws.chat_path()), 24);
         let recent = self.ws.recent_timeline(12);
+        // 目标 + 清单同时存在时，清单表与「只推进当前步」的规则一并注入。
+        let plan_block = self.plan_block()?;
         let rendered = prompts::render_meta(
             prompts::PM_GOAL_CHECK,
             &[
@@ -754,6 +855,7 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("GOAL", &goal),
+                ("PLAN_BLOCK", &plan_block),
                 ("RECENT", &recent),
                 ("HISTORY", &history),
             ],
@@ -787,6 +889,57 @@ impl Runner {
             self.append_chat(ChatMessage::new("pm", &visible));
         }
         Ok(done)
+    }
+
+    /// 执行清单追问：没有目标模式时，框架按清单提醒 PM 推进当前步。
+    ///
+    /// 与目标追问共用同一套 PM 串行与聊天锁。清单的完成状态由 PM 调
+    /// `/control/steps/{id}` 落盘，这里只负责把「当前第几步、要带什么证据」说清楚；
+    /// 清单是否结束由调用方重读磁盘判断。
+    pub async fn plan_check(&mut self) -> Result<()> {
+        if !self.state.plan_active() {
+            bail!("没有进行中的执行清单");
+        }
+        let plan_block = self.plan_block()?;
+        if plan_block.trim().is_empty() {
+            bail!("执行清单为空");
+        }
+        let history = chat::transcript(&chat::load(&self.ws.chat_path()), 24);
+        let recent = self.ws.recent_timeline(12);
+        let rendered = prompts::render_meta(
+            prompts::PM_PLAN_CHECK,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
+                ("PLAN_BLOCK", &plan_block),
+                ("RECENT", &recent),
+                ("HISTORY", &history),
+            ],
+        );
+
+        self.state.begin_job("plan-check", "pm");
+        self.save()?;
+        let result = self.run_pm("plan-check", rendered).await;
+        self.state.end_job();
+        self.save()?;
+
+        let result = result.context("调用 PM 核对执行清单失败")?;
+        if result.cancelled {
+            // 停止不是完成：归因写进台账，清单保持进行中，等用户再发话。
+            self.manual_stop("PM 执行清单核对", "", result.cancelled_by.as_deref())?;
+            return Ok(());
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+        let reply = result.final_text.trim().to_string();
+        if reply.is_empty() {
+            self.reporter.warn("PM 执行清单核对没有返回内容");
+            return Ok(());
+        }
+        self.append_chat(ChatMessage::new("pm", &reply));
+        Ok(())
     }
 
     // ---------------- 阶段 ----------------
@@ -1011,7 +1164,7 @@ impl Runner {
 
     /// 原型画完后的收尾：回到讨论态，等人审核，**不自动进开发**。
     fn finish_prototype(&mut self, dir: &std::path::Path) -> Result<()> {
-        self.sync_goal_from_disk();
+        self.sync_flags_from_disk();
         self.set_status(StageStatus::Chatting, "原型已就绪，等待用户审核")?;
         let dir_label = self.ws.project_relative(dir);
         let files = self.ws.prototype_files_in(dir);
@@ -1333,7 +1486,7 @@ impl Runner {
     ///
     /// 目标模式下不停等审核：写完即回到讨论态，由框架在任务收尾后追问 PM 下一步。
     fn finish_plan(&mut self) -> Result<()> {
-        self.sync_goal_from_disk();
+        self.sync_flags_from_disk();
         self.set_status(StageStatus::Chatting, "文档已就绪，等待用户审核")?;
         if self.state.goal_active() {
             self.append_event("三份文档已生成，继续推进目标。");
@@ -1362,7 +1515,7 @@ impl Runner {
 
             if verdict == CheckVerdict::Pass {
                 // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
-                self.sync_goal_from_disk();
+                self.sync_flags_from_disk();
                 self.set_status(StageStatus::Delivered, "检查通过，自动交付")?;
                 if let Err(err) = self.deliver() {
                     self.reporter
@@ -1382,7 +1535,7 @@ impl Runner {
 
             self.state.reject_count += 1;
             // 目标可能在这次开发跑起来之后才开启，先刷新再判断要不要受上限约束。
-            self.sync_goal_from_disk();
+            self.sync_flags_from_disk();
             if reject_limit_reached(
                 self.state.goal_active(),
                 self.state.reject_count,
@@ -2211,6 +2364,7 @@ fn control_rule(base: &str, token: &str, docs_dir: &str, task_dir: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PlanStep;
 
     /// 开发跑着时改的模型不能被后续阶段落盘写回旧值，其余字段照旧用 Runner 的。
     #[test]
@@ -2246,6 +2400,34 @@ mod tests {
         let merged = merge_external_fields_from_disk(next, &disk);
         assert!(merged.goal_active());
         assert_eq!(merged.goal.as_ref().unwrap().text, "做一个记账页面");
+    }
+
+    /// 任务执行中提交的清单不能被这个任务收尾时的落盘写没：Runner 手里那份
+    /// 状态是「提交之前」的快照，`plan` 还是 None。
+    #[test]
+    fn save_keeps_plan_set_during_a_running_task() {
+        let mut disk = TaskState::new("task-plan", "清单", 5);
+        disk.start_plan(vec![PlanStep {
+            id: 0,
+            title: "第一步".to_string(),
+            acceptance: Some("AC-1".to_string()),
+            status: StepStatus::Pending,
+            evidence: Vec::new(),
+            note: String::new(),
+            done_at: None,
+        }]);
+
+        let mut next = TaskState::new("task-plan", "清单", 5);
+        next.status = StageStatus::DevRunning;
+        assert!(next.plan.is_none(), "Runner 手里是提交前的快照");
+
+        let merged = merge_external_fields_from_disk(next, &disk);
+        assert!(merged.plan_active());
+        assert_eq!(merged.plan.as_ref().unwrap().steps.len(), 1);
+        assert_eq!(
+            merged.plan.as_ref().unwrap().steps[0].acceptance.as_deref(),
+            Some("AC-1")
+        );
     }
 
     /// 打回上限只约束普通模式：目标模式要做到达成为止，次数不设红线。

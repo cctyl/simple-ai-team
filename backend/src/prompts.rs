@@ -13,6 +13,10 @@ pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md"
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 /// 目标模式：长任务结束后追问 PM「目标达成了吗」，它据此决定派活还是宣告达成。
 pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
+/// 执行清单：没有目标模式时，长任务结束后按清单提醒 PM 推进当前步。
+pub const PM_PLAN_CHECK: &str = include_str!("../prompts/pm_plan_check.md");
+/// 执行清单片段：清单表 + 当前步 + 标记完成/改清单的调用方式。
+pub const PLAN_BLOCK: &str = include_str!("../prompts/plan_block.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 
@@ -23,6 +27,8 @@ pub const CHAT_ACTION_RULE_READONLY: &str = include_str!("../prompts/chat_action
 pub const CHAT_DOC_RULE_WRITABLE: &str = include_str!("../prompts/chat_doc_rule_writable.md");
 /// 目标模式进行中的聊天提醒：PM 在聊天里不许宣布「已完成」，进度以目标追问为准。
 pub const CHAT_GOAL_NOTE: &str = include_str!("../prompts/chat_goal_note.md");
+/// 执行清单进行中的聊天提醒：清单没做完时不许在聊天里宣布全部完成。
+pub const CHAT_PLAN_NOTE: &str = include_str!("../prompts/chat_plan_note.md");
 pub const CHAT_RETRY_NOTE: &str = include_str!("../prompts/chat_retry_note.md");
 pub const BACKGROUND_RULE: &str = include_str!("../prompts/background_rule.md");
 pub const CONTROL_RULE: &str = include_str!("../prompts/control_rule.md");
@@ -101,6 +107,7 @@ mod tests {
                 ("DOC_EDIT_RULE", "RULE-DOC"),
                 ("ACTION_RULE", "RULE-ACTION"),
                 ("GOAL_NOTE", "GOAL-NOTE"),
+                ("PLAN_NOTE", "PLAN-NOTE"),
                 ("SKILL_BRIEF", "SKILL-BRIEF"),
                 ("RECENT", "RECENT"),
                 ("HISTORY", "HISTORY"),
@@ -226,6 +233,56 @@ mod tests {
         assert!(!rendered.contains("{{"));
     }
 
+    /// 执行清单：必须强调一次一步、done 带证据，且无目标模式时不认 GOAL 标记。
+    #[test]
+    fn plan_prompts_require_evidence_and_single_step() {
+        let block = render(
+            PLAN_BLOCK,
+            &[
+                ("BASE", "http://b/control"),
+                ("TOKEN", "tk"),
+                ("PLAN_TABLE", "| 1 | 步骤 | AC-1 | 待做 |"),
+                ("PLAN_DONE", "1"),
+                ("PLAN_TOTAL", "3"),
+                ("STEP_ID", "2"),
+                ("STEP_TITLE", "实现登录"),
+                ("STEP_AC", "AC-2"),
+                ("STEP_EVIDENCE", "report/REVIEW-1.md"),
+            ],
+        );
+        assert!(block.contains("http://b/control/steps/2"));
+        assert!(block.contains("evidence"));
+        assert!(block.contains("只能标记当前步"));
+        assert!(block.contains("未完成的部分"));
+        assert!(!block.contains("{{"));
+
+        let plan = render(
+            PM_PLAN_CHECK,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("PLAN_BLOCK", &block),
+                ("RECENT", "E"),
+                ("HISTORY", "H"),
+            ],
+        );
+        assert!(plan.contains("执行清单"));
+        assert!(plan.contains("一次只推进当前这一步"));
+        assert!(plan.contains("没有目标模式"));
+        assert!(!plan.contains("{{"));
+    }
+
+    /// 复杂任务必须先拆执行清单，简单任务才直接派单；这条判据写死在聊天主提示词里。
+    #[test]
+    fn chat_prompt_gates_complex_tasks_behind_plan() {
+        assert!(PM_CHAT.contains("会不会跑第二轮"));
+        assert!(PM_CHAT.contains("根因不明要先复现/定位"));
+        assert!(PM_CHAT.contains("拿不准时按复杂处理"));
+        assert!(PM_CHAT.contains("已知道改哪里"));
+        assert!(CONTROL_RULE.contains("根因不明要先复现/定位"));
+    }
+
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
     #[test]
     fn every_template_placeholder_is_provided() {
@@ -251,6 +308,7 @@ mod tests {
             ("DOC_EDIT_RULE", "1"),
             ("ACTION_RULE", "2"),
             ("GOAL_NOTE", "G"),
+            ("PLAN_NOTE", "P"),
             ("SKILL_BRIEF", "3"),
             ("REJECT_COUNT", "4"),
             ("REVIEW_NO", "5"),
@@ -276,6 +334,16 @@ mod tests {
                 "SKILL_LIST",
                 "- tdd — 先写测试（D:/p/.ai-team/skills/tdd/SKILL.md）",
             ),
+            ("PLAN_BLOCK", "PLAN-BLOCK"),
+            ("PLAN_TABLE", "| 1 | 步骤 | AC-1 | 待做 |"),
+            ("PLAN_DONE", "1"),
+            ("PLAN_TOTAL", "3"),
+            ("STEP_ID", "2"),
+            ("STEP_TITLE", "实现登录"),
+            ("STEP_AC", "AC-2"),
+            ("STEP_EVIDENCE", "report/REVIEW-1.md"),
+            ("DONE", "1"),
+            ("TOTAL", "3"),
         ];
         for template in [
             PM_CHAT,
@@ -288,12 +356,15 @@ mod tests {
             PM_REVIEW_REMIND,
             PM_DELIVER,
             PM_GOAL_CHECK,
+            PM_PLAN_CHECK,
+            PLAN_BLOCK,
             DEV_IMPLEMENT,
             DEV_FIX,
             CHAT_DOC_RULE_READONLY,
             CHAT_ACTION_RULE_READONLY,
             CHAT_DOC_RULE_WRITABLE,
             CHAT_GOAL_NOTE,
+            CHAT_PLAN_NOTE,
             CHAT_RETRY_NOTE,
             BACKGROUND_RULE,
             CONTROL_RULE,

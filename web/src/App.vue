@@ -1435,6 +1435,18 @@ async function stopTask(target: 'pm' | 'dev') {
   }
 }
 
+/** 用户手动结束执行清单：清单作废，已完成的步骤记录保留。 */
+async function stopPlan() {
+  if (!currentId.value) return
+  try {
+    await api.stopPlan(currentId.value)
+    notify('执行清单已结束')
+    await loadTask(currentId.value)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
 function onSettingsSaved() {
   notify('配置已保存，对新任务、新阶段生效')
 }
@@ -1664,6 +1676,7 @@ onUnmounted(() => {
       @open-diff="openDiff"
       @open-dir="openArtifactDir"
       @stop-agent="stopTask($event)"
+      @stop-plan="stopPlan"
       @open-settings="openSettings('skills')"
     />
 

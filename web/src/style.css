@@ -2838,10 +2838,10 @@ body.panel-resizing {
 
 .panel-tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   height: 44px;
   align-items: center;
-  padding: 0 12px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border);
   flex: none;
   /* 面板拖到最窄时宁可横向滚动，也不让页签文字被压成竖排 */
@@ -2856,7 +2856,7 @@ body.panel-resizing {
 .panel-tabs button {
   flex: none;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 8px;
   border: 0;
   border-radius: 7px;
   background: transparent;
@@ -3502,6 +3502,151 @@ body.panel-resizing {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* ---- 遥测里的执行清单卡片（执行者下方、托管进程上方） ---- */
+
+.plan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.plan-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.plan-card .tele-title {
+  margin-bottom: 2px;
+}
+
+.plan-sub {
+  margin: 0;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.plan-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.plan-bar i {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  transition: width 0.3s ease;
+}
+
+.plan-state {
+  margin: 0;
+  font-size: 10px;
+  color: var(--dim);
+}
+
+.plan-state.completed {
+  color: var(--ok);
+}
+
+.plan-state.abandoned {
+  color: var(--warn);
+}
+
+.plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plan-step {
+  display: flex;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+}
+
+.plan-step.done {
+  opacity: 0.72;
+}
+
+.plan-step.blocked {
+  border-color: var(--danger);
+}
+
+.plan-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--border-2);
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--dim);
+}
+
+.plan-step.done .plan-mark {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+}
+
+.plan-step.doing .plan-mark {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.plan-step.blocked .plan-mark {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.plan-step-main {
+  min-width: 0;
+}
+
+.plan-step-title {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.plan-step-meta {
+  margin: 2px 0 0;
+  font-size: 10px;
+  color: var(--dim);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.plan-ac {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  padding: 0 4px;
+  border: 1px solid var(--border-2);
+  border-radius: 4px;
+  color: var(--pm);
+}
+
+.plan-evidence {
+  margin: 3px 0 0;
+  font-size: 10px;
+  color: var(--faint);
+  word-break: break-all;
 }
 
 .tele .empty {

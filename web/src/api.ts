@@ -10,7 +10,7 @@ export type Status =
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
-  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'replan' | 'fix' | 'deliver'
+  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'replan' | 'fix' | 'deliver' | 'goal' | 'plan-check'
   agent: 'pm' | 'dev'
   label: string
   startedAt: string
@@ -83,6 +83,31 @@ export interface GoalInfo {
   endedReason?: string | null
 }
 
+/** 执行清单单步状态：待做 / 进行中 / 已完成 / 卡住。 */
+export type PlanStepStatus = 'pending' | 'doing' | 'done' | 'blocked'
+
+export interface PlanStepInfo {
+  id: number
+  title: string
+  /** 关联的验收项（如 `AC-8`）。 */
+  acceptance?: string | null
+  status: PlanStepStatus
+  /** 标记完成时提交的证据路径（相对会话目录或项目目录）。 */
+  evidence: string[]
+  /** PM 的说明；卡住时写清需要用户做什么。 */
+  note: string
+  doneAt?: string | null
+}
+
+/** 会话级执行清单：独立于目标模式，没有目标也能用。 */
+export interface PlanInfo {
+  status: 'active' | 'completed' | 'abandoned'
+  steps: PlanStepInfo[]
+  createdAt: string
+  updatedAt: string
+  completedAt?: string | null
+}
+
 export interface Task {
   id: string
   title: string
@@ -124,6 +149,8 @@ export interface Task {
   compactingDev?: boolean
   /** 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。 */
   goal?: GoalInfo | null
+  /** 执行清单：没提交过为 null；与目标模式相互独立。 */
+  plan?: PlanInfo | null
 }
 
 export interface ChatMessage {
@@ -650,6 +677,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
+
+  /** 用户手动结束执行清单（清单作废，已完成的步骤记录保留）。 */
+  stopPlan: (id: string) =>
+    request<void>(`/tasks/${id}/plan/stop`, { method: 'POST' }),
 
   // ---------- 技能管理 ----------
 

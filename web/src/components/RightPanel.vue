@@ -40,6 +40,8 @@ const emit = defineEmits<{
   openDir: []
   /** 停止某个角色：pm 停这一轮回复，dev 停开发长任务。 */
   stopAgent: [target: 'pm' | 'dev']
+  /** 用户手动结束执行清单（清单作废，已完成的记录保留）。 */
+  stopPlan: []
   /** 全局技能只能去设置页改：技能页里的「去设置管理」走这里。 */
   openSettings: []
 }>()
@@ -560,6 +562,45 @@ const agents = computed<AgentRow[]>(() => {
   ]
 })
 
+/* ---- 遥测里的执行清单：执行者下方、托管进程上方 ---- */
+
+const plan = computed(() => props.task?.plan ?? null)
+
+const planSteps = computed(() => plan.value?.steps ?? [])
+
+const planStatus = computed(() => plan.value?.status ?? 'active')
+
+const planIsActive = computed(() => plan.value?.status === 'active')
+
+const planProgress = computed(() => {
+  const done = planSteps.value.filter((step) => step.status === 'done').length
+  return { done, total: planSteps.value.length, remaining: planSteps.value.length - done }
+})
+
+const PLAN_STATUS_TEXT: Record<'active' | 'completed' | 'abandoned', string> = {
+  active: '进行中',
+  completed: '已完成',
+  abandoned: '已结束（手动）',
+}
+
+const STEP_STATUS_TEXT: Record<'pending' | 'doing' | 'done' | 'blocked', string> = {
+  pending: '待做',
+  doing: '进行中',
+  done: '已完成',
+  blocked: '卡住',
+}
+
+function stepMark(status: 'pending' | 'doing' | 'done' | 'blocked', id: number): string {
+  if (status === 'done') return '✓'
+  if (status === 'blocked') return '!'
+  if (status === 'doing') return '▶'
+  return String(id)
+}
+
+const planPercent = computed(() =>
+  planProgress.value.total ? (planProgress.value.done / planProgress.value.total) * 100 : 0,
+)
+
 </script>
 
 <template>
@@ -634,6 +675,57 @@ const agents = computed<AgentRow[]>(() => {
               </svg>
             </button>
           </div>
+        </div>
+
+        <!-- 执行清单：位置固定在执行者下方、托管进程上方；没有清单时整块不显示 -->
+        <div v-if="plan" class="tele-card plan-card">
+          <div class="plan-head">
+            <div>
+              <p class="tele-title">执行清单</p>
+              <p class="plan-sub">
+                已完成 {{ planProgress.done }} / {{ planProgress.total }}
+                <template v-if="planProgress.remaining">
+                  · 还剩 {{ planProgress.remaining }} 步
+                </template>
+              </p>
+            </div>
+            <button
+              v-if="planIsActive"
+              type="button"
+              class="btn ghost small"
+              title="结束这份清单（已完成的步骤记录保留，不再按它推进）"
+              @click="emit('stopPlan')"
+            >
+              结束清单
+            </button>
+          </div>
+
+          <div class="plan-bar">
+            <i :style="{ width: `${planPercent}%` }"></i>
+          </div>
+          <p class="plan-state" :class="planStatus">{{ PLAN_STATUS_TEXT[planStatus] }}</p>
+
+          <ol class="plan-list">
+            <li
+              v-for="step in planSteps"
+              :key="step.id"
+              class="plan-step"
+              :class="step.status"
+            >
+              <span class="plan-mark">{{ stepMark(step.status, step.id) }}</span>
+              <div class="plan-step-main">
+                <p class="plan-step-title">{{ step.title }}</p>
+                <p class="plan-step-meta">
+                  <span v-if="step.acceptance" class="plan-ac">{{ step.acceptance }}</span>
+                  <span>{{ STEP_STATUS_TEXT[step.status] }}</span>
+                  <span v-if="step.note">· {{ step.note }}</span>
+                </p>
+                <p v-if="step.evidence.length" class="plan-evidence">
+                  证据：{{ step.evidence.join('、') }}
+                </p>
+              </div>
+            </li>
+          </ol>
         </div>
 
         <!-- 托管进程：本工作区交给框架跑的长跑进程（dev server / 预览 / 数据库） -->

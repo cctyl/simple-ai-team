@@ -4,7 +4,7 @@
 //! 旧的 REQ/Patch/Ops 状态值在反序列化时归一化到新状态，旧 state.json 零搬迁。
 
 use crate::config::CliKind;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
@@ -138,6 +138,7 @@ impl JobState {
             "replan" => "PM 正在规划下一轮",
             "fix" => "开发正在修复",
             "goal" => "PM 正在核对目标",
+            "plan-check" => "PM 正在核对执行清单",
             _ => "正在执行",
         }
     }
@@ -174,6 +175,109 @@ pub struct GoalState {
 impl GoalState {
     pub fn is_active(&self) -> bool {
         self.status == GoalStatus::Active
+    }
+}
+
+/// 执行清单里的一步。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    /// 顺序号，从 1 开始；替换清单时已完成的前缀保留原编号。
+    pub id: u32,
+    pub title: String,
+    /// 关联的验收项（如 `AC-8`），没有就空。
+    #[serde(default)]
+    pub acceptance: Option<String>,
+    #[serde(default)]
+    pub status: StepStatus,
+    /// 标记完成时提交的证据路径，必须真实存在。
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// PM 的一句话说明；标 blocked 时必填。
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub done_at: Option<String>,
+}
+
+/// 单步状态。默认 `Pending`，旧台账里没有清单，不受影响。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepStatus {
+    /// 还没开始
+    #[default]
+    Pending,
+    /// PM 正在推进这一步
+    Doing,
+    /// PM 已带证据确认完成
+    Done,
+    /// 卡住，需要用户或外部条件
+    Blocked,
+}
+
+impl StepStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            StepStatus::Pending => "待做",
+            StepStatus::Doing => "进行中",
+            StepStatus::Done => "已完成",
+            StepStatus::Blocked => "卡住",
+        }
+    }
+}
+
+/// 会话级执行清单。挂 `state.json`，**不依赖目标模式**：
+/// 没有 goal 时框架也会在每次长任务结束后按清单追问 PM。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanState {
+    pub status: PlanStatus,
+    pub steps: Vec<PlanStep>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanStatus {
+    Active,
+    Completed,
+    /// 用户手动结束（清单作废，不再推进）。
+    Abandoned,
+}
+
+impl PlanState {
+    pub fn is_active(&self) -> bool {
+        self.status == PlanStatus::Active
+    }
+
+    /// 当前步：第一个还没完成的步骤。全部完成时为 `None`。
+    pub fn current(&self) -> Option<&PlanStep> {
+        self.steps
+            .iter()
+            .find(|step| step.status != StepStatus::Done)
+    }
+
+    pub fn done_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Done)
+            .count()
+    }
+
+    pub fn all_done(&self) -> bool {
+        !self.steps.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|step| step.status == StepStatus::Done)
+    }
+
+    /// `(已完成, 总数)`，给界面和提示词直接用。
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done_count(), self.steps.len())
     }
 }
 
@@ -286,6 +390,9 @@ pub struct TaskState {
     /// 旧 state.json 没有该字段，默认 `None`（等于从未开启）。
     #[serde(default)]
     pub goal: Option<GoalState>,
+    /// 执行清单：会话级，独立于目标模式。旧 state.json 没有该字段，默认 `None`。
+    #[serde(default)]
+    pub plan: Option<PlanState>,
     /// 当前正在跑的长任务；空闲时为 None。开发运行中派发靠它拦截。
     #[serde(default)]
     pub job: Option<JobState>,
@@ -332,6 +439,7 @@ impl TaskState {
             history: Vec::new(),
             last_error: None,
             goal: None,
+            plan: None,
             job: None,
             context_prev: None,
             control_token: String::new(),
@@ -483,6 +591,137 @@ impl TaskState {
         self.goal.as_ref().is_some_and(GoalState::is_active)
     }
 
+    /// 执行清单是否仍在推进。与目标模式相互独立：没有目标也能有清单。
+    pub fn plan_active(&self) -> bool {
+        self.plan.as_ref().is_some_and(PlanState::is_active)
+    }
+
+    /// 写一份新清单（覆盖旧清单）。步骤编号由调用方按顺序排好。
+    pub fn start_plan(&mut self, mut steps: Vec<PlanStep>) {
+        let now = timestamp();
+        for (index, step) in steps.iter_mut().enumerate() {
+            step.id = index as u32 + 1;
+            step.status = StepStatus::Pending;
+            step.evidence.clear();
+            step.note.clear();
+            step.done_at = None;
+        }
+        self.plan = Some(PlanState {
+            status: PlanStatus::Active,
+            steps,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        });
+        self.updated_at = now;
+    }
+
+    /// 替换「未完成的部分」：已完成的步骤原样保留并占住前面的编号。
+    ///
+    /// 这是清单唯一的修改方式，防止 PM 通过重写清单把已完成步骤改回未完成、
+    /// 或者把没做的步骤直接从清单里删掉。
+    pub fn replace_plan_tail(&mut self, mut tail: Vec<PlanStep>) -> Result<()> {
+        if tail.is_empty() {
+            bail!("新清单不能为空");
+        }
+        let now = timestamp();
+        let plan = self.plan.as_mut().context("当前没有执行清单，不能替换")?;
+        if !plan.is_active() {
+            bail!("执行清单已结束，不能再替换；如需新清单请重新提交");
+        }
+        let mut steps: Vec<PlanStep> = plan
+            .steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Done)
+            .cloned()
+            .collect();
+        let mut next_id = steps.last().map(|step| step.id).unwrap_or(0) + 1;
+        for step in tail.iter_mut() {
+            step.id = next_id;
+            next_id += 1;
+            step.status = StepStatus::Pending;
+            step.evidence.clear();
+            step.note.clear();
+            step.done_at = None;
+            steps.push(step.clone());
+        }
+        plan.steps = steps;
+        plan.updated_at = now.clone();
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// 标记当前步完成或卡住。只能标当前步，不能跳步。
+    pub fn mark_step(
+        &mut self,
+        id: u32,
+        status: StepStatus,
+        evidence: Vec<String>,
+        note: String,
+    ) -> Result<()> {
+        let now = timestamp();
+        let completed;
+        {
+            let plan = self.plan.as_mut().context("当前没有执行清单")?;
+            if !plan.is_active() {
+                bail!("执行清单已结束，不能再标记步骤");
+            }
+            let current_id = plan
+                .current()
+                .map(|step| step.id)
+                .context("清单已全部完成")?;
+            if id != current_id {
+                bail!("只能标记当前第 {current_id} 步，不能跳步");
+            }
+            let step = plan
+                .steps
+                .iter_mut()
+                .find(|step| step.id == id)
+                .with_context(|| format!("清单里没有第 {id} 步"))?;
+            match status {
+                StepStatus::Done => {
+                    if evidence.is_empty() {
+                        bail!("标记完成必须带证据：至少一个真实存在的文件路径");
+                    }
+                    step.status = StepStatus::Done;
+                    step.evidence = evidence;
+                    step.note = note.trim().to_string();
+                    step.done_at = Some(now.clone());
+                }
+                StepStatus::Blocked => {
+                    if note.trim().is_empty() {
+                        bail!("标记卡住必须说明卡在哪、需要用户做什么");
+                    }
+                    step.status = StepStatus::Blocked;
+                    step.note = note.trim().to_string();
+                }
+                StepStatus::Pending | StepStatus::Doing => {
+                    bail!("只能标记 done 或 blocked")
+                }
+            }
+            completed = plan.all_done();
+            if completed {
+                plan.status = PlanStatus::Completed;
+                plan.completed_at = Some(now.clone());
+            }
+            plan.updated_at = now.clone();
+        }
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// 用户手动结束清单：清单作废，不再推进（步骤记录保留在台账里）。
+    pub fn abandon_plan(&mut self) {
+        let now = timestamp();
+        if let Some(plan) = &mut self.plan
+            && plan.is_active()
+        {
+            plan.status = PlanStatus::Abandoned;
+            plan.updated_at = now.clone();
+            self.updated_at = now;
+        }
+    }
+
     pub fn set_dev_session(&mut self, session_id: Option<String>) {
         self.dev_session_id = session_id;
         self.updated_at = timestamp();
@@ -549,6 +788,19 @@ impl TaskState {
     /// 只改会话级的 agent / 模型字段，语义同 [`Self::patch`]。
     pub fn patch_agents(state_path: &Path, apply: impl FnOnce(&mut TaskState)) -> Result<Self> {
         Self::patch(state_path, apply)
+    }
+
+    /// 与 [`Self::patch`] 相同，但允许改动本身失败（如清单步骤越界、缺证据）。
+    /// 失败时不落盘，磁盘保持原样。
+    pub fn patch_try(
+        state_path: &Path,
+        apply: impl FnOnce(&mut TaskState) -> Result<()>,
+    ) -> Result<Self> {
+        let mut state = Self::load(state_path)?;
+        apply(&mut state)?;
+        state.updated_at = timestamp();
+        state.save(state_path)?;
+        Ok(state)
     }
 
     pub fn save(&self, state_path: &Path) -> Result<()> {
@@ -621,6 +873,17 @@ impl TaskState {
         self.job = None;
         if self.goal_active() {
             self.end_goal("从 state.json.tmp 恢复：任务在中断前未完成，目标模式已关闭");
+        }
+        // 清单保留，但把「进行中」退回「待做」：中断时那一步并没有完成，
+        // 不能让恢复后的清单看起来已经做了一半。
+        if let Some(plan) = &mut self.plan
+            && plan.is_active()
+        {
+            for step in &mut plan.steps {
+                if step.status == StepStatus::Doing {
+                    step.status = StepStatus::Pending;
+                }
+            }
         }
         if from != StageStatus::Chatting {
             self.history.push(Transition {
@@ -895,6 +1158,7 @@ mod tests {
         let state = TaskState::load(&path).unwrap();
         assert!(state.goal.is_none());
         assert!(!state.goal_active());
+        assert!(state.plan.is_none(), "旧台账没有执行清单");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -966,5 +1230,127 @@ mod tests {
         assert_eq!(loaded.fallback_dev_session_id(), "task-seq-save-dev-1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn step(title: &str) -> PlanStep {
+        PlanStep {
+            id: 0,
+            title: title.to_string(),
+            acceptance: None,
+            status: StepStatus::Pending,
+            evidence: Vec::new(),
+            note: String::new(),
+            done_at: None,
+        }
+    }
+
+    /// 清单只能按顺序标完成，且 done 必须带证据；最后一步完成后清单自动收口。
+    #[test]
+    fn plan_requires_sequential_completion_and_evidence() {
+        let mut state = TaskState::new("task-plan", "清单", 5);
+        state.start_plan(vec![step("第一步"), step("第二步")]);
+        assert!(state.plan_active());
+        assert_eq!(state.plan.as_ref().unwrap().current().unwrap().id, 1);
+
+        let err = state
+            .mark_step(
+                2,
+                StepStatus::Done,
+                vec!["report/REPORT-1.md".to_string()],
+                String::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("不能跳步"));
+
+        let err = state
+            .mark_step(1, StepStatus::Done, Vec::new(), String::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("证据"));
+
+        state
+            .mark_step(
+                1,
+                StepStatus::Done,
+                vec!["report/REPORT-1.md".to_string()],
+                "完成".to_string(),
+            )
+            .unwrap();
+        assert_eq!(state.plan.as_ref().unwrap().progress(), (1, 2));
+        assert!(state.plan_active(), "还有第二步，清单不能结束");
+
+        state
+            .mark_step(
+                2,
+                StepStatus::Done,
+                vec!["report/REVIEW-1.md".to_string()],
+                String::new(),
+            )
+            .unwrap();
+        assert!(!state.plan_active());
+        let plan = state.plan.unwrap();
+        assert_eq!(plan.status, PlanStatus::Completed);
+        assert!(plan.completed_at.is_some());
+    }
+
+    /// 替换清单只换未完成的部分：已完成的步骤原样保留、编号不倒退。
+    #[test]
+    fn plan_tail_replace_keeps_done_prefix() {
+        let mut state = TaskState::new("task-plan-tail", "清单", 5);
+        state.start_plan(vec![step("一"), step("二"), step("三")]);
+        state
+            .mark_step(
+                1,
+                StepStatus::Done,
+                vec!["report/REPORT-1.md".to_string()],
+                String::new(),
+            )
+            .unwrap();
+
+        state
+            .replace_plan_tail(vec![step("二改"), step("三改"), step("四")])
+            .unwrap();
+        let plan = state.plan.as_ref().unwrap();
+        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps[0].title, "一");
+        assert_eq!(plan.steps[0].status, StepStatus::Done);
+        assert_eq!(plan.steps[1].id, 2);
+        assert_eq!(plan.steps[1].title, "二改");
+        assert_eq!(plan.steps[1].status, StepStatus::Pending);
+        assert_eq!(plan.steps[3].id, 4);
+    }
+
+    /// 用户手动结束清单：状态落 Abandoned，之后不能再标记步骤。
+    #[test]
+    fn abandon_plan_stops_progress() {
+        let mut state = TaskState::new("task-plan-stop", "清单", 5);
+        state.start_plan(vec![step("一")]);
+        state.abandon_plan();
+        assert!(!state.plan_active());
+        assert_eq!(state.plan.as_ref().unwrap().status, PlanStatus::Abandoned);
+        assert!(
+            state
+                .mark_step(
+                    1,
+                    StepStatus::Done,
+                    vec!["report/REPORT-1.md".to_string()],
+                    String::new(),
+                )
+                .is_err()
+        );
+    }
+
+    /// 中断恢复：清单保留，但「进行中」的步骤退回「待做」，不能凭空算完成。
+    #[test]
+    fn interrupted_plan_step_returns_to_pending() {
+        let mut state = TaskState::new("task-plan-recover", "清单", 5);
+        state.start_plan(vec![step("一")]);
+        state.plan.as_mut().unwrap().steps[0].status = StepStatus::Doing;
+        state.status = StageStatus::DevRunning;
+        state.recover_from_interrupted_tmp();
+        assert!(state.plan_active());
+        assert_eq!(
+            state.plan.as_ref().unwrap().steps[0].status,
+            StepStatus::Pending
+        );
     }
 }
