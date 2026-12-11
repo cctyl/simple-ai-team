@@ -1642,7 +1642,7 @@ impl Runner {
             ],
         );
 
-        let mut result = match self.run_test(&format!("test-{round}"), rendered).await {
+        let result = match self.run_test(&format!("test-{round}"), rendered).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -1658,11 +1658,12 @@ impl Runner {
             self.reporter.warn(err);
         }
 
-        let mut verdict = protocol::verdict_from_file(&test_path)
-            .or_else(|| protocol::parse_check_verdict(&result.final_text));
+        // 测试结论只认落盘文件：口头 CHECK 不算数，文件缺失时先补发一次，
+        // 仍没有就停（实测里测试 agent 只在回复里写 CHECK、没写文件，曾被当成通过）。
+        let mut verdict = protocol::verdict_from_file(&test_path);
         if verdict.is_none() {
             self.reporter
-                .warn("测试报告没有 CHECK 结论，补发一次格式指令");
+                .warn("测试报告缺失或没有 CHECK 结论，补发一次格式指令");
             let remind = prompts::render_meta(
                 prompts::TEST_REMIND,
                 &[
@@ -1679,9 +1680,7 @@ impl Runner {
                     if let Some(err) = &re.error {
                         self.reporter.warn(err);
                     }
-                    result = re;
-                    verdict = protocol::verdict_from_file(&test_path)
-                        .or_else(|| protocol::parse_check_verdict(&result.final_text));
+                    verdict = protocol::verdict_from_file(&test_path);
                 }
                 Err(err) => {
                     self.state.end_job();
@@ -1691,10 +1690,19 @@ impl Runner {
             }
         }
 
+        if !test_path.is_file() {
+            self.state.end_job();
+            self.stop(format!(
+                "测试没有写出报告文件 {}（口头结论不算证据）",
+                self.ws.test_relative(round)
+            ))?;
+            return Ok(false);
+        }
+
         let Some(verdict) = verdict else {
             self.state.end_job();
             self.stop(format!(
-                "测试没有给出 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
+                "测试报告没有 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
                 self.ws.test_relative(round)
             ))?;
             return Ok(false);
