@@ -193,6 +193,7 @@ mod tests {
                 ("REVIEW_FILE", "RF"),
                 ("REPORT_FILE", "R"),
                 ("PREV_REPORT_FILE", "PR"),
+                ("HARD_RULES", "禁止自建工具链"),
                 ("BACKGROUND_RULE", "B"),
             ],
         );
@@ -211,6 +212,7 @@ mod tests {
                 ("DOCS_DIR", "D"),
                 ("ASSIGN_FILE", "AF"),
                 ("REPORT_FILE", "R"),
+                ("HARD_RULES", "禁止自建工具链"),
                 ("BACKGROUND_RULE", "B"),
             ],
         );
@@ -314,6 +316,15 @@ mod tests {
         assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
     }
 
+    /// 开发提示词直接注入任务书「硬约束」，不再只丢一条任务书路径。
+    #[test]
+    fn dev_prompts_inject_hard_rules() {
+        assert!(DEV_IMPLEMENT.contains("{{HARD_RULES}}"));
+        assert!(DEV_FIX.contains("{{HARD_RULES}}"));
+        assert!(CONTROL_RULE.contains("硬约束"));
+        assert!(CONTROL_RULE.contains("new_session: true"));
+    }
+
     /// 测试阶段提示词：逐条执行、只写测试报告、结论行固定。
     #[test]
     fn test_stage_prompt_executes_each_case() {
@@ -372,6 +383,7 @@ mod tests {
             ("EXISTING_RULE", "X"),
             ("BACKGROUND_RULE", "B"),
             ("REPORT_FILE", "report/REPORT-1.md"),
+            ("HARD_RULES", "禁止自建工具链"),
             ("PREV_REPORT_FILE", "report/REPORT-1.md"),
             ("FIRST_REPORT_FILE", "report/REPORT-1.md"),
             ("BASE", "http://base"),

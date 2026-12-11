@@ -1392,6 +1392,11 @@ impl Runner {
         self.reporter.stage("阶段 2/3：开发实现");
 
         let background = background_rule(&self.exec_base(), &self.state.control_token);
+        // 关键约束直接进提示词：开发实测不会认真读任务书，硬约束藏在 ASSIGN 里等于没写。
+        let hard_rules = self
+            .ws
+            .assign_hard_rules()
+            .unwrap_or_else(|| "（任务书未写硬约束）".to_string());
         // 每次拉起开发都新开一份编号报告：开发不写，本轮就没有完成证据。
         let report_round = self.ws.next_dev_report_round();
         let report_file = self.ws.dev_report_display(report_round);
@@ -1403,6 +1408,7 @@ impl Runner {
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REPORT_FILE", &report_file),
+                ("HARD_RULES", &hard_rules),
                 ("BACKGROUND_RULE", &background),
             ],
         );
@@ -1445,6 +1451,8 @@ impl Runner {
         if result.cancelled {
             // PM 通过 /control/stop 停开发时，来源随取消通道送到这里，
             // 写成「PM 通过控制接口停止了开发」而不是「用户停止了开发」。
+            // 同时弃用这个开发会话：续跑会把上次失败的过程带回上下文。
+            self.state.start_new_dev_session();
             self.manual_stop("开发", "", result.cancelled_by.as_deref())?;
             return Ok(false);
         }
@@ -1651,6 +1659,7 @@ impl Runner {
             }
         };
         if result.cancelled {
+            self.state.set_test_session(None);
             self.manual_stop("测试执行", "", result.cancelled_by.as_deref())?;
             return Ok(false);
         }
@@ -2233,6 +2242,10 @@ impl Runner {
             self.ws.dev_report_with_run_guide()
         };
         let prev_report = self.ws.relative_display(&prev_report.display().to_string());
+        let hard_rules = self
+            .ws
+            .assign_hard_rules()
+            .unwrap_or_else(|| "（任务书未写硬约束）".to_string());
         let mut rendered = prompts::render_meta(
             prompts::DEV_FIX,
             &[
@@ -2243,6 +2256,7 @@ impl Runner {
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
                 ("DEV_INSTRUCTION", &dev_instruction),
+                ("HARD_RULES", &hard_rules),
                 ("REPORT_FILE", &report_file),
                 ("PREV_REPORT_FILE", &prev_report),
                 ("BACKGROUND_RULE", &background),
@@ -2271,6 +2285,7 @@ impl Runner {
             self.state.set_dev_session(Some(id.clone()));
         }
         if fix_result.cancelled {
+            self.state.start_new_dev_session();
             self.manual_stop("开发修复", "", fix_result.cancelled_by.as_deref())?;
             return Ok(false);
         }

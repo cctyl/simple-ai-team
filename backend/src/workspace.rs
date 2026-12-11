@@ -1746,6 +1746,38 @@ impl TaskWorkspace {
         report
     }
 
+    /// 任务书里的「## 硬约束」小节原文；没有就返回 None。
+    ///
+    /// 这一段会被原文注入开发提示词（不靠开发自己去读任务书），
+    /// 所以 PM 必须写成可执行的禁令，而不是背景说明。
+    pub fn assign_hard_rules(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.assign_path()).ok()?;
+        let mut out = String::new();
+        let mut in_section = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## ") {
+                if in_section {
+                    break;
+                }
+                if trimmed
+                    .trim_start_matches('#')
+                    .trim()
+                    .starts_with("硬约束")
+                {
+                    in_section = true;
+                }
+                continue;
+            }
+            if in_section {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        let out = out.trim().to_string();
+        (!out.is_empty()).then_some(out)
+    }
+
     /// 复杂任务的测试用例文件（会话目录里，不是用户项目）。
     pub fn tests_path(&self) -> PathBuf {
         self.docs_dir().join("TESTS.md")
@@ -3313,6 +3345,32 @@ mod tests {
         assert!(ws.read_task_asset("../state.json", 1024).is_err());
 
         assert!(ws.save_pasted_image(b"not an image").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 任务书「硬约束」小节：只取到下一个二级标题，空节返回 None。
+    #[test]
+    fn assign_hard_rules_extracts_only_that_section() {
+        let base = std::env::temp_dir().join(format!("ai-team-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(ws.assign_dir()).unwrap();
+        assert!(ws.assign_hard_rules().is_none());
+        std::fs::write(
+            ws.assign_path(),
+            "# 任务书\n\n## 目标\n做事\n\n## 硬约束\n- 禁止自建工具链\n- 只改 fbs\n\n## 验收\n- AC-1\n",
+        )
+        .unwrap();
+        let rules = ws.assign_hard_rules().expect("应提取硬约束");
+        assert!(rules.contains("禁止自建工具链"));
+        assert!(rules.contains("只改 fbs"));
+        assert!(!rules.contains("AC-1"), "不能把后面的验收一起吞进来");
         let _ = std::fs::remove_dir_all(&base);
     }
 
