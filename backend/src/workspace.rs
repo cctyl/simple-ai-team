@@ -1760,11 +1760,7 @@ impl TaskWorkspace {
                 if in_section {
                     break;
                 }
-                if trimmed
-                    .trim_start_matches('#')
-                    .trim()
-                    .starts_with("硬约束")
-                {
+                if trimmed.trim_start_matches('#').trim().starts_with("硬约束") {
                     in_section = true;
                 }
                 continue;
