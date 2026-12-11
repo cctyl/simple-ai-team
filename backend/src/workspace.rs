@@ -1747,15 +1747,6 @@ impl TaskWorkspace {
         self.docs_dir().join("TESTS.md")
     }
 
-    pub fn tests_relative(&self) -> String {
-        format!("{}/TESTS.md", self.docs_relative())
-    }
-
-    /// 测试报告相对会话目录的路径（交付摘要 / 提示词用）。
-    pub fn test_relative_display(&self, round: u32) -> String {
-        format!("{}/TEST-{round}.md", self.report_relative())
-    }
-
     /// 解析 TESTS.md：从一条 `- TC-n：…` 到下一个 TC 之间的正文都算这条用例。
     pub fn parse_test_cases(&self) -> Vec<TestCaseItem> {
         let Ok(text) = std::fs::read_to_string(self.tests_path()) else {
@@ -3344,7 +3335,8 @@ mod tests {
     }
 
     /// 测试用例：不存在的会话不校验；存在时要求每条 && 每个 AC 都有覆盖；
-    /// 检查报告必须逐条落表。    #[test]
+    /// 检查报告必须逐条落表。
+    #[test]
     fn test_cases_require_ac_coverage_and_review_table() {
         let base = std::env::temp_dir().join(format!("ai-team-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

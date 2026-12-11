@@ -1715,11 +1715,15 @@ impl Runner {
             let Some((round, verdict)) = self.review_round().await? else {
                 return Ok(());
             };
+            // 只有「检查 PASS 后测试没通过」才走测试失败的规划语义；
+            // 检查本身 FAIL 时仍按原规则要求 PM 保留 CHECK: FAIL。
+            let mut test_failed = false;
 
             if verdict == CheckVerdict::Pass {
                 // 检查通过后再进独立测试阶段：测试只出证据，不通过仍由 PM 裁决。
                 if !self.testing_round(round).await? {
                     // 测试没通过：不交付，落到下面的打回流程，由 PM 决定改代码还是改用例。
+                    test_failed = true;
                 } else {
                     // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
                     self.sync_flags_from_disk();
@@ -1757,10 +1761,7 @@ impl Runner {
             }
 
             // 先让 PM 想清楚下一轮怎么走；它说打回才启动开发，说结束就停。
-            if !self
-                .replan_round(round, verdict != CheckVerdict::Pass)
-                .await?
-            {
+            if !self.replan_round(round, test_failed).await? {
                 return Ok(());
             }
             if !self.fix_round(round, self.state.reject_count).await? {
