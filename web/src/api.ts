@@ -333,6 +333,8 @@ export interface AppConfig {
   settingsDb: string
   pm: AgentSettings
   dev: AgentSettings
+  /** 独立测试角色：不单独配时跟随开发。 */
+  test: AgentSettings
 }
 
 export interface ModelInfo {
@@ -514,7 +516,7 @@ export const api = {
    */
   health: () => request<{ ok: boolean; instance?: number }>('/health'),
   getConfig: () => request<AppConfig>('/config'),
-  saveConfig: (config: { pm: AgentSettings; dev: AgentSettings }) =>
+  saveConfig: (config: { pm: AgentSettings; dev: AgentSettings; test?: AgentSettings }) =>
     request<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(config) }),
   listModels: (cli: CliKind, refresh = false) =>
     request<ModelInfo[]>(`/models?cli=${cli}${refresh ? '&refresh=true' : ''}`),

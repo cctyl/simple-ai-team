@@ -107,7 +107,7 @@ npm run dev        # 8788，/api 代理到 8787
 
 ### 独立测试阶段（Testing）
 
-检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，复用开发 CLI/模型、独立会话）执行 `test_exec.md`，写 `report/TEST-<n>.md`；`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。没有 `TESTS.md` 的简单任务跳过该阶段。
+检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，独立会话 `{task}-test`，CLI/模型默认跟随开发、设置面板可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。没有 `TESTS.md` 的简单任务跳过该阶段。
 
 ### 长跑进程（`/exec`）
 

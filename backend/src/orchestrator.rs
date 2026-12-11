@@ -34,6 +34,7 @@ pub fn session_agent_cfg(
     let base = match role {
         Role::Pm => &loaded.config.pm,
         Role::Dev => &loaded.config.dev,
+        Role::Test => &loaded.config.test,
     };
     let mut cfg = base.clone();
     let fallback = role.default_cli();
@@ -379,6 +380,7 @@ impl Runner {
         let (bound, model) = match role {
             Role::Pm => (self.state.pm_cli, self.state.pm_model.as_ref()),
             Role::Dev => (self.state.dev_cli, self.state.dev_model.as_ref()),
+            Role::Test => (self.state.test_cli, None),
         };
         session_agent_cfg(&self.cfg, bound, model, role)
     }
@@ -389,6 +391,10 @@ impl Runner {
 
     fn dev_cli(&self) -> CliKind {
         self.agent_cfg(Role::Dev).cli_kind(CliKind::Codebuddy)
+    }
+
+    fn test_cli(&self) -> CliKind {
+        self.agent_cfg(Role::Test).cli_kind(CliKind::Codebuddy)
     }
 
     fn pm_plan(&self, cli: CliKind) -> Result<AgentCommandPlan> {
@@ -500,8 +506,13 @@ impl Runner {
     /// 测试角色复用开发 CLI 与模型，但用独立会话（`{task}-test`），
     /// 避免测试提示词污染开发上下文；以后要单独配测试模型，从这里换成 `Role::Test` 即可。
     fn test_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
-        let cli = self.dev_cli();
-        let cfg = self.agent_cfg(Role::Dev);
+        let cfg = self.agent_cfg(Role::Test);
+        let cli = self.test_cli();
+        if self.state.test_cli.is_none() {
+            // 首次进测试阶段时把 CLI 绑定下来：之后改设置不影响已在跑的会话。
+            self.state.test_cli = Some(cli);
+            self.save()?;
+        }
         match cli {
             CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
             CliKind::Opencode => agent::opencode::plan(&cfg, &session),
@@ -534,7 +545,7 @@ impl Runner {
         stage: &str,
         rendered: prompts::RenderedPrompt,
     ) -> Result<AgentRunResult> {
-        let cli = self.dev_cli();
+        let cli = self.test_cli();
         let plan = self.test_plan(Session::New)?;
         let invocation = AgentInvocation {
             kind: AgentKind::Test,

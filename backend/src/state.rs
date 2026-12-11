@@ -387,6 +387,9 @@ pub struct TaskState {
     pub pm_cli: Option<CliKind>,
     #[serde(default)]
     pub dev_cli: Option<CliKind>,
+    /// 测试角色绑定的 CLI（首次进测试阶段时写死，和 PM/开发各自独立）。
+    #[serde(default)]
+    pub test_cli: Option<CliKind>,
     /// 会话级模型覆盖：`None` = 跟随设置面板的默认模型；`Some("")` = 显式用 CLI 默认模型。
     #[serde(default)]
     pub pm_model: Option<String>,
@@ -447,6 +450,7 @@ impl TaskState {
             pm_full_replay: false,
             pm_cli: None,
             dev_cli: None,
+            test_cli: None,
             pm_model: None,
             dev_model: None,
             reject_count: 0,
@@ -502,6 +506,7 @@ impl TaskState {
         self.dev_cli = Some(cli);
         self.dev_session_id = None;
         self.test_session_id = None;
+        self.test_cli = None;
         self.dev_model = None;
         self.updated_at = timestamp();
     }

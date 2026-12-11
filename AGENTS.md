@@ -75,12 +75,12 @@ PM 在任务需要多步时调 `POST /control/steps` 提交 3–10 步，清单�
 
 ### 独立测试阶段（Testing）
 
-检查 PASS 后，如果会话里有 `TESTS.md`，框架拉起**独立测试角色**（`AgentKind::Test`，复用开发 CLI 但用独立会话 `{task}-test`，cwd 是用户项目）执行 `test_exec.md`：逐条跑 TC，写 `report/TEST-<n>.md`（表 + `CHECK: PASS/FAIL`），**只写这一份文件**，不改源码/文档/用例。`Testing` 是独立状态，actor 显示「测试」，失败不会跳过。
+检查 PASS 后，如果会话里有 `TESTS.md`，框架拉起**独立测试角色**（`AgentKind::Test`，独立会话 `{task}-test`，cwd 是用户项目，CLI/模型默认跟随开发、可在设置面板单独配）执行 `test_exec.md`：逐条跑 TC，写 `report/TEST-<n>.md`（表 + `CHECK: PASS/FAIL`），**只写这一份文件**，不改源码/文档/用例。`Testing` 是独立状态，actor 显示「测试」，失败不会跳过。
 
 - 测试 PASS → 交付；没有 `TESTS.md` 的任务直接跳过 Testing（简单任务不多花一轮）。
 - 测试 FAIL → 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` 并追加 `pm_test_fail_note.md`），PM 三选一：改代码 / 改用例（在「决策依据」留痕）/ 接受风险；检查报告的 `CHECK: PASS` 不许改。
 - 测试报告缺文件或缺结论只补发一次 `test_remind.md`，仍缺即停止。
-- 测试角色暂与开发共用 CLI/模型（`orchestrator.rs::test_plan`）；要单独配测试模型，从这里换成 `Role::Test` 即可。
+- 测试角色是独立配置项（`Role::Test`，设置面板「测试」一栏）；没单独配时跟随开发。会话首次进测试阶段时把 CLI 绑定进 `state.testCl`，之后改设置不影响已跑会话。
 
 ### 提示词、子进程与「文件即事实」
 

@@ -178,6 +178,8 @@ impl AgentConfig {
 pub enum Role {
     Pm,
     Dev,
+    /// 独立测试角色（检查通过后按用例执行验收）。
+    Test,
 }
 
 impl Role {
@@ -186,6 +188,7 @@ impl Role {
         match self {
             Role::Pm => "pm",
             Role::Dev => "dev",
+            Role::Test => "test",
         }
     }
 
@@ -193,6 +196,7 @@ impl Role {
         match self {
             Role::Pm => "PM",
             Role::Dev => "开发",
+            Role::Test => "测试",
         }
     }
 
@@ -201,6 +205,7 @@ impl Role {
         match self {
             Role::Pm => CliKind::Pi,
             Role::Dev => CliKind::Codebuddy,
+            Role::Test => CliKind::Codebuddy,
         }
     }
 
@@ -208,6 +213,7 @@ impl Role {
         match value.trim().to_ascii_lowercase().as_str() {
             "pm" => Some(Role::Pm),
             "dev" => Some(Role::Dev),
+            "test" => Some(Role::Test),
             _ => None,
         }
     }
@@ -233,6 +239,10 @@ pub struct Config {
     #[serde(default = "default_dev_agent")]
     pub dev: AgentConfig,
 
+    /// 独立测试角色：不配时跟随开发的 CLI/模型（`test_plan` 里按此回退）。
+    #[serde(default = "default_test_agent")]
+    pub test: AgentConfig,
+
     #[serde(default = "default_max_reject")]
     pub max_reject_count: u32,
 
@@ -250,6 +260,7 @@ impl Default for Config {
             workspace_root: default_workspace_root(),
             pm: default_pm_agent(),
             dev: default_dev_agent(),
+            test: default_test_agent(),
             max_reject_count: default_max_reject(),
             artifact_retry: default_artifact_retry(),
             settings_db: None,
@@ -262,6 +273,7 @@ impl Config {
         match role {
             Role::Pm => &mut self.pm,
             Role::Dev => &mut self.dev,
+            Role::Test => &mut self.test,
         }
     }
 }
@@ -288,6 +300,15 @@ fn default_pm_agent() -> AgentConfig {
 }
 
 fn default_dev_agent() -> AgentConfig {
+    AgentConfig {
+        cli: None,
+        command: Some(CommandSpec::Single("codebuddy".to_string())),
+        model: Some(DEFAULT_DEV_MODEL.to_string()),
+        extra_args: Vec::new(),
+    }
+}
+
+fn default_test_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
         command: Some(CommandSpec::Single("codebuddy".to_string())),
@@ -425,6 +446,15 @@ pub fn normalize(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_role_round_trips() {
+        assert_eq!(Role::parse(" Test "), Some(Role::Test));
+        assert_eq!(Role::Test.as_str(), "test");
+        assert_eq!(Role::Test.label(), "测试");
+        let cfg = Config::default();
+        assert!(cfg.test.model.is_some(), "测试角色要有默认模型");
+    }
 
     #[test]
     fn cli_kind_from_program_handles_common_names() {

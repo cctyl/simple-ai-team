@@ -49,6 +49,8 @@ impl SkillAssignment {
         match role {
             Role::Pm => self.pm_enabled,
             Role::Dev => self.dev_enabled,
+            // 测试只按用例执行，不注入技能（避免它改代码或另起一套流程）。
+            Role::Test => false,
         }
     }
 }

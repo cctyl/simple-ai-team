@@ -4237,12 +4237,17 @@ struct ConfigDto {
     settings_db: String,
     pm: AgentSettingsDto,
     dev: AgentSettingsDto,
+    /// 独立测试角色；没有单独配置时跟随开发。
+    test: AgentSettingsDto,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConfigUpdate {
     pm: AgentSettingsDto,
     dev: AgentSettingsDto,
+    /// 旧客户端没有这一项时保持测试角色原配置不变。
+    #[serde(default)]
+    test: Option<AgentSettingsDto>,
 }
 
 fn agent_settings_dto(cfg: &crate::config::AgentConfig, role: Role) -> AgentSettingsDto {
@@ -4263,6 +4268,7 @@ fn config_dto(loaded: &LoadedConfig) -> ConfigDto {
         settings_db: loaded.store.path().display().to_string(),
         pm: agent_settings_dto(&loaded.config.pm, Role::Pm),
         dev: agent_settings_dto(&loaded.config.dev, Role::Dev),
+        test: agent_settings_dto(&loaded.config.test, Role::Test),
     }
 }
 
@@ -4323,16 +4329,28 @@ async fn put_config(
 
     let mut pm = loaded.config.pm.clone();
     let mut dev = loaded.config.dev.clone();
+    let mut test = loaded.config.test.clone();
     let pm_settings =
         apply_agent_settings(&mut pm, Role::Pm, &req.pm).map_err(ApiError::bad_request)?;
     let dev_settings =
         apply_agent_settings(&mut dev, Role::Dev, &req.dev).map_err(ApiError::bad_request)?;
+    let test_settings = match &req.test {
+        Some(dto) => {
+            Some(apply_agent_settings(&mut test, Role::Test, dto).map_err(ApiError::bad_request)?)
+        }
+        None => None,
+    };
 
+    let mut items = vec![(Role::Pm, pm_settings), (Role::Dev, dev_settings)];
+    if let Some(settings) = test_settings {
+        items.push((Role::Test, settings));
+    }
     loaded
-        .save_settings(&[(Role::Pm, pm_settings), (Role::Dev, dev_settings)])
+        .save_settings(&items)
         .map_err(|err| ApiError::internal(format!("写入设置库失败：{err:#}")))?;
     loaded.config.pm = pm;
     loaded.config.dev = dev;
+    loaded.config.test = test;
 
     app.store_cfg(loaded);
     Ok(Json(config_dto(&app.cfg())))
