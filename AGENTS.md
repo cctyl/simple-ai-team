@@ -59,7 +59,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 没有轮询式 scheduler loop，系统完全由 HTTP 驱动。`server.rs` 是唯一的常驻进程（`AppState` 持有任务锁、聊天锁、`jobs`/`chats` 两套独立的 watch 取消通道、PM 串行门、幂等键、意图表）。`POST /chat` 立即返回 202，后台拉起短命的 PM 进程；PM 在提示词指引下用 `curl` 调用 `/api/tasks/{id}/control/*`（头 `X-AiTeam-Token`，令牌在会话目录 `control.token`），`register_intent()` 只把意图存进 `AppState.intents` 就返回 202；**等 PM 进程退出后**，后台任务 `take_intent()` 再 `tokio::spawn` 长任务交给 `orchestrator::Runner`。因此 `/dev`、`/plan`、`/prototype` 的 202 只代表「已受理/排队」，真正执行在本轮聊天结束之后；`CONTROL_RULE` 硬性禁止 PM 把 202 说成「已完成」。聊天回复经 SSE 的 `chat` 事件与前端轮询收取，刷新页面不中断。
 
-`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Delivered`，检查 FAIL 先让 PM 规划下一轮，再 `DevFixing → Reviewing`；任意失败，或普通模式下打回超 `maxRejectCount`（默认 5；目标模式不设上限），停止并回到讨论态。转移写 history 与 `updated_at`；`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → 删旧 → rename 的原子写，且落盘前把「只有外部会改」的字段（模型、CLI、目标、执行清单）以磁盘为准。若 `state.json` 缺失但 `.json.tmp` 完整，加载时按中断恢复：回讨论态、清 job，并把仍 active 的目标结束。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态。唯一真正的循环是 `review_loop()`（PASS 交付、FAIL 先让 PM 规划再打回修复）。启动时 `stop_interrupted_tasks` 把残留 busy 任务转回讨论态，并结束仍在进行中的目标。
+`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Testing → Delivered`，检查 FAIL 先让 PM 规划下一轮，再 `DevFixing → Reviewing`；任意失败，或普通模式下打回超 `maxRejectCount`（默认 5；目标模式不设上限），停止并回到讨论态。转移写 history 与 `updated_at`；`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → 删旧 → rename 的原子写，且落盘前把「只有外部会改」的字段（模型、CLI、目标、执行清单）以磁盘为准。若 `state.json` 缺失但 `.json.tmp` 完整，加载时按中断恢复：回讨论态、清 job，并把仍 active 的目标结束。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态。唯一真正的循环是 `review_loop()`（PASS 交付、FAIL 先让 PM 规划再打回修复）。启动时 `stop_interrupted_tasks` 把残留 busy 任务转回讨论态，并结束仍在进行中的目标。
 
 ### 目标模式
 
@@ -73,11 +73,20 @@ PM 在任务需要多步时调 `POST /control/steps` 提交 3–10 步，清单�
 
 复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。**框架硬校验**（`workspace.rs::validate_tests` / `review_tests_check`）：文档阶段 `TESTS.md` 不合格按 `artifactRetry` 重试；检查阶段报告缺「测试用例执行」表或漏判某条 TC，会补发 `pm_review_tests_remind.md`，仍缺则停止任务。覆盖校验只在有 `ACCEPTANCE.md` 时做（任务书的 AC 没有统一格式）。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。
 
+### 独立测试阶段（Testing）
+
+检查 PASS 后，如果会话里有 `TESTS.md`，框架拉起**独立测试角色**（`AgentKind::Test`，复用开发 CLI 但用独立会话 `{task}-test`，cwd 是用户项目）执行 `test_exec.md`：逐条跑 TC，写 `report/TEST-<n>.md`（表 + `CHECK: PASS/FAIL`），**只写这一份文件**，不改源码/文档/用例。`Testing` 是独立状态，actor 显示「测试」，失败不会跳过。
+
+- 测试 PASS → 交付；没有 `TESTS.md` 的任务直接跳过 Testing（简单任务不多花一轮）。
+- 测试 FAIL → 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` 并追加 `pm_test_fail_note.md`），PM 三选一：改代码 / 改用例（在「决策依据」留痕）/ 接受风险；检查报告的 `CHECK: PASS` 不许改。
+- 测试报告缺文件或缺结论只补发一次 `test_remind.md`，仍缺即停止。
+- 测试角色暂与开发共用 CLI/模型（`orchestrator.rs::test_plan`）；要单独配测试模型，从这里换成 `Role::Test` 即可。
+
 ### 提示词、子进程与「文件即事实」
 
 **提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。
 
-`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 33 个模板（13 个主模板 + 20 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
+`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 36 个模板（14 个主模板 + 22 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
 
 `agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；没有任何超时（卡住只能用户手动停或 PM 调接口停）、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 

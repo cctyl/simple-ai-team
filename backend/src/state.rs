@@ -26,6 +26,8 @@ pub enum StageStatus {
     DevRunning,
     /// PM 正在检查
     Reviewing,
+    /// 测试正在按用例执行验收
+    Testing,
     /// 开发正在按检查报告修复
     DevFixing,
     /// 检查通过，已交付
@@ -41,6 +43,7 @@ impl StageStatus {
             StageStatus::ContextGenerating => "说明书生成中",
             StageStatus::DevRunning => "开发中",
             StageStatus::Reviewing => "检查中",
+            StageStatus::Testing => "测试中",
             StageStatus::DevFixing => "打回修复中",
             StageStatus::Delivered => "已交付",
         }
@@ -55,6 +58,7 @@ impl StageStatus {
                 | StageStatus::ContextGenerating
                 | StageStatus::DevRunning
                 | StageStatus::Reviewing
+                | StageStatus::Testing
                 | StageStatus::DevFixing
         )
     }
@@ -76,6 +80,7 @@ impl StageStatus {
             | StageStatus::Prototyping
             | StageStatus::ContextGenerating
             | StageStatus::Reviewing => "PM",
+            StageStatus::Testing => "测试",
             StageStatus::DevRunning | StageStatus::DevFixing => "开发",
             StageStatus::Delivered => "无",
         }
@@ -98,6 +103,7 @@ impl<'de> Deserialize<'de> for StageStatus {
             "contextGenerating" => StageStatus::ContextGenerating,
             "devRunning" => StageStatus::DevRunning,
             "reviewing" => StageStatus::Reviewing,
+            "testing" => StageStatus::Testing,
             "devFixing" => StageStatus::DevFixing,
             "delivered" => StageStatus::Delivered,
             // 旧状态：文档确认/待验收/补丁/运维都已合并
@@ -311,6 +317,12 @@ pub struct Artifacts {
     pub design_tokens: Option<String>,
     #[serde(default)]
     pub dev_report: Option<String>,
+    /// 复杂任务的测试用例文件（`docs/TESTS.md`）绝对路径。
+    #[serde(default)]
+    pub tests_doc: Option<String>,
+    /// 测试报告（`report/TEST-<n>.md`）绝对路径，按轮次累计。
+    #[serde(default)]
+    pub test_reports: Vec<String>,
     #[serde(default)]
     pub reviews: Vec<String>,
     #[serde(default)]
@@ -358,6 +370,9 @@ pub struct TaskState {
     /// 重新生成同一个 ID、resume 回旧对话。旧 state.json 没有这个字段，默认 0。
     #[serde(default)]
     pub dev_session_seq: u32,
+    /// 测试角色的独立会话 ID（与开发分开，避免测试提示词污染开发上下文）。
+    #[serde(default)]
+    pub test_session_id: Option<String>,
     /// 换 PM agent 后的一次性标记：下一轮聊天把全部文字消息（而不是最近 24 条）
     /// 塞进 HISTORY，让新 agent 接上完整来龙去脉；发完那一轮就清除。
     /// 旧 state.json 没有这个字段，默认 false。
@@ -428,6 +443,7 @@ impl TaskState {
             pm_session_id,
             dev_session_id: None,
             dev_session_seq: 0,
+            test_session_id: None,
             pm_full_replay: false,
             pm_cli: None,
             dev_cli: None,
@@ -485,6 +501,7 @@ impl TaskState {
     pub fn reset_dev_session(&mut self, cli: CliKind) {
         self.dev_cli = Some(cli);
         self.dev_session_id = None;
+        self.test_session_id = None;
         self.dev_model = None;
         self.updated_at = timestamp();
     }
@@ -733,6 +750,7 @@ impl TaskState {
     /// 用新代数生成一个从未用过的 ID，保证不会 resume 回旧对话。
     pub fn start_new_dev_session(&mut self) {
         self.dev_session_id = None;
+        self.test_session_id = None;
         self.dev_session_seq = self.dev_session_seq.saturating_add(1);
         self.updated_at = timestamp();
     }
@@ -744,6 +762,16 @@ impl TaskState {
         } else {
             format!("{}-dev-{}", self.task_id, self.dev_session_seq)
         }
+    }
+
+    pub fn set_test_session(&mut self, session_id: Option<String>) {
+        self.test_session_id = session_id;
+        self.updated_at = timestamp();
+    }
+
+    /// 测试角色的确定性会话 ID：`{task_id}-test`，与 PM/开发都不同。
+    pub fn fallback_test_session_id(&self) -> String {
+        format!("{}-test", self.task_id)
     }
 
     /// PM 会话是否已真实建立。
@@ -1083,6 +1111,18 @@ mod tests {
                 stage.label()
             );
         }
+    }
+
+    /// 测试阶段：忙碌、由测试角色负责，且旧 state.json 的 "testing" 能解析回来。
+    #[test]
+    fn testing_stage_is_busy_and_owned_by_test_role() {
+        let stage = StageStatus::Testing;
+        assert!(stage.is_busy());
+        assert_eq!(stage.label(), "测试中");
+        assert_eq!(stage.actor(), "测试");
+        assert!(!stage.resume_by_chat());
+        let parsed: StageStatus = serde_json::from_str("\"testing\"").unwrap();
+        assert!(matches!(parsed, StageStatus::Testing));
     }
 
     /// 旧 state.json 的 paused 状态归一化为讨论态：停止即回空闲，文件都在磁盘上。

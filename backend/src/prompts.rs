@@ -14,6 +14,10 @@ pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md"
 pub const PM_REVIEW_TESTS_REMIND: &str = include_str!("../prompts/pm_review_tests_remind.md");
 /// TESTS.md 校验不合格时注入检查提示词：本轮按 AC 自查并记录「用例需修订」。
 pub const PM_TESTS_INVALID: &str = include_str!("../prompts/pm_tests_invalid.md");
+/// 测试报告缺失/缺结论时要求测试补写（只发一次）。
+pub const TEST_REMIND: &str = include_str!("../prompts/test_remind.md");
+/// 测试未通过时的规划补充说明：检查已 PASS，只针对测试失败做决定。
+pub const PM_TEST_FAIL_NOTE: &str = include_str!("../prompts/pm_test_fail_note.md");
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 /// 目标模式：长任务结束后追问 PM「目标达成了吗」，它据此决定派活还是宣告达成。
 pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
@@ -23,6 +27,8 @@ pub const PM_PLAN_CHECK: &str = include_str!("../prompts/pm_plan_check.md");
 pub const PLAN_BLOCK: &str = include_str!("../prompts/plan_block.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
+/// 独立测试阶段：按 `TESTS.md` 逐条执行并写 `report/TEST-<n>.md`。
+pub const TEST_EXEC: &str = include_str!("../prompts/test_exec.md");
 
 /// 片段模板：由 orchestrator 按运行时状态选择或追加。正文同样只存在于 md，
 /// 代码只负责判断「发不发、发哪份」并填占位符；索引见 backend/prompts/index.md。
@@ -151,6 +157,7 @@ mod tests {
                 ("WORK_DIR", "W"),
                 ("DOCS_DIR", "D"),
                 ("TESTS_FILE", "D/TESTS.md"),
+                ("TEST_FILE", "R/TEST-1.md"),
                 ("ASSIGN_FILE", "AF"),
                 ("REVIEW_FILE", "RF"),
                 ("REPORT_FILE", "RP"),
@@ -307,6 +314,16 @@ mod tests {
         assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
     }
 
+    /// 测试阶段提示词：逐条执行、只写测试报告、结论行固定。
+    #[test]
+    fn test_stage_prompt_executes_each_case() {
+        assert!(TEST_EXEC.contains("逐条"));
+        assert!(TEST_EXEC.contains("{{TESTS_FILE}}"));
+        assert!(TEST_EXEC.contains("CHECK: {{VERDICT}}"));
+        assert!(TEST_REMIND.contains("{{TEST_FILE}}"));
+        assert!(PM_TEST_FAIL_NOTE.contains("不要改它"));
+    }
+
     /// 测试用例硬校验用的两个补写/注入模板必须存在且占位符正确。
     #[test]
     fn tests_enforcement_prompts_are_present() {
@@ -365,6 +382,8 @@ mod tests {
             ("PATH", "p.png"),
             ("MISSING", "TC-2"),
             ("REASONS", "TESTS.md 不合格"),
+            ("TEST_FILE", "T/TEST-1.md"),
+            ("TEST_NO", "1"),
             ("IMAGE_ENTRIES", "1. p.png\n"),
             (
                 "SKILL_LIST",
@@ -392,6 +411,9 @@ mod tests {
             PM_REVIEW_REMIND,
             PM_REVIEW_TESTS_REMIND,
             PM_TESTS_INVALID,
+            TEST_EXEC,
+            TEST_REMIND,
+            PM_TEST_FAIL_NOTE,
             PM_DELIVER,
             PM_GOAL_CHECK,
             PM_PLAN_CHECK,

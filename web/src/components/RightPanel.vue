@@ -390,17 +390,18 @@ const artifacts = computed(() => {
     { label: 'REQUIREMENT.md', path: a?.requirementDoc ?? null, note: '需求说明' },
     { label: 'ACCEPTANCE.md', path: a?.acceptanceDoc ?? null, note: '验收标准' },
     { label: 'HANDOFF.md', path: a?.handoffDoc ?? null, note: '交接说明' },
+    { label: 'TESTS.md', path: a?.testsDoc ?? null, note: '测试用例' },
     { label: 'DELIVERY.md', path: a?.delivery ?? null, note: '交付摘要' },
   ]
 })
 
-/** 开发报告与复审报告混排的一项：同一轮里开发报告在前、复审报告在后。 */
+/** 开发报告、复审报告与测试报告混排的一项：同一轮里开发报告 → 复审 → 测试。 */
 type ReportItem = {
   key: string
   label: string
   path: string
   round: number
-  kind: 'report' | 'review'
+  kind: 'report' | 'review' | 'test'
 }
 
 function fileNameOf(path: string): string {
@@ -419,6 +420,18 @@ const reportItems = computed<ReportItem[]>(() => {
       path: entry.path,
       round: Number(matched[1]),
       kind: 'report',
+    })
+  }
+  // 测试报告也是每轮一份 TEST-<n>.md；和开发/复审报告一起按轮次排。
+  for (const entry of props.files) {
+    const matched = /^report\/TEST-(\d+)\.md$/.exec(entry.path)
+    if (!matched) continue
+    items.push({
+      key: entry.path,
+      label: fileNameOf(entry.path),
+      path: entry.path,
+      round: Number(matched[1]),
+      kind: 'test',
     })
   }
   // 旧会话只有单份 REPORT.md，不上产物列表，用台账里的路径兜底。
@@ -449,8 +462,9 @@ const reportItems = computed<ReportItem[]>(() => {
       kind: 'review',
     })
   })
-  // 编号大的在前；同一轮里开发报告（0）排在复审报告（1）前面。
-  return items.sort((a, b) => b.round - a.round || (a.kind === b.kind ? 0 : a.kind === 'report' ? -1 : 1))
+  // 编号大的在前；同一轮里开发报告 → 复审 → 测试。
+  const rank: Record<ReportItem['kind'], number> = { report: 0, review: 1, test: 2 }
+  return items.sort((a, b) => b.round - a.round || rank[a.kind] - rank[b.kind])
 })
 
 /** 默认只露最新的一份开发报告和一份复审报告，其余折叠。 */
@@ -461,10 +475,16 @@ const latestReportKey = computed(
 const latestReviewKey = computed(
   () => reportItems.value.find((item) => item.kind === 'review')?.key,
 )
+const latestTestKey = computed(
+  () => reportItems.value.find((item) => item.kind === 'test')?.key,
+)
 const visibleReports = computed(() => {
   if (showAllReports.value) return reportItems.value
   return reportItems.value.filter(
-    (item) => item.key === latestReportKey.value || item.key === latestReviewKey.value,
+    (item) =>
+      item.key === latestReportKey.value ||
+      item.key === latestReviewKey.value ||
+      item.key === latestTestKey.value,
   )
 })
 const foldedReportCount = computed(() => reportItems.value.length - visibleReports.value.length)

@@ -5,13 +5,25 @@ export type Status =
   | 'contextGenerating'
   | 'devRunning'
   | 'reviewing'
+  | 'testing'
   | 'devFixing'
   | 'delivered'
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
-  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'replan' | 'fix' | 'deliver' | 'goal' | 'plan-check'
-  agent: 'pm' | 'dev'
+  kind:
+    | 'docs'
+    | 'prototype'
+    | 'context'
+    | 'dev'
+    | 'review'
+    | 'replan'
+    | 'fix'
+    | 'deliver'
+    | 'goal'
+    | 'plan-check'
+    | 'test'
+  agent: 'pm' | 'dev' | 'test'
   label: string
   startedAt: string
   elapsedSec: number
@@ -32,6 +44,10 @@ export interface Artifacts {
   /** 设计令牌（docs/prototype/tokens.css）。 */
   designTokens?: string | null
   devReport?: string | null
+  /** 复杂任务的测试用例文件（会话目录 docs/TESTS.md）。 */
+  testsDoc?: string | null
+  /** 测试报告（report/TEST-<n>.md），按轮次累计。 */
+  testReports?: string[]
   reviews: string[]
   delivery?: string | null
 }

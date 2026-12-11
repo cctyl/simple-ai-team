@@ -497,6 +497,68 @@ impl Runner {
         agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await
     }
 
+    /// 测试角色复用开发 CLI 与模型，但用独立会话（`{task}-test`），
+    /// 避免测试提示词污染开发上下文；以后要单独配测试模型，从这里换成 `Role::Test` 即可。
+    fn test_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
+        let cli = self.dev_cli();
+        let cfg = self.agent_cfg(Role::Dev);
+        match cli {
+            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
+            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
+            CliKind::Pi => {
+                let id = match &session {
+                    Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
+                    _ => match self
+                        .state
+                        .test_session_id
+                        .clone()
+                        .filter(|id| !id.trim().is_empty())
+                    {
+                        Some(id) => id,
+                        None => {
+                            let id = self.state.fallback_test_session_id();
+                            self.state.set_test_session(Some(id.clone()));
+                            self.reporter.info(&format!("测试 pi 会话 ID：{id}"));
+                            id
+                        }
+                    },
+                };
+                agent::pi::plan(&cfg, &Session::Resume(&id))
+            }
+        }
+    }
+
+    async fn run_test(
+        &mut self,
+        stage: &str,
+        rendered: prompts::RenderedPrompt,
+    ) -> Result<AgentRunResult> {
+        let cli = self.dev_cli();
+        let plan = self.test_plan(Session::New)?;
+        let invocation = AgentInvocation {
+            kind: AgentKind::Test,
+            cli,
+            stage: stage.to_string(),
+            template: rendered.template,
+            vars: rendered.vars,
+            prompt: rendered.text,
+            // 测试要复跑真实命令、看截图，cwd 与开发一致（用户项目目录）。
+            cwd: self.ws.code_dir(),
+            log_dir: self.ws.logs_dir(),
+        };
+        let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
+        if matches!(cli, CliKind::Codebuddy | CliKind::Opencode) {
+            if let Some(id) = result.session_id.clone() {
+                if self.state.test_session_id.as_deref() != Some(id.as_str()) {
+                    self.state.set_test_session(Some(id.clone()));
+                    self.reporter.info(&format!("测试会话 ID 已记录：{id}"));
+                    self.save()?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
     // ---------------- 聊天 ----------------
 
     /// 与 PM 聊一轮：落盘用户消息、调用 PM、落盘回复，返回回复文本。
@@ -1010,6 +1072,10 @@ impl Runner {
                     Some(self.ws.acceptance_doc().display().to_string());
                 self.state.artifacts.handoff_doc =
                     Some(self.ws.handoff_doc().display().to_string());
+                if self.ws.tests_path().is_file() {
+                    self.state.artifacts.tests_doc =
+                        Some(self.ws.tests_path().display().to_string());
+                }
                 self.state.end_job();
                 self.save()?;
                 // 把 PM 的收尾说明（「三份文档已写入 docs/…」）连同三份附件
@@ -1517,6 +1583,132 @@ impl Runner {
     }
 
     /// 检查循环：每轮 PM 审查；不通过先由 PM 规划下一轮，再决定打回修复或结束。
+    /// 独立测试阶段：按 `TESTS.md` 逐条执行，写 `report/TEST-<n>.md`。
+    ///
+    /// 返回 true 表示测试通过（或没有用例，直接放行交付）；false 表示没通过或已停止。
+    async fn testing_round(&mut self, review_round: u32) -> Result<bool> {
+        if !self.ws.tests_path().is_file() {
+            self.reporter
+                .info("本轮没有测试用例（简单任务），跳过独立测试阶段");
+            return Ok(true);
+        }
+        let tests = self.ws.validate_tests();
+        if !tests.ok {
+            self.stop(format!(
+                "测试用例不合格，不能交给测试执行：{}",
+                tests.describe()
+            ))?;
+            return Ok(false);
+        }
+
+        let round = self.ws.next_test_round();
+        self.set_status(StageStatus::Testing, &format!("第 {round} 次测试"))?;
+        self.state.begin_job("test", "test");
+        self.state.artifacts.tests_doc = Some(self.ws.tests_path().display().to_string());
+        self.save()?;
+        self.reporter
+            .stage(&format!("阶段 4/4：测试执行（第 {round} 次）"));
+
+        std::fs::create_dir_all(self.ws.report_dir()).ok();
+        let test_path = self.ws.test_path(round);
+        let tests_file = self.ws.tests_display();
+        let review_file = self.ws.review_display(review_round);
+        let report_file = self.ws.latest_dev_report().display().to_string();
+        let test_file = display_forward(&test_path);
+        let rendered = prompts::render_meta(
+            prompts::TEST_EXEC,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
+                ("TESTS_FILE", &tests_file),
+                ("ASSIGN_FILE", &self.ws.assign_display()),
+                ("REVIEW_FILE", &review_file),
+                ("REPORT_FILE", &report_file),
+                ("TEST_FILE", &test_file),
+                ("TEST_NO", &round.to_string()),
+            ],
+        );
+
+        let mut result = match self.run_test(&format!("test-{round}"), rendered).await {
+            Ok(result) => result,
+            Err(err) => {
+                self.state.end_job();
+                self.stop(format!("测试进程启动失败，可点重试：{err:#}"))?;
+                return Ok(false);
+            }
+        };
+        if result.cancelled {
+            self.manual_stop("测试执行", "", result.cancelled_by.as_deref())?;
+            return Ok(false);
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+
+        let mut verdict = protocol::verdict_from_file(&test_path)
+            .or_else(|| protocol::parse_check_verdict(&result.final_text));
+        if verdict.is_none() {
+            self.reporter
+                .warn("测试报告没有 CHECK 结论，补发一次格式指令");
+            let remind = prompts::render_meta(
+                prompts::TEST_REMIND,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("TESTS_FILE", &tests_file),
+                    ("REVIEW_FILE", &review_file),
+                    ("TEST_FILE", &test_file),
+                    ("TEST_NO", &round.to_string()),
+                ],
+            );
+            match self.run_test(&format!("test-{round}-report"), remind).await {
+                Ok(re) => {
+                    if let Some(err) = &re.error {
+                        self.reporter.warn(err);
+                    }
+                    result = re;
+                    verdict = protocol::verdict_from_file(&test_path)
+                        .or_else(|| protocol::parse_check_verdict(&result.final_text));
+                }
+                Err(err) => {
+                    self.state.end_job();
+                    self.stop(format!("补写测试报告失败，可点重试：{err:#}"))?;
+                    return Ok(false);
+                }
+            }
+        }
+
+        let Some(verdict) = verdict else {
+            self.state.end_job();
+            self.stop(format!(
+                "测试没有给出 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
+                self.ws.test_relative(round)
+            ))?;
+            return Ok(false);
+        };
+
+        self.state.end_job();
+        self.state
+            .artifacts
+            .test_reports
+            .push(test_path.display().to_string());
+        self.save()?;
+        let detail = format!(
+            "第 {round} 次测试：{}（{}）",
+            verdict.label(),
+            self.ws.test_relative(round)
+        );
+        self.reporter.info(&detail);
+        self.append_event(&detail);
+        if let Ok(report) = std::fs::read_to_string(&test_path)
+            && !report.trim().is_empty()
+        {
+            self.append_chat(ChatMessage::new("report", &report));
+        }
+        Ok(verdict == CheckVerdict::Pass)
+    }
+
     async fn review_loop(&mut self) -> Result<()> {
         loop {
             let Some((round, verdict)) = self.review_round().await? else {
@@ -1524,23 +1716,28 @@ impl Runner {
             };
 
             if verdict == CheckVerdict::Pass {
-                // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
-                self.sync_flags_from_disk();
-                self.set_status(StageStatus::Delivered, "检查通过，自动交付")?;
-                if let Err(err) = self.deliver() {
-                    self.reporter
-                        .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+                // 检查通过后再进独立测试阶段：测试只出证据，不通过仍由 PM 裁决。
+                if !self.testing_round(round).await? {
+                    // 测试没通过：不交付，落到下面的打回流程，由 PM 决定改代码还是改用例。
+                } else {
+                    // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
+                    self.sync_flags_from_disk();
+                    self.set_status(StageStatus::Delivered, "检查与测试通过，自动交付")?;
+                    if let Err(err) = self.deliver() {
+                        self.reporter
+                            .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+                    }
+                    // 检查通过后，让 PM 亲自向用户汇报「做完了」。
+                    // 目标模式下不单独汇报：紧接着的目标追问会把成果汇报一并说掉，
+                    // 而且那句「任务已完成」与「目标还没完成」会互相打脸。
+                    if self.state.goal_active() {
+                        self.reporter.info("目标模式：交付完成，接着核对目标");
+                    } else if let Err(err) = self.report_delivery().await {
+                        self.reporter
+                            .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                    }
+                    return Ok(());
                 }
-                // 检查通过后，让 PM 亲自向用户汇报「做完了」。
-                // 目标模式下不单独汇报：紧接着的目标追问会把成果汇报一并说掉，
-                // 而且那句「任务已完成」与「目标还没完成」会互相打脸。
-                if self.state.goal_active() {
-                    self.reporter.info("目标模式：交付完成，接着核对目标");
-                } else if let Err(err) = self.report_delivery().await {
-                    self.reporter
-                        .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
-                }
-                return Ok(());
             }
 
             self.state.reject_count += 1;
@@ -1559,7 +1756,10 @@ impl Runner {
             }
 
             // 先让 PM 想清楚下一轮怎么走；它说打回才启动开发，说结束就停。
-            if !self.replan_round(round).await? {
+            if !self
+                .replan_round(round, verdict != CheckVerdict::Pass)
+                .await?
+            {
                 return Ok(());
             }
             if !self.fix_round(round, self.state.reject_count).await? {
@@ -1810,16 +2010,33 @@ impl Runner {
     /// 复用 `Reviewing` 状态，但把当前动作标成 `replan`：PM 在同一份检查报告里
     /// 补写“下一轮安排”，并用 `CHECK:` 行之前的 `下一步：打回开发 / 结束任务` 决定后续。
     /// 返回 true 表示打回开发，false 表示本轮结束。
-    async fn replan_round(&mut self, review_round: u32) -> Result<bool> {
+    async fn replan_round(&mut self, review_round: u32, from_test_fail: bool) -> Result<bool> {
         let reject_no = self.state.reject_count;
         self.state.begin_job("replan", "pm");
         self.save()?;
-        self.reporter
-            .stage(&format!("阶段 3/3：PM 规划下一轮（第 {reject_no} 次打回）"));
-        self.append_event("检查未通过，PM 开始规划下一轮");
+        self.reporter.stage(&format!(
+            "阶段 3/3：PM 规划下一轮（第 {reject_no} 次打回{}）",
+            if from_test_fail {
+                "，测试未通过"
+            } else {
+                ""
+            }
+        ));
+        self.append_event(if from_test_fail {
+            "测试未通过，PM 开始规划下一轮"
+        } else {
+            "检查未通过，PM 开始规划下一轮"
+        });
 
         let review_path = self.ws.review_path(review_round);
         let report_file = self.ws.latest_dev_report().display().to_string();
+        let test_file = self
+            .ws
+            .next_test_round()
+            .checked_sub(1)
+            .filter(|round| *round > 0 && self.ws.test_path(*round).is_file())
+            .map(|round| display_forward(&self.ws.test_path(round)))
+            .unwrap_or_else(|| "（无）".to_string());
         let prev_report_file =
             if review_round > 1 && self.ws.dev_report_path(review_round - 1).is_file() {
                 self.ws.dev_report_display(review_round - 1)
@@ -1837,13 +2054,14 @@ impl Runner {
             _ => "（无，当前不是目标模式）".to_string(),
         };
 
-        let rendered = prompts::render_meta(
+        let mut rendered = prompts::render_meta(
             prompts::PM_REPLAN,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
                 ("TESTS_FILE", &self.ws.tests_display()),
+                ("TEST_FILE", &test_file),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
                 ("REPORT_FILE", &report_file),
@@ -1852,6 +2070,19 @@ impl Runner {
                 ("GOAL", &goal),
             ],
         );
+        if from_test_fail {
+            rendered.push_str(&format!(
+                "\n\n{}",
+                prompts::render(
+                    prompts::PM_TEST_FAIL_NOTE,
+                    &[
+                        ("REVIEW_FILE", &self.ws.review_display(review_round)),
+                        ("TEST_FILE", &test_file),
+                        ("TESTS_FILE", &self.ws.tests_display()),
+                    ],
+                )
+            ));
+        }
 
         let result = match self
             .run_pm(&format!("replan-{review_round}"), rendered)
@@ -1888,9 +2119,17 @@ impl Runner {
             ))?;
             return Ok(false);
         };
-        if verdict != CheckVerdict::Fail {
+        if verdict != CheckVerdict::Fail && !from_test_fail {
             self.stop(format!(
                 "规划环节改动了检查结论（{} 变成 {}），已停止；请检查 PM 是否覆盖了原报告",
+                self.ws.review_relative(review_round),
+                verdict.label()
+            ))?;
+            return Ok(false);
+        }
+        if from_test_fail && verdict != CheckVerdict::Pass {
+            self.stop(format!(
+                "测试未通过后的规划环节改动了检查结论（{} 变成 {}），已停止；测试失败应改代码或用例，不要改已通过的检查结论",
                 self.ws.review_relative(review_round),
                 verdict.label()
             ))?;
@@ -2119,6 +2358,19 @@ impl Runner {
                 self.ws.relative_display(spec)
             ));
         }
+        if self.ws.tests_path().is_file() {
+            artifact_lines.push_str(&format!(
+                "- 测试用例：`{}`\n",
+                self.ws
+                    .relative_display(&self.ws.tests_path().display().to_string())
+            ));
+        }
+        for report in &self.state.artifacts.test_reports {
+            artifact_lines.push_str(&format!(
+                "- 测试报告：`{}`\n",
+                self.ws.relative_display(report)
+            ));
+        }
         let design_line = self
             .state
             .artifacts
@@ -2297,6 +2549,7 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
                 Some("开发完成，PM 开始检查。".to_string())
             }
         }
+        StageStatus::Testing => Some("检查通过，测试开始按用例验收。".to_string()),
         StageStatus::DevFixing => Some(format!("检查未通过，开发开始修复：{reason}")),
         StageStatus::Delivered => {
             if from == StageStatus::Reviewing {

@@ -1376,6 +1376,34 @@ impl TaskWorkspace {
         self.root.join(self.review_relative(round))
     }
 
+    /// 测试报告：`report/TEST-<n>.md`，与 PM 的检查报告分开存。
+    pub fn test_relative(&self, round: u32) -> String {
+        format!("{}/TEST-{round}.md", self.report_relative())
+    }
+
+    pub fn test_path(&self, round: u32) -> PathBuf {
+        self.root.join(self.test_relative(round))
+    }
+
+    pub fn next_test_round(&self) -> u32 {
+        let mut max = 0u32;
+        if let Ok(entries) = std::fs::read_dir(self.report_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(number) = name
+                    .strip_prefix("TEST-")
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                else {
+                    continue;
+                };
+                if let Ok(number) = number.parse::<u32>() {
+                    max = max.max(number);
+                }
+            }
+        }
+        max + 1
+    }
+
     pub fn delivery_path(&self) -> PathBuf {
         self.report_dir().join("DELIVERY.md")
     }
@@ -1721,6 +1749,11 @@ impl TaskWorkspace {
 
     pub fn tests_relative(&self) -> String {
         format!("{}/TESTS.md", self.docs_relative())
+    }
+
+    /// 测试报告相对会话目录的路径（交付摘要 / 提示词用）。
+    pub fn test_relative_display(&self, round: u32) -> String {
+        format!("{}/TEST-{round}.md", self.report_relative())
     }
 
     /// 解析 TESTS.md：从一条 `- TC-n：…` 到下一个 TC 之间的正文都算这条用例。
@@ -3288,9 +3321,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 测试用例：不存在的会话不校验；存在时要求每条 && 每个 AC 都有覆盖；
-    /// 检查报告必须逐条落表。
+    /// 测试报告按 TEST-<n> 编号，和 REVIEW 各自独立计数。
     #[test]
+    fn test_reports_are_numbered_under_report_dir() {
+        let base = std::env::temp_dir().join(format!("ai-team-testrep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(ws.report_dir()).unwrap();
+        assert_eq!(ws.next_test_round(), 1);
+        std::fs::write(ws.test_path(1), "# 测试\nCHECK: PASS\n").unwrap();
+        std::fs::write(ws.test_path(3), "# 测试\nCHECK: PASS\n").unwrap();
+        assert_eq!(ws.next_test_round(), 4);
+        std::fs::write(ws.review_path(2), "# 检查\nCHECK: PASS\n").unwrap();
+        assert_eq!(ws.next_test_round(), 4, "REVIEW 不参与 TEST 编号");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 测试用例：不存在的会话不校验；存在时要求每条 && 每个 AC 都有覆盖；
+    /// 检查报告必须逐条落表。    #[test]
     fn test_cases_require_ac_coverage_and_review_table() {
         let base = std::env::temp_dir().join(format!("ai-team-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

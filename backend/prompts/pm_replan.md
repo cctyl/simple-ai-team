@@ -19,6 +19,7 @@
 - 验收标准：`{{DOCS_DIR}}/ACCEPTANCE.md`
 - 交接说明：`{{DOCS_DIR}}/HANDOFF.md`
 - 测试用例：`{{TESTS_FILE}}`（存在就对照本轮失败项判断哪些用例要改）
+- 独立测试报告：`{{TEST_FILE}}`（本轮是「测试未通过」时读它；没有就写「无」）
 - 历史检查报告：`{{TASK_DIR}}/report/REVIEW-*.md`
 - 当前目标（没有就写“无”）：{{GOAL}}
 

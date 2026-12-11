@@ -30,6 +30,8 @@ use tokio::sync::{mpsc, watch};
 pub enum AgentKind {
     Pm,
     Dev,
+    /// 独立测试角色：只按用例执行验收、写测试报告，不改源码。
+    Test,
 }
 
 impl AgentKind {
@@ -38,6 +40,7 @@ impl AgentKind {
         match self {
             AgentKind::Pm => "pm",
             AgentKind::Dev => "dev",
+            AgentKind::Test => "test",
         }
     }
 
@@ -46,6 +49,7 @@ impl AgentKind {
         match self {
             AgentKind::Pm => "PM",
             AgentKind::Dev => "开发",
+            AgentKind::Test => "测试",
         }
     }
 }
@@ -149,8 +153,6 @@ impl AgentRunResult {
         parts.join("；")
     }
 }
-
-
 
 /// 解析器产出的一条动作。
 ///
@@ -327,9 +329,10 @@ pub async fn run(
     let cli = invocation.cli;
     let stdout_log_for_task = stdout_log.clone();
     let tx_for_task = tx.clone();
-    let parse_handle = tokio::spawn(async move {
-        parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await
-    });
+    let parse_handle =
+        tokio::spawn(
+            async move { parse_stdout(stdout, stdout_log_for_task, cli, tx_for_task).await },
+        );
 
     let stderr_log_for_task = stderr_log.clone();
     let stderr_handle = tokio::spawn(async move {
