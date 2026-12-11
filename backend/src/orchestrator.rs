@@ -518,6 +518,7 @@ impl Runner {
                         None => {
                             let id = self.state.fallback_test_session_id();
                             self.state.set_test_session(Some(id.clone()));
+                            self.save()?;
                             self.reporter.info(&format!("测试 pi 会话 ID：{id}"));
                             id
                         }
