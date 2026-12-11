@@ -1389,6 +1389,10 @@ impl TaskWorkspace {
         let mut max = 0u32;
         if let Ok(entries) = std::fs::read_dir(self.report_dir()) {
             for entry in entries.flatten() {
+                // 只认文件：同名目录（测试 harness / 异常残留）不能占用编号。
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 let Some(number) = name
                     .strip_prefix("TEST-")
@@ -3328,7 +3332,8 @@ mod tests {
         assert_eq!(ws.next_test_round(), 1);
         std::fs::write(ws.test_path(1), "# 测试\nCHECK: PASS\n").unwrap();
         std::fs::write(ws.test_path(3), "# 测试\nCHECK: PASS\n").unwrap();
-        assert_eq!(ws.next_test_round(), 4);
+        std::fs::create_dir_all(ws.test_path(9)).unwrap();
+        assert_eq!(ws.next_test_round(), 4, "同名目录不能占用测试编号");
         std::fs::write(ws.review_path(2), "# 检查\nCHECK: PASS\n").unwrap();
         assert_eq!(ws.next_test_round(), 4, "REVIEW 不参与 TEST 编号");
         let _ = std::fs::remove_dir_all(&base);
