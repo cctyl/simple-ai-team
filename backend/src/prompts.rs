@@ -10,6 +10,10 @@ pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
 pub const PM_REPLAN: &str = include_str!("../prompts/pm_replan.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
+/// 检查报告缺「测试用例执行」表时要求 PM 补写（TESTS.md 存在才触发）。
+pub const PM_REVIEW_TESTS_REMIND: &str = include_str!("../prompts/pm_review_tests_remind.md");
+/// TESTS.md 校验不合格时注入检查提示词：本轮按 AC 自查并记录「用例需修订」。
+pub const PM_TESTS_INVALID: &str = include_str!("../prompts/pm_tests_invalid.md");
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 /// 目标模式：长任务结束后追问 PM「目标达成了吗」，它据此决定派活还是宣告达成。
 pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
@@ -303,6 +307,15 @@ mod tests {
         assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
     }
 
+    /// 测试用例硬校验用的两个补写/注入模板必须存在且占位符正确。
+    #[test]
+    fn tests_enforcement_prompts_are_present() {
+        assert!(PM_REVIEW_TESTS_REMIND.contains("{{MISSING}}"));
+        assert!(PM_REVIEW_TESTS_REMIND.contains("测试用例执行"));
+        assert!(PM_TESTS_INVALID.contains("{{REASONS}}"));
+        assert!(PM_TESTS_INVALID.contains("用例需修订"));
+    }
+
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
     #[test]
     fn every_template_placeholder_is_provided() {
@@ -350,6 +363,8 @@ mod tests {
             ("BYTES", "123"),
             ("INDEX", "1"),
             ("PATH", "p.png"),
+            ("MISSING", "TC-2"),
+            ("REASONS", "TESTS.md 不合格"),
             ("IMAGE_ENTRIES", "1. p.png\n"),
             (
                 "SKILL_LIST",
@@ -375,6 +390,8 @@ mod tests {
             PM_REPLAN,
             PM_RECHECK,
             PM_REVIEW_REMIND,
+            PM_REVIEW_TESTS_REMIND,
+            PM_TESTS_INVALID,
             PM_DELIVER,
             PM_GOAL_CHECK,
             PM_PLAN_CHECK,

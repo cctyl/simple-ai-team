@@ -398,6 +398,54 @@ impl DocsValidation {
     }
 }
 
+/// 一条测试用例的解析结果：编号 + 它声明的对应 AC。
+#[derive(Debug, Clone)]
+pub struct TestCaseItem {
+    pub id: String,
+    pub acs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TestsValidation {
+    pub exists: bool,
+    pub ok: bool,
+    pub tc_count: usize,
+    pub problems: Vec<String>,
+}
+
+impl TestsValidation {
+    pub fn describe(&self) -> String {
+        if self.problems.is_empty() {
+            format!("测试用例齐备，共 {} 条", self.tc_count)
+        } else {
+            format!("测试用例不合格：{}", self.problems.join("；"))
+        }
+    }
+}
+
+/// 检查报告的「测试用例执行」表是否覆盖了 TESTS.md 的每一条 TC。
+#[derive(Debug, Clone, Default)]
+pub struct ReviewTestsCheck {
+    /// TESTS.md 存在时才要求报告里有执行表。
+    pub required: bool,
+    pub has_table: bool,
+    pub ok: bool,
+    pub missing_tcs: Vec<String>,
+}
+
+impl ReviewTestsCheck {
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.has_table {
+            parts.push("缺少「## 测试用例执行」一节".to_string());
+        }
+        if !self.missing_tcs.is_empty() {
+            parts.push(format!("漏判定：{}", self.missing_tcs.join("、")));
+        }
+        parts.join("；")
+    }
+}
+
 /// DESIGN.md 必须包含的 8 个章节标题，与 `pm_prototype.md` 提示词一字不差。
 pub const DESIGN_SECTIONS: [&str; 8] = [
     "## 1. 页面清单",
@@ -1666,6 +1714,150 @@ impl TaskWorkspace {
         report
     }
 
+    /// 复杂任务的测试用例文件（会话目录里，不是用户项目）。
+    pub fn tests_path(&self) -> PathBuf {
+        self.docs_dir().join("TESTS.md")
+    }
+
+    pub fn tests_relative(&self) -> String {
+        format!("{}/TESTS.md", self.docs_relative())
+    }
+
+    /// 解析 TESTS.md：从一条 `- TC-n：…` 到下一个 TC 之间的正文都算这条用例。
+    pub fn parse_test_cases(&self) -> Vec<TestCaseItem> {
+        let Ok(text) = std::fs::read_to_string(self.tests_path()) else {
+            return Vec::new();
+        };
+        let mut items: Vec<TestCaseItem> = Vec::new();
+        let mut block = String::new();
+        for line in text.lines() {
+            let trimmed = line
+                .trim()
+                .trim_start_matches(['-', '*', '|', ' ', '\t'])
+                .trim();
+            let upper = trimmed.to_ascii_uppercase();
+            if upper.starts_with("TC-") {
+                let number: String = upper[3..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if number.is_empty() {
+                    continue;
+                }
+                if !items.is_empty() {
+                    attach_case_acs(items.last_mut().expect("非空"), &block);
+                }
+                items.push(TestCaseItem {
+                    id: format!("TC-{number}"),
+                    acs: Vec::new(),
+                });
+                block.clear();
+                block.push_str(line);
+                block.push('\n');
+                continue;
+            }
+            if !items.is_empty() {
+                block.push_str(line);
+                block.push('\n');
+            }
+        }
+        if !items.is_empty() {
+            attach_case_acs(items.last_mut().expect("非空"), &block);
+        }
+        items
+    }
+
+    /// 校验 TESTS.md：存在才校验；不存在的任务（简单改动 / 老会话）视为通过。
+    pub fn validate_tests(&self) -> TestsValidation {
+        if !self.tests_path().is_file() {
+            return TestsValidation {
+                exists: false,
+                ok: true,
+                ..TestsValidation::default()
+            };
+        }
+        let mut report = TestsValidation {
+            exists: true,
+            ..TestsValidation::default()
+        };
+        let bytes = std::fs::metadata(self.tests_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if bytes < 80 {
+            report.problems.push("文件太短（<80 字节）".to_string());
+        }
+
+        let cases = self.parse_test_cases();
+        report.tc_count = cases.len();
+        if cases.is_empty() {
+            report
+                .problems
+                .push("没有任何 `- TC-n：…` 用例".to_string());
+        }
+
+        let mut seen: Vec<String> = Vec::new();
+        for case in &cases {
+            if seen.iter().any(|id| id.eq_ignore_ascii_case(&case.id)) {
+                report.problems.push(format!("{} 重复编号", case.id));
+            }
+            seen.push(case.id.clone());
+            if case.acs.is_empty() {
+                report
+                    .problems
+                    .push(format!("{} 没有标注 `对应：AC-n`", case.id));
+            }
+        }
+
+        // 只有存在 ACCEPTANCE.md 时才做覆盖校验：任务书里的 AC 没有统一格式。
+        if self.acceptance_doc().is_file() {
+            let acceptance = parse_acceptance_items(&self.acceptance_doc());
+            for item in acceptance {
+                let covered = cases
+                    .iter()
+                    .any(|case| case.acs.iter().any(|ac| ac.eq_ignore_ascii_case(&item.id)));
+                if !covered {
+                    report
+                        .problems
+                        .push(format!("{} 没有被任何 TC 覆盖", item.id));
+                }
+            }
+        }
+
+        report.ok = report.problems.is_empty();
+        report
+    }
+
+    /// 检查报告里的「测试用例执行」表是否覆盖了 TESTS.md 的每一条 TC。
+    pub fn review_tests_check(&self, round: u32) -> ReviewTestsCheck {
+        let required = self.tests_path().is_file();
+        if !required {
+            return ReviewTestsCheck {
+                required: false,
+                ok: true,
+                ..ReviewTestsCheck::default()
+            };
+        }
+        let content = std::fs::read_to_string(self.review_path(round)).unwrap_or_default();
+        let has_table = content.contains("## 测试用例执行");
+        let missing_tcs = self
+            .parse_test_cases()
+            .into_iter()
+            .filter(|case| {
+                !content
+                    .to_ascii_uppercase()
+                    .contains(&case.id.to_ascii_uppercase())
+            })
+            .map(|case| case.id)
+            .collect::<Vec<_>>();
+        let ok = has_table && missing_tcs.is_empty();
+        ReviewTestsCheck {
+            required,
+            ok,
+            has_table,
+            missing_tcs,
+        }
+    }
+
     /// 代码目录概况：文件数与总字节数，用于交付摘要。
     ///
     /// 新布局下代码目录是用户的项目，必须限制深度与文件数，
@@ -1910,10 +2102,28 @@ pub struct FileEntry {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct AcceptanceItem {
     pub id: String,
     pub text: String,
+}
+
+/// 从一段用例正文里提取 `AC-<数字>` 编号（正文里可能多处出现，去重）。
+fn attach_case_acs(case: &mut TestCaseItem, block: &str) {
+    let upper = block.to_ascii_uppercase();
+    let mut rest = upper.as_str();
+    while let Some(pos) = rest.find("AC-") {
+        let after = &rest[pos + 3..];
+        let number: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if number.is_empty() {
+            rest = after;
+            continue;
+        }
+        let id = format!("AC-{number}");
+        if !case.acs.iter().any(|ac| ac.eq_ignore_ascii_case(&id)) {
+            case.acs.push(id);
+        }
+        rest = &after[number.len()..];
+    }
 }
 
 fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntry>) {
@@ -2063,7 +2273,6 @@ pub fn file_is_non_empty(path: &Path, min_bytes: u64) -> bool {
 }
 
 /// 从验收标准里提取 `AC-<数字>` 条目，支持列表和表格两种写法。
-#[allow(dead_code)]
 fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -3076,6 +3285,73 @@ mod tests {
         assert!(ws.read_task_asset("../state.json", 1024).is_err());
 
         assert!(ws.save_pasted_image(b"not an image").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 测试用例：不存在的会话不校验；存在时要求每条 && 每个 AC 都有覆盖；
+    /// 检查报告必须逐条落表。
+    #[test]
+    fn test_cases_require_ac_coverage_and_review_table() {
+        let base = std::env::temp_dir().join(format!("ai-team-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(ws.docs_dir()).unwrap();
+        assert!(!ws.validate_tests().exists, "没有文件时不算不合格");
+
+        std::fs::write(
+            ws.acceptance_doc(),
+            "- AC-1：登录成功\n- AC-2：登录失败有提示\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.tests_path(),
+            "# 测试用例\n\n- TC-1：登录成功\n  对应：AC-1\n  前置：无\n  步骤：点登录\n  预期：进首页\n  证据：截图\n",
+        )
+        .unwrap();
+        let report = ws.validate_tests();
+        assert!(report.exists && !report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("AC-2")),
+            "必须报出未覆盖的 AC：{:?}",
+            report.problems
+        );
+
+        std::fs::write(
+            ws.tests_path(),
+            "# 测试用例\n\n- TC-1：登录成功\n  对应：AC-1\n\n- TC-2：登录失败\n  对应：AC-2\n",
+        )
+        .unwrap();
+        let report = ws.validate_tests();
+        assert!(report.ok, "{:?}", report.problems);
+        assert_eq!(report.tc_count, 2);
+
+        std::fs::create_dir_all(ws.report_dir()).unwrap();
+        std::fs::write(ws.review_path(1), "# 检查\nCHECK: PASS\n").unwrap();
+        let check = ws.review_tests_check(1);
+        assert!(check.required && !check.ok && !check.has_table);
+
+        std::fs::write(
+            ws.review_path(1),
+            "# 检查\n\n## 测试用例执行\n\n| TC-1 | AC-1 | 通过 | 截图 |\n\nCHECK: PASS\n",
+        )
+        .unwrap();
+        let check = ws.review_tests_check(1);
+        assert!(!check.ok);
+        assert_eq!(check.missing_tcs, vec!["TC-2".to_string()]);
+
+        std::fs::write(
+            ws.review_path(1),
+            "# 检查\n\n## 测试用例执行\n\n| TC-1 | AC-1 | 通过 | 截图 |\n| TC-2 | AC-2 | 通过 | 截图 |\n\nCHECK: PASS\n",
+        )
+        .unwrap();
+        let check = ws.review_tests_check(1);
+        assert!(check.ok, "{:?}", check.missing_tcs);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -998,8 +998,12 @@ impl Runner {
             }
 
             let validation = self.ws.validate_docs();
-            if validation.ok {
+            let tests = self.ws.validate_tests();
+            if validation.ok && (!tests.exists || tests.ok) {
                 self.reporter.info(&validation.describe());
+                if tests.exists {
+                    self.reporter.info(&tests.describe());
+                }
                 self.state.artifacts.requirement_doc =
                     Some(self.ws.requirement_doc().display().to_string());
                 self.state.artifacts.acceptance_doc =
@@ -1016,7 +1020,11 @@ impl Runner {
                 return Ok(());
             }
 
-            last_reason = validation.describe();
+            last_reason = if validation.ok {
+                tests.describe()
+            } else {
+                validation.describe()
+            };
             self.reporter
                 .warn(&format!("文档校验未通过：{last_reason}"));
             if attempt == retries {
@@ -1585,7 +1593,7 @@ impl Runner {
             "（无，首次检查）".to_string()
         };
 
-        let rendered = prompts::render_meta(
+        let mut rendered = prompts::render_meta(
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1600,6 +1608,17 @@ impl Runner {
                 ("PREV_REVIEW_FILE", &prev_review_file),
             ],
         );
+        // TESTS.md 写得不合格时不能装作没看见：把校验原因注入本轮检查提示词，
+        // 让 PM 按 AC 自查，并把「用例需修订」写进审计记录。
+        let tests = self.ws.validate_tests();
+        if tests.exists && !tests.ok {
+            self.reporter
+                .warn(&format!("测试用例校验未通过：{}", tests.describe()));
+            rendered.push_str(&format!(
+                "\n\n{}",
+                prompts::render(prompts::PM_TESTS_INVALID, &[("REASONS", &tests.describe())],)
+            ));
+        }
 
         let mut result = match self.run_pm(&format!("review-{round}"), rendered).await {
             Ok(result) => result,
@@ -1705,6 +1724,46 @@ impl Runner {
                 Err(err) => {
                     self.state.end_job();
                     self.stop(format!("补写 PM 检查报告失败，可点重试：{err:#}"))?;
+                    return Ok(None);
+                }
+            }
+        }
+
+        // 有测试用例时，检查报告必须逐条落到「测试用例执行」表里。
+        let mut tests_check = self.ws.review_tests_check(round);
+        if tests_check.required && !tests_check.ok {
+            let missing = tests_check.describe();
+            self.reporter.warn(&format!(
+                "检查报告没有逐条覆盖测试用例（{missing}），要求 PM 补写"
+            ));
+            let remind = prompts::render_meta(
+                prompts::PM_REVIEW_TESTS_REMIND,
+                &[
+                    ("TASK_DIR", &self.ws.display_root()),
+                    ("WORK_DIR", &self.ws.code_display()),
+                    ("REVIEW_FILE", &self.ws.review_display(round)),
+                    ("TESTS_FILE", &self.ws.tests_display()),
+                    ("MISSING", &missing),
+                ],
+            );
+            match self.run_pm(&format!("review-{round}-tests"), remind).await {
+                Ok(result) => {
+                    if let Some(err) = &result.error {
+                        self.reporter.warn(err);
+                    }
+                    tests_check = self.ws.review_tests_check(round);
+                    if !tests_check.ok {
+                        self.state.end_job();
+                        self.stop(format!(
+                            "检查报告的「测试用例执行」仍不完整（{}），无法作为验收依据",
+                            tests_check.describe()
+                        ))?;
+                        return Ok(None);
+                    }
+                }
+                Err(err) => {
+                    self.state.end_job();
+                    self.stop(format!("补写测试用例执行记录失败，可点重试：{err:#}"))?;
                     return Ok(None);
                 }
             }

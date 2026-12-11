@@ -69,15 +69,15 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 PM 在任务需要多步时调 `POST /control/steps` 提交 3–10 步，清单存在 `state.json` 的 `plan` 字段，**不依赖目标模式**。每个长任务正常结束后框架按清单追问当前步（`pm_plan_check.md`）；PM 带真实存在的证据调 `/control/steps/{n}` 标 `done`，框架接着提醒下一步，全部完成后自动结束清单。目标 + 清单同时存在时，`pm_goal_check.md` 注入同一份清单，**清单未完成时 `GOAL: DONE` 被驳回**。清单遇错只暂停（目标遇错仍结束），用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束。`steps` 属于外部改动字段，`merge_external_fields_from_disk` 必须一并合并，否则长任务收尾会写回旧清单。
 
-### 测试用例（提示词层，阶段 0）
+### 测试用例（复杂任务必须有，框架硬校验）
 
-复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。**目前只是提示词约定**——`workspace.rs` 不校验 `TESTS.md`，缺文件不阻断交付；升级成独立 `Testing` 阶段（`Role::Test` + 状态机 + 逐条结果 UI）前，不要把它写成硬校验。
+复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。**框架硬校验**（`workspace.rs::validate_tests` / `review_tests_check`）：文档阶段 `TESTS.md` 不合格按 `artifactRetry` 重试；检查阶段报告缺「测试用例执行」表或漏判某条 TC，会补发 `pm_review_tests_remind.md`，仍缺则停止任务。覆盖校验只在有 `ACCEPTANCE.md` 时做（任务书的 AC 没有统一格式）。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。
 
 ### 提示词、子进程与「文件即事实」
 
 **提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。
 
-`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 31 个模板（13 个主模板 + 18 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
+`prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 的 33 个模板（13 个主模板 + 20 个片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断（只读/可写分支、校验失败重试补丁、补答标志、带图消息的图片清单拼装），文字一律来自模板渲染，注入 `TASK_DIR` / `WORK_DIR` / `DOCS_DIR` / `CONTROL_URL` / `CONTROL_TOKEN` / 历史；用户原话只作为 `MESSAGE` 背景，不直接当开发指令。模板索引见 `backend/prompts/index.md`。
 
 `agent/` 负责拉起 CLI：提示词走 stdin（规避命令行长度/引号问题），stdout 存 `logs/<阶段>.jsonl`、stderr 存 `.stderr.log`，并发解析 JSONL 事件推给 `timeline.rs` 的 `Reporter`/`EventBus`；没有任何超时（卡住只能用户手动停或 PM 调接口停）、`watch` 取消和 Windows `taskkill /T` 杀进程树。会话续接是两种 CLI 的最大差异：pi 用 `--mode json --session-id <固定ID>`（该参数既建也续），codebuddy 用 `-p -y --output-format stream-json`，首次 New、之后 `--resume`（兜底 `--continue`），`session_id` 从 `system/init`、`result` 事件抓取后回写 state。切换 CLI 类型时 `config.rs::apply_settings` 会清掉指向另一 CLI 的 `command` 回退到自动探测。
 
