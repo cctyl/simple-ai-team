@@ -18,14 +18,14 @@
 | `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
 | `pm_review_tests_remind.md` | 检查报告缺「测试用例执行」表时要求 PM 逐条补写（TESTS.md 存在才触发） | `TASK_DIR` `WORK_DIR` `REVIEW_FILE` `TESTS_FILE` `MISSING` | 验收阶段自动补写，仍缺则停止 |
 | `pm_tests_invalid.md` | TESTS.md 校验不合格时注入检查提示词：本轮按 AC 自查并在「其他建议」写「用例需修订」 | `REASONS` | 检查阶段追加在 `pm_review.md` 渲染结果之后 |
-| `test_remind.md` | 测试报告缺失/缺结论时要求测试补写 | `TASK_DIR` `WORK_DIR` `TESTS_FILE` `REVIEW_FILE` `TEST_FILE` `TEST_NO` | 测试阶段补发一次，仍缺则停止 |
+| `test_remind.md` | 测试报告缺失/缺结论时要求测试补写 | `TASK_DIR` `WORK_DIR` `TESTS_FILE` `TEST_FILE` `TEST_NO` | 测试阶段补发一次，仍缺则停止 |
 | `pm_test_fail_note.md` | 测试未通过时的规划补充：检查已 PASS 不许改，只决定改代码/改用例/接受风险 | `REVIEW_FILE` `TEST_FILE` `TESTS_FILE` | 测试 FAIL 后追加在 `pm_replan.md` 渲染结果之后 |
 | `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段（非目标模式；目标模式由 `pm_goal_check.md` 一并汇报） |
 | `pm_goal_check.md` | 目标模式追问：对照目标核对成果，宣告达成（末行 `GOAL: DONE`）或安排下一步；有执行清单时一并注入清单片段 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` `PLAN_BLOCK` `RECENT` `HISTORY` | 目标开启时追问一次；此后每个长任务正常结束后追问一次 |
 | `pm_plan_check.md` | 执行清单追问：没有目标模式时，按清单提醒 PM 推进当前步（做完标完成 / 继续派活 / 标卡住） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PLAN_BLOCK` `RECENT` `HISTORY` | 清单进行中且无目标时，每个长任务正常结束后追问一次 |
 | `dev_implement.md` | 开发首次实现（一页：工作目录 + 先读 + 硬约束 + 任务 + 四段报告）；任务书「## 硬约束」原文直接注入 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `HARD_RULES` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
 | `dev_fix.md` | 开发按《本轮开发指令》修复（一页 + 四段报告）；指令与硬约束直接注入，开发不再通读 `REVIEW-n.md` | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `DEV_INSTRUCTION` `HARD_RULES` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
-| `test_exec.md` | 独立测试：按 `TESTS.md` 逐条执行并写 `report/TEST-<n>.md`（表 + CHECK 结论），不改源码/文档/用例 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `TEST_FILE` `TEST_NO` `VERDICT` | 检查 PASS 且存在 `TESTS.md` 时 |
+| `test_exec.md` | 独立测试：用例正文直接注入，按 TC 逐条执行并写 `report/TEST-<n>.md`（表 + CHECK 结论），不改源码/文档/用例 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `TESTS_CONTENT` `ASSIGN_FILE` `TEST_FILE` `TEST_NO` `VERDICT` `SKILL_BRIEF` | 检查 PASS 且存在 `TESTS.md` 时 |
 
 ## 片段模板（按运行时状态选择或追加，正文同样只存在于 md）
 

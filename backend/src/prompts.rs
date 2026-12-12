@@ -72,6 +72,7 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
 /// 每个占位符注入了什么。`text` 是真正发给 agent 的正文；调用方往正文
 /// 追加片段模板（如重试原因、交付边界）时直接改 `text`，记录里以
 /// 主模板名为准，追加部分在全文里本来就能看到。
+#[derive(Clone)]
 pub struct RenderedPrompt {
     pub template: &'static str,
     pub vars: Vec<(String, String)>,
@@ -335,11 +336,11 @@ mod tests {
         assert!(DEV_FIX.contains("没写报告就等于本轮没发生"));
     }
 
-    /// 测试阶段提示词：逐条执行、只写测试报告、结论行固定。
+    /// 测试阶段提示词：用例正文直接注入、逐条执行、只写测试报告、结论行固定。
     #[test]
     fn test_stage_prompt_executes_each_case() {
         assert!(TEST_EXEC.contains("逐条"));
-        assert!(TEST_EXEC.contains("{{TESTS_FILE}}"));
+        assert!(TEST_EXEC.contains("{{TESTS_CONTENT}}"));
         assert!(TEST_EXEC.contains("CHECK: {{VERDICT}}"));
         assert!(TEST_REMIND.contains("{{TEST_FILE}}"));
         assert!(PM_TEST_FAIL_NOTE.contains("不要改它"));
@@ -362,6 +363,7 @@ mod tests {
             ("WORK_DIR", "W"),
             ("DOCS_DIR", "D"),
             ("TESTS_FILE", "D/TESTS.md"),
+            ("TESTS_CONTENT", "# 测试用例\n- TC-1：登录后能进列表"),
             ("REVIEW_DIR", "R"),
             ("REVIEW_FILE", "F"),
             ("DEV_INSTRUCTION", "DI"),
@@ -508,5 +510,48 @@ mod tests {
         assert!(boundary.contains("`W` 里的源码"));
         assert!(boundary.contains("`T/docs`"));
         assert!(boundary.contains("`R`"));
+    }
+
+    /// 测试只吃用例：开发报告、检查报告不许进入测试的输入。
+    ///
+    /// 实测把报告路径递给测试，它就会去读（`[test] read REPORT-2.md`），
+    /// 于是「独立验收」被开发的自述污染。
+    #[test]
+    fn test_prompt_never_mentions_dev_or_review_reports() {
+        let content = "# 测试用例\n- TC-1：登录后能进列表";
+        let exec = render(
+            TEST_EXEC,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TESTS_CONTENT", content),
+                ("ASSIGN_FILE", "T/A.md"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("TEST_NO", "1"),
+                ("SKILL_BRIEF", "S"),
+            ],
+        );
+        assert!(exec.contains(content), "测试用例正文必须直接注入提示词");
+        for forbidden in ["REPORT", "REVIEW", "检查报告", "开发报告"] {
+            assert!(
+                !exec.contains(forbidden),
+                "测试提示词不该出现 {forbidden}，实测会诱导测试去读报告"
+            );
+        }
+
+        let remind = render(
+            TEST_REMIND,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("TEST_NO", "1"),
+            ],
+        );
+        assert!(!remind.contains("REVIEW"));
+        assert!(!remind.contains("REPORT"));
     }
 }

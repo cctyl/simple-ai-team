@@ -691,6 +691,10 @@ struct TaskDto {
     has_chat: bool,
     /// 是否正在后台回复聊天（刷新页面后前端据此恢复「PM 正在思考」）。
     chat_running: bool,
+    /// 测试角色的独立会话；没跑过测试为 null。
+    test_session_id: Option<String>,
+    /// 测试角色绑定的 CLI 类型；没有单独配置时跟随开发。
+    test_cli: String,
     /// 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。
     compacting_pm: bool,
     compacting_dev: bool,
@@ -824,6 +828,16 @@ fn task_dto(
         history: state.history.clone(),
         has_chat: ws.chat_path().is_file(),
         chat_running,
+        test_session_id: state.test_session_id.clone(),
+        test_cli: state
+            .test_cli
+            .unwrap_or_else(|| {
+                cfg.config
+                    .test
+                    .cli_kind(state.dev_cli.unwrap_or(CliKind::Pi))
+            })
+            .as_str()
+            .to_string(),
         compacting_pm: compacting.pm,
         compacting_dev: compacting.dev,
         goal: state.goal.clone(),
@@ -1014,6 +1028,8 @@ struct AssignSkillBody {
     pm: bool,
     #[serde(default)]
     dev: bool,
+    #[serde(default)]
+    test: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1026,6 +1042,7 @@ struct SkillDto {
     files: usize,
     pm_enabled: bool,
     dev_enabled: bool,
+    test_enabled: bool,
     /// 登记行是否存在（磁盘上有、库里没登记的目录也会出现在工作区列表里）。
     registered: bool,
     on_disk: bool,
@@ -1086,6 +1103,7 @@ async fn list_skills(
                 name: name.clone(),
                 pm_enabled: record.map(|r| r.pm_enabled).unwrap_or(false),
                 dev_enabled: record.map(|r| r.dev_enabled).unwrap_or(false),
+                test_enabled: record.map(|r| r.test_enabled).unwrap_or(false),
             }
         })
         .collect();
@@ -1156,6 +1174,7 @@ async fn assign_global_skill(
             None,
             req.pm,
             req.dev,
+            req.test,
         )
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     app.spawn_skill_sync_all();
@@ -1191,18 +1210,20 @@ async fn list_workspace_skills(
             let name = brief.name.clone();
             let is_project = project_names.contains(&name.as_str()) || !owned.contains(&name);
             let global = global_names.iter().find(|a| a.name == name);
-            let (pm_on, dev_on) = if is_project {
+            let (pm_on, dev_on, test_on) = if is_project {
                 let assignment = assignments
                     .iter()
                     .find(|a| a.name == name && a.source == crate::skills::SkillSource::Project);
                 (
                     assignment.map(|a| a.pm_enabled).unwrap_or(false),
                     assignment.map(|a| a.dev_enabled).unwrap_or(false),
+                    assignment.map(|a| a.test_enabled).unwrap_or(false),
                 )
             } else {
                 (
                     global.map(|a| a.pm_enabled).unwrap_or(false),
                     global.map(|a| a.dev_enabled).unwrap_or(false),
+                    global.map(|a| a.test_enabled).unwrap_or(false),
                 )
             };
             SkillDto {
@@ -1222,6 +1243,7 @@ async fn list_workspace_skills(
                 name,
                 pm_enabled: pm_on,
                 dev_enabled: dev_on,
+                test_enabled: test_on,
             }
         })
         .collect();
@@ -1253,6 +1275,7 @@ async fn list_workspace_skills(
             name: brief.name,
             pm_enabled: assignment.map(|a| a.pm_enabled).unwrap_or(false),
             dev_enabled: assignment.map(|a| a.dev_enabled).unwrap_or(false),
+            test_enabled: assignment.map(|a| a.test_enabled).unwrap_or(false),
         });
     }
     let sync = app
@@ -1366,6 +1389,7 @@ async fn assign_workspace_skill(
             Some(&id),
             req.pm,
             req.dev,
+            req.test,
         )
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     app.spawn_skill_sync(&id, scope.meta);
@@ -4616,6 +4640,7 @@ mod tests {
             files: 3,
             pm_enabled: true,
             dev_enabled: false,
+            test_enabled: true,
             registered: true,
             on_disk: true,
             skill_md: "D:/p/.ai-team/skills/debugging/SKILL.md".into(),
@@ -4623,6 +4648,7 @@ mod tests {
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["pmEnabled"], true);
         assert_eq!(json["devEnabled"], false);
+        assert_eq!(json["testEnabled"], true);
         assert_eq!(json["onDisk"], true);
         assert_eq!(json["workspaceId"], "ws-1");
         assert_eq!(json["skillMd"], dto.skill_md);

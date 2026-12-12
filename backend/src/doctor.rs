@@ -110,12 +110,7 @@ fn check_work_dir(reporter: &Reporter, dir: &Path) -> bool {
     }
 }
 
-async fn check_agent(
-    reporter: &Reporter,
-    cli: CliKind,
-    name: &str,
-    cfg: &AgentConfig,
-) -> bool {
+async fn check_agent(reporter: &Reporter, cli: CliKind, name: &str, cfg: &AgentConfig) -> bool {
     reporter.stage(&format!("{name}"));
     reporter.info(&format!(
         "模型：{}",

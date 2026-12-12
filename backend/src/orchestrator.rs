@@ -90,6 +90,14 @@ pub struct Runner {
     pm_gate: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
+/// 测试阶段结果：只有 `Failed` 才允许进入 PM 裁决。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestOutcome {
+    Passed,
+    Failed,
+    Stopped,
+}
+
 impl Runner {
     /// 技能简介段：按角色过滤本工作区已启用的技能，渲染成提示词片段。
     /// 没有启用的技能（含副本还没同步到位）时注入空态文案而不是整段省略：
@@ -1602,15 +1610,15 @@ impl Runner {
         self.review_loop().await
     }
 
-    /// 检查循环：每轮 PM 审查；不通过先由 PM 规划下一轮，再决定打回修复或结束。
     /// 独立测试阶段：按 `TESTS.md` 逐条执行，写 `report/TEST-<n>.md`。
     ///
-    /// 返回 true 表示测试通过（或没有用例，直接放行交付）；false 表示没通过或已停止。
-    async fn testing_round(&mut self, review_round: u32) -> Result<bool> {
+    /// `Stopped` 表示已经 `stop()`，调用方不能再把它当「测试没通过」去走打回流程
+    /// （否则一次基础设施错误会白烧一轮开发）。
+    async fn testing_round(&mut self) -> Result<TestOutcome> {
         if !self.ws.tests_path().is_file() {
             self.reporter
                 .info("本轮没有测试用例（简单任务），跳过独立测试阶段");
-            return Ok(true);
+            return Ok(TestOutcome::Passed);
         }
         let tests = self.ws.validate_tests();
         if !tests.ok {
@@ -1618,7 +1626,7 @@ impl Runner {
                 "测试用例不合格，不能交给测试执行：{}",
                 tests.describe()
             ))?;
-            return Ok(false);
+            return Ok(TestOutcome::Stopped);
         }
 
         let round = self.ws.next_test_round();
@@ -1632,8 +1640,9 @@ impl Runner {
         std::fs::create_dir_all(self.ws.report_dir()).ok();
         let test_path = self.ws.test_path(round);
         let tests_file = self.ws.tests_display();
-        let review_file = self.ws.review_display(review_round);
-        let report_file = self.ws.latest_dev_report().display().to_string();
+        // 用例正文直接注入提示词：弱模型不会主动去读路径，给了路径也常常只看开头。
+        let tests_content = std::fs::read_to_string(self.ws.tests_path()).unwrap_or_default();
+        let skill_brief = self.skill_brief_section(Role::Test);
         let test_file = display_forward(&test_path);
         let rendered = prompts::render_meta(
             prompts::TEST_EXEC,
@@ -1641,27 +1650,40 @@ impl Runner {
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
                 ("DOCS_DIR", &self.ws.docs_display()),
-                ("TESTS_FILE", &tests_file),
+                ("TESTS_CONTENT", &tests_content),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
-                ("REVIEW_FILE", &review_file),
-                ("REPORT_FILE", &report_file),
                 ("TEST_FILE", &test_file),
                 ("TEST_NO", &round.to_string()),
+                ("SKILL_BRIEF", &skill_brief),
             ],
         );
 
-        let result = match self.run_test(&format!("test-{round}"), rendered).await {
-            Ok(result) => result,
-            Err(err) => {
-                self.state.end_job();
-                self.stop(format!("测试进程启动失败，可点重试：{err:#}"))?;
-                return Ok(false);
+        // 启动失败先自动重试一次：Windows 上 state.json 被瞬时占用很常见，
+        // 不该让一次文件占用把测试阶段打回成「测试没通过」。
+        let mut attempts = 0u8;
+        let result = loop {
+            match self
+                .run_test(&format!("test-{round}"), rendered.clone())
+                .await
+            {
+                Ok(result) => break result,
+                Err(err) if attempts == 0 => {
+                    attempts = 1;
+                    self.reporter
+                        .warn(&format!("测试进程启动失败，稍后自动重试一次：{err:#}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+                Err(err) => {
+                    self.state.end_job();
+                    self.stop(format!("测试进程启动失败，可点重试：{err:#}"))?;
+                    return Ok(TestOutcome::Stopped);
+                }
             }
         };
         if result.cancelled {
             self.state.set_test_session(None);
             self.manual_stop("测试执行", "", result.cancelled_by.as_deref())?;
-            return Ok(false);
+            return Ok(TestOutcome::Stopped);
         }
         if let Some(err) = &result.error {
             self.reporter.warn(err);
@@ -1679,7 +1701,6 @@ impl Runner {
                     ("TASK_DIR", &self.ws.display_root()),
                     ("WORK_DIR", &self.ws.code_display()),
                     ("TESTS_FILE", &tests_file),
-                    ("REVIEW_FILE", &review_file),
                     ("TEST_FILE", &test_file),
                     ("TEST_NO", &round.to_string()),
                 ],
@@ -1694,7 +1715,7 @@ impl Runner {
                 Err(err) => {
                     self.state.end_job();
                     self.stop(format!("补写测试报告失败，可点重试：{err:#}"))?;
-                    return Ok(false);
+                    return Ok(TestOutcome::Stopped);
                 }
             }
         }
@@ -1705,7 +1726,7 @@ impl Runner {
                 "测试没有写出报告文件 {}（口头结论不算证据）",
                 self.ws.test_relative(round)
             ))?;
-            return Ok(false);
+            return Ok(TestOutcome::Stopped);
         }
 
         let Some(verdict) = verdict else {
@@ -1714,7 +1735,7 @@ impl Runner {
                 "测试报告没有 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
                 self.ws.test_relative(round)
             ))?;
-            return Ok(false);
+            return Ok(TestOutcome::Stopped);
         };
 
         self.state.end_job();
@@ -1735,7 +1756,11 @@ impl Runner {
         {
             self.append_chat(ChatMessage::new("report", &report));
         }
-        Ok(verdict == CheckVerdict::Pass)
+        Ok(if verdict == CheckVerdict::Pass {
+            TestOutcome::Passed
+        } else {
+            TestOutcome::Failed
+        })
     }
 
     async fn review_loop(&mut self) -> Result<()> {
@@ -1749,27 +1774,33 @@ impl Runner {
 
             if verdict == CheckVerdict::Pass {
                 // 检查通过后再进独立测试阶段：测试只出证据，不通过仍由 PM 裁决。
-                if !self.testing_round(round).await? {
-                    // 测试没通过：不交付，落到下面的打回流程，由 PM 决定改代码还是改用例。
-                    test_failed = true;
-                } else {
-                    // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
-                    self.sync_flags_from_disk();
-                    self.set_status(StageStatus::Delivered, "检查与测试通过，自动交付")?;
-                    if let Err(err) = self.deliver() {
-                        self.reporter
-                            .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+                match self.testing_round().await? {
+                    // 已经 stop() 过：不能再落到打回流程，否则一次基础设施错误会被
+                    // 当成「测试没通过」，白烧一轮开发。
+                    TestOutcome::Stopped => return Ok(()),
+                    TestOutcome::Failed => {
+                        // 测试没通过：不交付，落到下面的打回流程，由 PM 决定改代码还是改用例。
+                        test_failed = true;
                     }
-                    // 检查通过后，让 PM 亲自向用户汇报「做完了」。
-                    // 目标模式下不单独汇报：紧接着的目标追问会把成果汇报一并说掉，
-                    // 而且那句「任务已完成」与「目标还没完成」会互相打脸。
-                    if self.state.goal_active() {
-                        self.reporter.info("目标模式：交付完成，接着核对目标");
-                    } else if let Err(err) = self.report_delivery().await {
-                        self.reporter
-                            .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                    TestOutcome::Passed => {
+                        // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
+                        self.sync_flags_from_disk();
+                        self.set_status(StageStatus::Delivered, "检查与测试通过，自动交付")?;
+                        if let Err(err) = self.deliver() {
+                            self.reporter
+                                .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+                        }
+                        // 检查通过后，让 PM 亲自向用户汇报「做完了」。
+                        // 目标模式下不单独汇报：紧接着的目标追问会把成果汇报一并说掉，
+                        // 而且那句「任务已完成」与「目标还没完成」会互相打脸。
+                        if self.state.goal_active() {
+                            self.reporter.info("目标模式：交付完成，接着核对目标");
+                        } else if let Err(err) = self.report_delivery().await {
+                            self.reporter
+                                .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
 
@@ -1792,7 +1823,10 @@ impl Runner {
             if !self.replan_round(round, test_failed).await? {
                 return Ok(());
             }
-            if !self.fix_round(round, self.state.reject_count).await? {
+            if !self
+                .fix_round(round, self.state.reject_count, test_failed)
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -2209,7 +2243,12 @@ impl Runner {
     }
 
     /// 单轮打回修复。返回 false 表示已停止。
-    async fn fix_round(&mut self, review_round: u32, reject_no: u32) -> Result<bool> {
+    async fn fix_round(
+        &mut self,
+        review_round: u32,
+        reject_no: u32,
+        from_test_fail: bool,
+    ) -> Result<bool> {
         // 开发不再通读整份检查报告：框架只把 PM 写的施工单注入提示词。
         // 这里再兜底一次，避免绕过规划环节或旧会话缺段时发出空指令。
         let review_text =
@@ -2224,7 +2263,11 @@ impl Runner {
 
         self.set_status(
             StageStatus::DevFixing,
-            &format!("第 {reject_no} 次打回修复"),
+            &if from_test_fail {
+                format!("第 {reject_no} 次打回修复（测试未通过）")
+            } else {
+                format!("第 {reject_no} 次打回修复")
+            },
         )?;
         self.state.begin_job("fix", "dev");
         self.save()?;
@@ -2586,7 +2629,11 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
             }
         }
         StageStatus::Testing => Some("检查通过，测试开始按用例验收。".to_string()),
-        StageStatus::DevFixing => Some(format!("检查未通过，开发开始修复：{reason}")),
+        StageStatus::DevFixing => Some(if reason.contains("测试") {
+            format!("测试未通过，开发开始修复：{reason}")
+        } else {
+            format!("检查未通过，开发开始修复：{reason}")
+        }),
         StageStatus::Delivered => {
             if from == StageStatus::Reviewing {
                 Some("检查通过，已自动交付。".to_string())
@@ -2860,6 +2907,26 @@ mod tests {
     fn retry_path_does_not_announce_delivery() {
         assert!(stage_event_text(StageStatus::Delivered, StageStatus::Delivered, "补答").is_none());
         assert!(stage_event_text(StageStatus::Chatting, StageStatus::Chatting, "").is_none());
+    }
+
+    /// 打回事件要按真实原因说：测试失败不能说成「检查未通过」。
+    #[test]
+    fn dev_fixing_event_reports_actual_cause() {
+        let check = stage_event_text(
+            StageStatus::Reviewing,
+            StageStatus::DevFixing,
+            "第 1 次打回修复",
+        )
+        .unwrap();
+        assert!(check.contains("检查未通过"));
+        let test = stage_event_text(
+            StageStatus::Reviewing,
+            StageStatus::DevFixing,
+            "第 1 次打回修复（测试未通过）",
+        )
+        .unwrap();
+        assert!(test.contains("测试未通过"));
+        assert!(!test.contains("检查未通过"));
     }
 
     /// 长跑进程规则必须给出可抄的托管接口，且占位符全部替换干净。

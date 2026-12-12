@@ -39,7 +39,7 @@ const emit = defineEmits<{
   /** 用系统默认文件管理器打开产物目录。 */
   openDir: []
   /** 停止某个角色：pm 停这一轮回复，dev 停开发长任务。 */
-  stopAgent: [target: 'pm' | 'dev']
+  stopAgent: [target: 'pm' | 'dev' | 'test']
   /** 用户手动结束执行清单（清单作废，已完成的记录保留）。 */
   stopPlan: []
   /** 全局技能只能去设置页改：技能页里的「去设置管理」走这里。 */
@@ -540,7 +540,7 @@ const prototypeDir = computed(() => {
 })
 
 interface AgentRow {
-  key: 'pm' | 'dev'
+  key: 'pm' | 'dev' | 'test'
   name: string
   active: boolean
   note: string
@@ -559,6 +559,7 @@ const agents = computed<AgentRow[]>(() => {
   const jobAgent = task?.job?.agent
   const pmActive = (busy && (jobAgent ? jobAgent === 'pm' : /pm/i.test(actor))) || (!busy && chatRunning)
   const devActive = busy && (jobAgent ? jobAgent === 'dev' : /dev|开发/i.test(actor))
+  const testActive = busy && (jobAgent ? jobAgent === 'test' : /test|测试/i.test(actor))
   return [
     {
       key: 'pm',
@@ -578,6 +579,18 @@ const agents = computed<AgentRow[]>(() => {
       active: devActive,
       note: devActive ? '正在执行' : task?.devSessionId ? '空闲 / 可续聊' : '未启动',
       stopTitle: devActive ? '停止开发（任务回到空闲，可重新派单）' : '',
+    },
+    {
+      key: 'test',
+      name: '测试 · 按用例验收',
+      active: testActive,
+      note: testActive
+        ? '正在执行'
+        : task?.testSessionId
+          ? '空闲 / 可续聊'
+          : '未启动',
+      // 测试阶段在开发整链句柄里跑，停止入口暂只保留 PM / 开发两处。
+      stopTitle: '',
     },
   ]
 })
@@ -655,7 +668,7 @@ const planPercent = computed(() =>
       <button
         type="button"
         :class="{ active: tab === 'skills' }"
-        title="本项目的技能：导入、分配给 PM / 开发、删除"
+        title="本项目的技能：导入、分配给 PM / 开发 / 测试、删除"
         @click="emit('tab', 'skills')"
       >
         技能
@@ -675,7 +688,7 @@ const planPercent = computed(() =>
             </span>
           </p>
           <div v-for="agent in agents" :key="agent.key" class="agent-row">
-            <span class="agent-badge" :class="agent.key">{{ agent.key === 'pm' ? 'PM' : 'DEV' }}</span>
+            <span class="agent-badge" :class="agent.key">{{ agent.key.toUpperCase() }}</span>
             <div class="agent-main">
               <p class="agent-name">
                 {{ agent.name }}

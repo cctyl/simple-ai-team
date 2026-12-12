@@ -15,7 +15,7 @@ pub const DB_DIR: &str = "data";
 /// 设置库默认文件名。
 pub const DB_FILE: &str = "ai-team.db";
 /// 当前 schema 版本，写在 SQLite 的 `user_version` 里，升版时按序号递增做迁移。
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// 一个会话的聊天草稿：输入框里还没发出去的文字与待发图片路径。
 ///
@@ -42,6 +42,8 @@ pub struct SkillRecord {
     pub workspace_id: Option<String>,
     pub pm_enabled: bool,
     pub dev_enabled: bool,
+    /// 测试角色是否启用（测试只按用例执行，但可以给它配调试/取证类技能）。
+    pub test_enabled: bool,
     pub created_at: String,
 }
 
@@ -291,7 +293,7 @@ impl SettingsStore {
         let mut stmt = conn.prepare(
             // 同名技能可能同时有全局与项目级两条（created_at 只到秒），
             // 再按 name、source 排，保证顺序稳定，调用方按名字取值时不会跨秒抖动。
-            "SELECT name, source, workspace_id, pm_enabled, dev_enabled, created_at
+            "SELECT name, source, workspace_id, pm_enabled, dev_enabled, test_enabled, created_at
              FROM skills ORDER BY created_at DESC, name, source",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -303,12 +305,13 @@ impl SettingsStore {
                 ws,
                 row.get::<_, i64>(3)? != 0,
                 row.get::<_, i64>(4)? != 0,
-                row.get::<_, String>(5)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, String>(6)?,
             ))
         })?;
         let mut items = Vec::new();
         for row in rows {
-            let (name, source, ws, pm_enabled, dev_enabled, created_at) = row?;
+            let (name, source, ws, pm_enabled, dev_enabled, test_enabled, created_at) = row?;
             let Some(source) = SkillSource::parse(&source) else {
                 continue;
             };
@@ -318,6 +321,7 @@ impl SettingsStore {
                 workspace_id: if ws.is_empty() { None } else { Some(ws) },
                 pm_enabled,
                 dev_enabled,
+                test_enabled,
                 created_at,
             });
         }
@@ -333,8 +337,8 @@ impl SettingsStore {
     ) -> Result<()> {
         let conn = self.connect()?;
         let affected = conn.execute(
-            "INSERT INTO skills (name, source, workspace_id, pm_enabled, dev_enabled, created_at)
-             VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            "INSERT INTO skills (name, source, workspace_id, pm_enabled, dev_enabled, test_enabled, created_at)
+             VALUES (?1, ?2, ?3, 0, 0, 0, ?4)",
             params![
                 name,
                 source.as_str(),
@@ -363,7 +367,7 @@ impl SettingsStore {
         Ok(affected > 0)
     }
 
-    /// 更新某技能对 PM / 开发的勾选；登记行不存在时按给定来源自动登记
+    /// 更新某技能对 PM / 开发 / 测试的勾选；登记行不存在时按给定来源自动登记
     ///（目录已经在库里的技能，勾选即用，不需要单独的「登记」动作）。
     pub fn set_skill_assign(
         &self,
@@ -372,20 +376,23 @@ impl SettingsStore {
         workspace_id: Option<&str>,
         pm: bool,
         dev: bool,
+        test: bool,
     ) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO skills (name, source, workspace_id, pm_enabled, dev_enabled, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO skills (name, source, workspace_id, pm_enabled, dev_enabled, test_enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(name, workspace_id) DO UPDATE SET
                  pm_enabled = excluded.pm_enabled,
-                 dev_enabled = excluded.dev_enabled",
+                 dev_enabled = excluded.dev_enabled,
+                 test_enabled = excluded.test_enabled",
             params![
                 name,
                 source.as_str(),
                 ws_key(workspace_id),
                 pm as i64,
                 dev as i64,
+                test as i64,
                 crate::state::timestamp()
             ],
         )?;
@@ -406,6 +413,7 @@ impl SettingsStore {
                 source: record.source,
                 pm_enabled: record.pm_enabled,
                 dev_enabled: record.dev_enabled,
+                test_enabled: record.test_enabled,
             })
             .collect())
     }
@@ -483,6 +491,12 @@ fn migrate(conn: &Connection) -> Result<()> {
                  created_at   TEXT NOT NULL,
                  PRIMARY KEY (name, workspace_id)
              );",
+        )?;
+    }
+    if version < 5 {
+        // 测试角色也能分配技能：旧库补一列，默认不勾选。
+        conn.execute_batch(
+            "ALTER TABLE skills ADD COLUMN test_enabled INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     if version < SCHEMA_VERSION {
@@ -652,7 +666,7 @@ mod tests {
 
         // 勾选只影响目标行：全局勾选对所有工作区生效，项目级只影响本工作区。
         store
-            .set_skill_assign("debugging", SkillSource::Global, None, true, false)
+            .set_skill_assign("debugging", SkillSource::Global, None, true, false, false)
             .unwrap();
         store
             .set_skill_assign(
@@ -661,11 +675,12 @@ mod tests {
                 Some("ws-2"),
                 false,
                 true,
+                false,
             )
             .unwrap();
         // 磁盘上已有但未登记的技能，勾选即自动登记（upsert）。
         store
-            .set_skill_assign("hand-made", SkillSource::Global, None, true, true)
+            .set_skill_assign("hand-made", SkillSource::Global, None, true, true, false)
             .unwrap();
         let hand_made = store
             .assignments_for_workspace("ws-1")

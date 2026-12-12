@@ -135,6 +135,10 @@ export interface Task {
   maxRejectCount: number
   pmSessionId: string
   devSessionId?: string | null
+  /** 测试角色的独立会话；没跑过测试为 null。 */
+  testSessionId?: string | null
+  /** 测试角色绑定的 CLI 类型（没单独配时跟随开发）。 */
+  testCli?: CliKind
   /** 会话绑定的 PM / 开发 CLI 类型（建立会话时写死）。 */
   pmCli: CliKind
   devCli: CliKind
@@ -357,6 +361,7 @@ export interface SkillInfo {
   files: number
   pmEnabled: boolean
   devEnabled: boolean
+  testEnabled: boolean
   /** 登记行是否存在（磁盘上有、库里没登记的目录也会出现在工作区列表里）。 */
   registered: boolean
   onDisk: boolean
@@ -712,10 +717,10 @@ export const api = {
     }),
   deleteSkill: (name: string) => request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   /** 全局技能分配：一处勾选所有项目生效。 */
-  assignSkill: (name: string, pm: boolean, dev: boolean) =>
+  assignSkill: (name: string, pm: boolean, dev: boolean, test: boolean) =>
     request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}/assign`, {
       method: 'PUT',
-      body: JSON.stringify({ pm, dev }),
+      body: JSON.stringify({ pm, dev, test }),
     }),
   /** 本工作区已加载的技能副本（右侧面板数据源，磁盘实际内容）。 */
   workspaceSkills: (id: string) =>
@@ -733,9 +738,9 @@ export const api = {
       method: 'DELETE',
     }),
   /** 项目级技能分配：仅本工作区生效。 */
-  assignWorkspaceSkill: (id: string, name: string, pm: boolean, dev: boolean) =>
+  assignWorkspaceSkill: (id: string, name: string, pm: boolean, dev: boolean, test: boolean) =>
     request<{ ok: boolean }>(`/workspaces/${id}/skills/${encodeURIComponent(name)}/assign`, {
       method: 'PUT',
-      body: JSON.stringify({ pm, dev }),
+      body: JSON.stringify({ pm, dev, test }),
     }),
 }

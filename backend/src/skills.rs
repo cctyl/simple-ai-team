@@ -42,6 +42,7 @@ pub struct SkillAssignment {
     pub source: SkillSource,
     pub pm_enabled: bool,
     pub dev_enabled: bool,
+    pub test_enabled: bool,
 }
 
 impl SkillAssignment {
@@ -49,8 +50,7 @@ impl SkillAssignment {
         match role {
             Role::Pm => self.pm_enabled,
             Role::Dev => self.dev_enabled,
-            // 测试只按用例执行，不注入技能（避免它改代码或另起一套流程）。
-            Role::Test => false,
+            Role::Test => self.test_enabled,
         }
     }
 }
@@ -198,7 +198,9 @@ pub fn rebuild_workspace(
     // 本次应得的：任一角色勾选的全局技能（副本共享，角色过滤在清单阶段做）。
     let desired: HashSet<String> = assignments
         .iter()
-        .filter(|a| a.source == SkillSource::Global && (a.pm_enabled || a.dev_enabled))
+        .filter(|a| {
+            a.source == SkillSource::Global && (a.pm_enabled || a.dev_enabled || a.test_enabled)
+        })
         .map(|a| a.name.clone())
         .collect();
 
@@ -425,6 +427,7 @@ mod tests {
             source,
             pm_enabled: pm,
             dev_enabled: dev,
+            test_enabled: false,
         }
     }
 

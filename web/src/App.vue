@@ -1420,8 +1420,13 @@ async function generateContext() {
  *   或 PM 侧长任务（写文档/画原型/检查/说明书）；后端按实际在跑的路由；
  * - `stopDev`：遥测面板开发者卡片上的停止键 → 停开发长任务。
  */
-async function stopTask(target: 'pm' | 'dev') {
+async function stopTask(target: 'pm' | 'dev' | 'test') {
   if (!currentId.value) return
+  // 测试阶段跑在开发整链的句柄里，停止入口只有 PM / 开发两处；这里兜底避免误发请求。
+  if (target === 'test') {
+    notify('测试阶段随开发整链执行，请用 PM 或开发一侧的停止键')
+    return
+  }
   try {
     await api.stopTask(currentId.value, target)
     notify(

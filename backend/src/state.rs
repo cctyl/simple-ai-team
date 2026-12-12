@@ -841,13 +841,32 @@ impl TaskState {
         let tmp = state_path.with_extension("json.tmp");
         std::fs::write(&tmp, text)
             .with_context(|| format!("写入临时状态文件失败：{}", tmp.display()))?;
-        if state_path.exists() {
-            std::fs::remove_file(state_path)
-                .with_context(|| format!("覆盖旧状态文件失败：{}", state_path.display()))?;
+        // Windows 上「删旧 → rename」两步都可能撞上瞬时占用（杀软扫描、索引、编辑器句柄），
+        // 表现为 `os error 32`。先试 rename 直接覆盖（只有一个替换动作），失败再退回
+        // 删旧 + rename，并对每次尝试做短退避：实测重试一次就能过去，不该让一次瞬时
+        // 占用把整个测试阶段打断。
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..6u64 {
+            let result = match std::fs::rename(&tmp, state_path) {
+                Ok(()) => Ok(()),
+                Err(rename_err) if state_path.exists() => match std::fs::remove_file(state_path) {
+                    Ok(()) => std::fs::rename(&tmp, state_path),
+                    Err(_) => Err(rename_err),
+                },
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 5 {
+                        std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
         }
-        std::fs::rename(&tmp, state_path)
-            .with_context(|| format!("重命名状态文件失败：{}", state_path.display()))?;
-        Ok(())
+        Err(anyhow::Error::new(last_err.expect("至少尝试过一次")))
+            .with_context(|| format!("覆盖旧状态文件失败：{}", state_path.display()))
     }
 
     /// 从磁盘读状态；`state.json` 不存在但上次原子写的 `.json.tmp` 还在时，

@@ -313,18 +313,22 @@ const busy = computed(() => Boolean(props.task?.busy))
  * `job` 缺失但状态是 busy 时返回 null，下面两边都按「在跑」处理（保守）：
  * 宁可多禁一个按钮，也别让两个进程同时写同一个会话。
  */
-const jobAgent = computed<'pm' | 'dev' | null>(() => {
+const jobAgent = computed<'pm' | 'dev' | 'test' | null>(() => {
   const agent = props.task?.job?.agent
-  return agent === 'pm' || agent === 'dev' ? agent : null
+  return agent === 'pm' || agent === 'dev' || agent === 'test' ? agent : null
 })
+/** 测试侧在跑：独立验收阶段。 */
+const testRunning = computed(() => busy.value && jobAgent.value === 'test')
 /** 开发侧在跑：开发长任务（含整链里的修复阶段）。 */
-const devRunning = computed(() => busy.value && jobAgent.value !== 'pm')
-/** PM 侧在跑：回复聊天，或 PM 自己的长任务。开发在跑时 PM 是空闲的。 */
+const devRunning = computed(
+  () => busy.value && jobAgent.value !== 'pm' && jobAgent.value !== 'test',
+)
+/** PM 侧在跑：回复聊天，或 PM 自己的长任务。开发/测试在跑时 PM 是空闲的。 */
 const pmRunning = computed(
   () =>
     Boolean(props.sending) ||
     Boolean(props.task?.chatRunning) ||
-    (busy.value && jobAgent.value !== 'dev'),
+    (busy.value && jobAgent.value !== 'dev' && jobAgent.value !== 'test'),
 )
 // 聊天框旁的停止键 = 「停 PM 名下的一切」：PM 正在回复聊天，或 PM 侧长任务
 // （写文档 / 画原型 / 检查 / 说明书）在跑时都出现。开发在遥测面板有自己的停止键。
@@ -508,7 +512,7 @@ interface TraceRow {
   text: string
   /** 弹窗里才看的完整命令，没有就是 null。 */
   detail: string | null
-  agent: 'pm' | 'dev' | 'frame'
+  agent: 'pm' | 'dev' | 'test' | 'frame'
   kind: string
 }
 
@@ -560,15 +564,16 @@ async function copyTrace() {
  * 其余事件为空（框架发起，如派工单写入、拉起子进程），显示成中性的「框架」，
  * 不再兜底归给 PM。旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
  */
-function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'frame' {
+function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'test' | 'frame' {
   const raw = (event.agent ?? '').trim().toLowerCase()
   if (raw === 'dev' || raw === '开发') return 'dev'
+  if (raw === 'test' || raw === '测试') return 'test'
   if (raw === 'pm') return 'pm'
   return 'frame'
 }
 
 function agentLabel(agent: TraceRow['agent']): string {
-  return agent === 'dev' ? '开发' : agent === 'pm' ? 'PM' : '框架'
+  return agent === 'dev' ? 'DEV' : agent === 'test' ? 'TEST' : agent === 'pm' ? 'PM' : 'SYS'
 }
 
 const traceRows = computed<TraceRow[]>(() =>
@@ -606,9 +611,17 @@ const flowStage = computed(() => {
 })
 
 const flowCounts = computed(() => {
-  const c = { pm: 0, dev: 0, test: 0 }
+  const c = { pm: 0, review: 0, dev: 0, test: 0 }
   for (const record of props.promptRecords) {
-    if (record.role === 'pm' || record.role === 'dev' || record.role === 'test') c[record.role] += 1
+    if (record.role === 'pm') {
+      // PM 的检查注入单独算：request/plan 阶段算「派单」，review 阶段算「检查」。
+      if (record.stage.startsWith('review')) c.review += 1
+      else c.pm += 1
+    } else if (record.role === 'dev') {
+      c.dev += 1
+    } else if (record.role === 'test') {
+      c.test += 1
+    }
   }
   return c
 })
@@ -616,9 +629,9 @@ const flowCounts = computed(() => {
 const flowNodes = computed(() => [
   { key: 'user', label: '用户', sub: '提需求', count: 0 },
   { key: 'pm', label: 'PM', sub: '需求/拆步/派单', count: flowCounts.value.pm },
-  { key: 'dev', label: '开发', sub: '实现 + REPORT', count: flowCounts.value.dev },
-  { key: 'review', label: 'PM 检查', sub: 'REVIEW + CHECK', count: flowCounts.value.pm },
-  { key: 'test', label: '测试', sub: 'TEST + CHECK', count: flowCounts.value.test },
+  { key: 'dev', label: 'DEV', sub: '实现 + REPORT', count: flowCounts.value.dev },
+  { key: 'review', label: 'PM 检查', sub: 'REVIEW + CHECK', count: flowCounts.value.review },
+  { key: 'test', label: 'TEST', sub: 'TEST + CHECK', count: flowCounts.value.test },
   { key: 'deliver', label: '交付', sub: 'DELIVERY', count: 0 },
 ])
 
@@ -711,8 +724,8 @@ const now = ref(Date.now())
 const busySince = ref(Date.now())
 let ticker: number | undefined
 
-/** 本会话此刻有没有进程在跑：开发长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
-const running = computed(() => pmRunning.value || devRunning.value)
+/** 本会话此刻有没有进程在跑：开发/测试长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
+const running = computed(() => pmRunning.value || devRunning.value || testRunning.value)
 
 /**
  * 本轮开始时的轨迹总数。
@@ -1056,6 +1069,20 @@ function onKeydown(event: KeyboardEvent) {
 
 <template>
   <section class="chat">
+    <!-- 角色调用流程：一行显示「现在轮到谁、在做什么」，任何页签都可见 -->
+    <div v-if="task" class="flow-strip" :title="`当前：${flowCurrent}`">
+      <span class="flow-now">当前：{{ flowCurrent }}</span>
+      <span class="flow-sep"></span>
+      <template v-for="(node, index) in flowNodes" :key="node.key">
+        <span
+          class="flow-node"
+          :class="{ current: node.key === flowStage, seen: node.count > 0 }"
+          :title="node.count ? `${node.sub}：${node.count} 次提示词注入` : node.sub"
+        >{{ node.label }}</span>
+        <span v-if="index < flowNodes.length - 1" class="flow-arrow">→</span>
+      </template>
+    </div>
+
     <div class="chat-tabs">
       <button type="button" class="ctab" :class="{ on: tab === 'chat' }" @click="tab = 'chat'">
         对话 <span class="n">{{ counts.chat }}</span>
@@ -1142,40 +1169,13 @@ function onKeydown(event: KeyboardEvent) {
 
         <!-- 提示词：框架注入给 agent 的完整提示词，一行一次注入，点开看全文与变量 -->
         <template v-else-if="tab === 'prompt'">
-          <div v-if="task" class="flow-card">
-            <div class="flow-head">
-              <span class="flow-title">角色调用流程</span>
-              <span class="flow-now">当前：{{ flowCurrent }}</span>
-            </div>
-            <div class="flow-line">
-              <template v-for="(node, index) in flowNodes" :key="node.key">
-                <div
-                  class="flow-node"
-                  :class="{
-                    current: node.key === flowStage,
-                    seen: node.count > 0,
-                    plain: node.key === 'user' || node.key === 'deliver',
-                  }"
-                >
-                  <span class="flow-name">{{ node.label }}</span>
-                  <span class="flow-sub">{{ node.sub }}</span>
-                  <span class="flow-count">{{ node.count ? `${node.count} 次注入` : '—' }}</span>
-                </div>
-                <span v-if="index < flowNodes.length - 1" class="flow-arrow">→</span>
-              </template>
-            </div>
-            <div class="flow-legend">
-              <span class="flow-edge">→ 正常流转</span>
-              <span class="flow-edge back">⟲ 打回 / 测试失败：回到 PM 裁决，再派开发</span>
-            </div>
-          </div>
 
           <div class="prompt-toolbar">
             <div class="pseg" role="group" aria-label="按角色筛选">
               <button type="button" :class="{ on: promptRole === 'all' }" @click="promptRole = 'all'">全部</button>
               <button type="button" :class="{ on: promptRole === 'pm' }" @click="promptRole = 'pm'">PM</button>
-              <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">开发</button>
-              <button type="button" :class="{ on: promptRole === 'test' }" @click="promptRole = 'test'">测试</button>
+              <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">DEV</button>
+              <button type="button" :class="{ on: promptRole === 'test' }" @click="promptRole = 'test'">TEST</button>
             </div>
             <div v-if="promptCliOptions.length" class="pseg" role="group" aria-label="按 CLI 筛选">
               <button type="button" :class="{ on: promptCli === 'all' }" @click="promptCli = 'all'">全部 CLI</button>
@@ -1231,7 +1231,7 @@ function onKeydown(event: KeyboardEvent) {
                 @keydown.space.prevent="togglePrompt(record)"
               >
                 <span class="prompt-time">{{ promptTime(record.at) }}</span>
-                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : record.role === 'dev' ? '开发' : '测试' }}</span>
+                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : record.role === 'dev' ? 'DEV' : 'TEST' }}</span>
                 <span class="prompt-cli">{{ record.cli }}</span>
                 <span class="prompt-tpl">{{ record.template }}</span>
                 <span class="prompt-summary">{{ promptSummary(record) }}</span>
@@ -1522,9 +1522,11 @@ function onKeydown(event: KeyboardEvent) {
               ? '先选择或新建会话'
               : sending || task?.chatRunning
                 ? 'PM 正在回复，再发会排队，等这条说完自动发'
-                : busy
-                  ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
-                  : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
+                : testRunning
+                  ? '测试正在按用例验收；可以直接问 PM，但 PM 只回答、不改任务'
+                  : busy
+                    ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
+                    : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
           "
           @keydown="onKeydown"
           @paste="onPaste"

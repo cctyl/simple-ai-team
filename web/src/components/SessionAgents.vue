@@ -324,7 +324,7 @@ onBeforeUnmount(() => {
           <span class="model-name">{{ pmLabel }}</span>
         </span>
         <span class="agents-row">
-          <span class="role-dot dev">开</span>
+          <span class="role-dot dev">DEV</span>
           <span class="model-name">{{ devLabel }}</span>
         </span>
       </span>
@@ -387,7 +387,7 @@ onBeforeUnmount(() => {
 
         <section class="agent-block">
           <div class="agent-head">
-            <span class="role-dot dev">开发</span>
+            <span class="role-dot dev">DEV</span>
             <span class="agent-role">开发（在项目目录里写代码）</span>
             <button
               type="button"

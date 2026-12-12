@@ -65,21 +65,23 @@ async function load() {
 }
 
 /** 勾选即生效：全局技能对所有项目生效，项目级只作用于本工作区（勾选顺带登记）。 */
-async function toggleAssign(skill: SkillInfo, role: 'pm' | 'dev') {
+async function toggleAssign(skill: SkillInfo, role: 'pm' | 'dev' | 'test') {
   const next = {
     pm: role === 'pm' ? !skill.pmEnabled : skill.pmEnabled,
     dev: role === 'dev' ? !skill.devEnabled : skill.devEnabled,
+    test: role === 'test' ? !skill.testEnabled : skill.testEnabled,
   }
   error.value = ''
   try {
     if (props.scope === 'global') {
-      await api.assignSkill(skill.name, next.pm, next.dev)
+      await api.assignSkill(skill.name, next.pm, next.dev, next.test)
     } else {
       await api.assignWorkspaceSkill(
         props.workspaceId as string,
         skill.name,
         next.pm,
         next.dev,
+        next.test,
       )
     }
   } catch (err) {
@@ -273,10 +275,11 @@ onUnmounted(() => {
           </p>
         </div>
         <div class="role-assign">
-          <span class="assign-label">{{ skill.pmEnabled || skill.devEnabled ? '已分配' : '未分配' }}</span>
+          <span class="assign-label">{{ skill.pmEnabled || skill.devEnabled || skill.testEnabled ? '已分配' : '未分配' }}</span>
           <div class="role-chips">
             <span class="role-chip static" :class="{ on: skill.pmEnabled, pm: skill.pmEnabled }">PM</span>
             <span class="role-chip static" :class="{ on: skill.devEnabled, dev: skill.devEnabled }">DEV</span>
+            <span class="role-chip static" :class="{ on: skill.testEnabled, test: skill.testEnabled }">TEST</span>
           </div>
         </div>
       </div>
@@ -332,6 +335,14 @@ onUnmounted(() => {
             @click="toggleAssign(skill, 'dev')"
           >
             DEV
+          </button>
+          <button
+            type="button"
+            class="role-chip"
+            :class="{ on: skill.testEnabled, test: skill.testEnabled }"
+            @click="toggleAssign(skill, 'test')"
+          >
+            TEST
           </button>
         </div>
       </div>
@@ -609,6 +620,12 @@ onUnmounted(() => {
   color: var(--dev);
 }
 
+.role-chip.on.test {
+  background: var(--test-soft);
+  border-color: var(--test);
+  color: var(--test);
+}
+
 /* 只读展示的角色胶囊：能看出分给了谁，但点不动 */
 .role-chip.static {
   cursor: default;
@@ -627,6 +644,11 @@ onUnmounted(() => {
 .role-chip.static.on.dev:hover {
   border-color: var(--dev);
   color: var(--dev);
+}
+
+.role-chip.static.on.test:hover {
+  border-color: var(--test);
+  color: var(--test);
 }
 
 .btn-import {

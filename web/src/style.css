@@ -29,6 +29,9 @@
   --pm-soft: #eeedfd;
   --dev: #0e9f6e;
   --dev-soft: #e3f5ee;
+  /* 测试角色：琥珀色，与 PM 的紫、开发的绿区分开 */
+  --test: #b45309;
+  --test-soft: #fdf3e3;
   --ok: #0e9f6e;
   --ok-soft: #e3f5ee;
   --warn: #b45309;
@@ -3754,6 +3757,12 @@ body.panel-resizing {
   color: var(--dev);
 }
 
+.agent-badge.test {
+  background: var(--test-soft);
+  border: 1px solid #f5d9b8;
+  color: var(--test);
+}
+
 .agent-main {
   min-width: 0;
   flex: 1;
@@ -5160,108 +5169,60 @@ body.panel-resizing {
   border-color: #a9d9b8;
 }
 
-/* ---------- 提示词页签：注入记录 ---------- */
+/* ---------- 角色调用流程：页签上方的一行条 ---------- */
 
-/* 角色调用流程：PM → 开发 → 检查 → 测试 → 交付，当前节点高亮 */
-.flow-card {
-  margin: 8px 2px 4px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: linear-gradient(180deg, #fbfdff, #f6fafd);
-}
-
-.flow-head {
+/* 只显示「当前轮到谁」与节点顺序，放在「对话 / 轨迹 / 提示词」上方，任何页签都可见。 */
+.flow-strip {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.flow-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--fg);
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  font-size: 11.5px;
+  color: var(--muted-fg);
+  overflow: hidden;
+  flex: none;
 }
 
 .flow-now {
-  font-size: 12px;
-  color: var(--muted-fg);
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
-.flow-line {
-  display: flex;
-  align-items: stretch;
-  gap: 4px;
-  flex-wrap: wrap;
+.flow-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-2);
+  flex: none;
 }
 
 .flow-node {
-  flex: 1 1 96px;
-  min-width: 92px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-2);
-  border-radius: 10px;
-  background: var(--card);
-  opacity: 0.62;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--faint);
+  white-space: nowrap;
 }
 
 .flow-node.seen {
-  opacity: 1;
-  border-color: #cfe3f5;
-  background: #f5faff;
-}
-
-.flow-node.plain {
-  opacity: 0.85;
-  background: #fafafa;
+  color: var(--muted-fg);
+  background: var(--bg-soft);
+  border-color: var(--border);
 }
 
 .flow-node.current {
-  opacity: 1;
-  border-color: #2f6fed;
-  background: #eef5ff;
-  box-shadow: 0 0 0 2px rgba(47, 111, 237, 0.12);
-}
-
-.flow-name {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--fg);
-}
-
-.flow-sub {
-  font-size: 11px;
-  color: var(--muted-fg);
-}
-
-.flow-count {
-  font-size: 11px;
   color: #2f6fed;
-  font-variant-numeric: tabular-nums;
+  background: #eef5ff;
+  border-color: #bed3ff;
+  font-weight: 700;
 }
 
 .flow-arrow {
-  align-self: center;
   color: var(--faint);
-  font-size: 14px;
-  padding: 0 1px;
-}
-
-.flow-legend {
-  display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin-top: 8px;
   font-size: 11px;
-  color: var(--muted-fg);
-}
-
-.flow-edge.back {
-  color: #b26a00;
 }
 
 /* 工具栏：角色 / CLI 分段筛选 + 刷新 + 搜索 */
