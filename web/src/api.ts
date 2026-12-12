@@ -241,8 +241,8 @@ export interface PromptRecord {
   seq: number
   /** 注入时刻（本地时间，含日期）。 */
   at: string
-  /** 角色：pm / dev。 */
-  role: 'pm' | 'dev'
+  /** 角色：pm / dev / test。 */
+  role: 'pm' | 'dev' | 'test'
   /** 实际启动的 CLI：pi / codebuddy / opencode … */
   cli: string
   /** 日志阶段名（chat、dev-2、review-1 …）。 */

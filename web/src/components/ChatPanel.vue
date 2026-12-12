@@ -591,6 +591,42 @@ const counts = computed(() => ({
   trace: props.traceTotal,
   prompt: props.promptRecords.length,
 }))
+
+/**
+ * 角色调用流程：把 PM / 开发 / 检查 / 测试 / 交付串成一条流水线，
+ * 当前所在节点高亮，注入次数来自提示词记录（pm / dev / test）。
+ */
+const flowStage = computed(() => {
+  const s = props.task?.status
+  if (s === 'devRunning' || s === 'devFixing') return 'dev'
+  if (s === 'reviewing') return 'review'
+  if (s === 'testing') return 'test'
+  if (s === 'delivered') return 'deliver'
+  return 'pm'
+})
+
+const flowCounts = computed(() => {
+  const c = { pm: 0, dev: 0, test: 0 }
+  for (const record of props.promptRecords) {
+    if (record.role === 'pm' || record.role === 'dev' || record.role === 'test') c[record.role] += 1
+  }
+  return c
+})
+
+const flowNodes = computed(() => [
+  { key: 'user', label: '用户', sub: '提需求', count: 0 },
+  { key: 'pm', label: 'PM', sub: '需求/拆步/派单', count: flowCounts.value.pm },
+  { key: 'dev', label: '开发', sub: '实现 + REPORT', count: flowCounts.value.dev },
+  { key: 'review', label: 'PM 检查', sub: 'REVIEW + CHECK', count: flowCounts.value.pm },
+  { key: 'test', label: '测试', sub: 'TEST + CHECK', count: flowCounts.value.test },
+  { key: 'deliver', label: '交付', sub: 'DELIVERY', count: 0 },
+])
+
+const flowCurrent = computed(() => {
+  if (!props.task) return '未选择会话'
+  const job = props.task.job?.label ? ` · ${props.task.job.label}` : ''
+  return `${props.task.statusLabel}${job}`
+})
 /** 上方还有更早的轨迹可翻。 */
 const traceHasOlder = computed(() => props.traceStart > 0)
 /** 下方还有更新的轨迹可翻。 */
@@ -598,7 +634,7 @@ const traceHasNewer = computed(() => props.traceStart + props.events.length < pr
 
 /* ---------- 提示词页签：注入记录的本地筛选、展开与复制 ---------- */
 
-const promptRole = ref<'all' | 'pm' | 'dev'>('all')
+const promptRole = ref<'all' | 'pm' | 'dev' | 'test'>('all')
 const promptCli = ref('all')
 const promptQuery = ref('')
 /** 当前展开哪条记录（按 seq 定位，同一时刻只展开一条）。 */
@@ -1106,11 +1142,40 @@ function onKeydown(event: KeyboardEvent) {
 
         <!-- 提示词：框架注入给 agent 的完整提示词，一行一次注入，点开看全文与变量 -->
         <template v-else-if="tab === 'prompt'">
+          <div v-if="task" class="flow-card">
+            <div class="flow-head">
+              <span class="flow-title">角色调用流程</span>
+              <span class="flow-now">当前：{{ flowCurrent }}</span>
+            </div>
+            <div class="flow-line">
+              <template v-for="(node, index) in flowNodes" :key="node.key">
+                <div
+                  class="flow-node"
+                  :class="{
+                    current: node.key === flowStage,
+                    seen: node.count > 0,
+                    plain: node.key === 'user' || node.key === 'deliver',
+                  }"
+                >
+                  <span class="flow-name">{{ node.label }}</span>
+                  <span class="flow-sub">{{ node.sub }}</span>
+                  <span class="flow-count">{{ node.count ? `${node.count} 次注入` : '—' }}</span>
+                </div>
+                <span v-if="index < flowNodes.length - 1" class="flow-arrow">→</span>
+              </template>
+            </div>
+            <div class="flow-legend">
+              <span class="flow-edge">→ 正常流转</span>
+              <span class="flow-edge back">⟲ 打回 / 测试失败：回到 PM 裁决，再派开发</span>
+            </div>
+          </div>
+
           <div class="prompt-toolbar">
             <div class="pseg" role="group" aria-label="按角色筛选">
               <button type="button" :class="{ on: promptRole === 'all' }" @click="promptRole = 'all'">全部</button>
               <button type="button" :class="{ on: promptRole === 'pm' }" @click="promptRole = 'pm'">PM</button>
               <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">开发</button>
+              <button type="button" :class="{ on: promptRole === 'test' }" @click="promptRole = 'test'">测试</button>
             </div>
             <div v-if="promptCliOptions.length" class="pseg" role="group" aria-label="按 CLI 筛选">
               <button type="button" :class="{ on: promptCli === 'all' }" @click="promptCli = 'all'">全部 CLI</button>
@@ -1166,7 +1231,7 @@ function onKeydown(event: KeyboardEvent) {
                 @keydown.space.prevent="togglePrompt(record)"
               >
                 <span class="prompt-time">{{ promptTime(record.at) }}</span>
-                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : '开发' }}</span>
+                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : record.role === 'dev' ? '开发' : '测试' }}</span>
                 <span class="prompt-cli">{{ record.cli }}</span>
                 <span class="prompt-tpl">{{ record.template }}</span>
                 <span class="prompt-summary">{{ promptSummary(record) }}</span>
