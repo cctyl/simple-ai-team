@@ -325,6 +325,16 @@ mod tests {
         assert!(CONTROL_RULE.contains("new_session: true"));
     }
 
+    /// 报告必须在「没做完」时也落盘：这条规则在精简提示词时被删过，
+    /// 结果是长任务开发跑到底也不写报告，框架永远进不了检查/测试。
+    #[test]
+    fn dev_prompts_require_report_even_when_unfinished() {
+        assert!(DEV_IMPLEMENT.contains("无论有没有做完"));
+        assert!(DEV_IMPLEMENT.contains("没写报告就等于本轮没发生"));
+        assert!(DEV_FIX.contains("无论有没有修完"));
+        assert!(DEV_FIX.contains("没写报告就等于本轮没发生"));
+    }
+
     /// 测试阶段提示词：逐条执行、只写测试报告、结论行固定。
     #[test]
     fn test_stage_prompt_executes_each_case() {
