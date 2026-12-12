@@ -610,6 +610,14 @@ const planProgress = computed(() => {
   return { done, total: planSteps.value.length, remaining: planSteps.value.length - done }
 })
 
+/** 当前步：正在进行的优先，否则第一个没完成的；全部完成时为 null。 */
+const planCurrent = computed(
+  () =>
+    planSteps.value.find((step) => step.status === 'doing') ??
+    planSteps.value.find((step) => step.status !== 'done') ??
+    null,
+)
+
 const PLAN_STATUS_TEXT: Record<'active' | 'completed' | 'abandoned', string> = {
   active: '进行中',
   completed: '已完成',
@@ -720,6 +728,9 @@ const planPercent = computed(() =>
                 <template v-if="planProgress.remaining">
                   · 还剩 {{ planProgress.remaining }} 步
                 </template>
+                <template v-if="planCurrent">
+                  · 当前第 {{ planCurrent.id }} 步：{{ planCurrent.title }}
+                </template>
               </p>
             </div>
             <button
@@ -751,6 +762,7 @@ const planPercent = computed(() =>
                 <p class="plan-step-meta">
                   <span v-if="step.acceptance" class="plan-ac">{{ step.acceptance }}</span>
                   <span>{{ STEP_STATUS_TEXT[step.status] }}</span>
+                  <span v-if="step.reviewNo">· 检查 REVIEW-{{ step.reviewNo }}</span>
                   <span v-if="step.note">· {{ step.note }}</span>
                 </p>
                 <p v-if="step.evidence.length" class="plan-evidence">

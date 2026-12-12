@@ -8,11 +8,11 @@
 
 | 文件 | 用途 | 占位符 | 使用位置 |
 | --- | --- | --- | --- |
-| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `SKILL_BRIEF` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
+| `pm_chat.md` | PM 聊天 / 只读问答入口 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `PROTOTYPE_DIR` `STATUS` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` `DOC_EDIT_RULE` `ACTION_RULE` `GOAL_NOTE` `PLAN_NOTE` `SKILL_BRIEF` `RECENT` `HISTORY` `MESSAGE` | `orchestrator.rs::chat_inner`，每轮聊天整体重渲染 |
 | `pm_docs.md` | 生成三份需求文档，并额外产出复杂任务的测试用例 `TESTS.md` | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `GOAL` | 文档生成阶段，校验失败重试时配合 `retry_docs.md` |
 | `pm_prototype.md` | 生成原型交接包（HTML + tokens.css + DESIGN.md） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | 原型生成阶段，校验失败重试时配合 `retry_prototype.md` |
 | `pm_context.md` | 生成/更新项目 `AGENTS.md` | `WORK_DIR` `AGENTS_FILE` `EXISTING_RULE` | 说明书阶段，校验失败重试时配合 `retry_context.md` |
-| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md`；按 `TESTS.md` 逐条执行测试用例并写「测试用例执行」表；这是审计/裁定记录，不是给开发的施工单；截图类 AC 必须检查界面元素完整性 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` | 验收阶段 |
+| `pm_review.md` | PM 验收检查并写 `REVIEW-n.md`；有执行清单时只判当前步；按 `TESTS.md` 逐条执行测试用例并写「测试用例执行」表；这是审计/裁定记录，不是给开发的施工单；截图类 AC 必须检查界面元素完整性 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `REVIEW_DIR` `REVIEW_NO` `VERDICT` `STEP_SCOPE` | 验收阶段 |
 | `pm_replan.md` | 检查不通过后的规划：在 `REVIEW-n.md` 里写四节《本轮开发指令》（本轮只做 / 怎么做 / 验收 / 不要做，≤1,200 字）和 `## 决策依据（审计）`，并决定打回/结束；可修订写错的 `TESTS.md`（须留痕） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `PREV_REVIEW_FILE` `PREV_REPORT_FILE` `GOAL` | 验收不通过后、开发修复前 |
 | `pm_recheck.md` | 未解析到 CHECK 结论时补发格式要求 | `REVIEW_FILE` | 验收阶段补发 |
 | `pm_review_remind.md` | 提醒 PM 补写检查报告文件 | `REVIEW_FILE` `REVIEW_NO` `WORK_DIR` | 验收阶段补发 |
@@ -22,9 +22,9 @@
 | `pm_test_fail_note.md` | 测试未通过时的规划补充：检查已 PASS 不许改，只决定改代码/改用例/接受风险 | `REVIEW_FILE` `TEST_FILE` `TESTS_FILE` | 测试 FAIL 后追加在 `pm_replan.md` 渲染结果之后 |
 | `pm_deliver.md` | 交付后向用户汇报 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `REPORT_FILE` `FIRST_REPORT_FILE` `REVIEW_LIST` | 交付阶段（非目标模式；目标模式由 `pm_goal_check.md` 一并汇报） |
 | `pm_goal_check.md` | 目标模式追问：对照目标核对成果，宣告达成（末行 `GOAL: DONE`）或安排下一步；有执行清单时一并注入清单片段 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `GOAL` `PLAN_BLOCK` `RECENT` `HISTORY` | 目标开启时追问一次；此后每个长任务正常结束后追问一次 |
-| `pm_plan_check.md` | 执行清单追问：没有目标模式时，按清单提醒 PM 推进当前步（做完标完成 / 继续派活 / 标卡住） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PLAN_BLOCK` `RECENT` `HISTORY` | 清单进行中且无目标时，每个长任务正常结束后追问一次 |
-| `dev_implement.md` | 开发首次实现（一页：工作目录 + 先读 + 硬约束 + 任务 + 四段报告）；任务书「## 硬约束」原文直接注入 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `HARD_RULES` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
-| `dev_fix.md` | 开发按《本轮开发指令》修复（一页 + 四段报告）；指令与硬约束直接注入，开发不再通读 `REVIEW-n.md` | `WORK_DIR` `DOCS_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `DEV_INSTRUCTION` `HARD_RULES` `REJECT_COUNT` `BACKGROUND_RULE` | 打回修复阶段 |
+| `pm_plan_check.md` | 执行清单追问：当前步结束后让 PM 派下一步（一次只派一步，只写这一步范围）；完成由框架按检查结论自动标记，PM 不打勾 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PLAN_BLOCK` `RECENT` `HISTORY` | 清单进行中且无目标时，每个长任务正常结束后追问一次 |
+| `dev_implement.md` | 开发首次实现（一页：本轮范围 + 工作目录 + 先读任务书 + 硬约束 + 任务 + 四段报告）；**不含需求文档路径**；任务书「## 硬约束」原文直接注入 | `TASK_DIR` `WORK_DIR` `ASSIGN_FILE` `REPORT_FILE` `HARD_RULES` `STEP_BRIEF` `BACKGROUND_RULE` | 开发实现阶段，渲染后追加 `dev_delivery_boundary.md` |
+| `dev_fix.md` | 开发按《本轮开发指令》修复（一页 + 四段报告）；指令、本轮范围与硬约束直接注入，开发不再通读 `REVIEW-n.md`，也不给需求文档 | `WORK_DIR` `ASSIGN_FILE` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `DEV_INSTRUCTION` `HARD_RULES` `REJECT_COUNT` `STEP_BRIEF` `BACKGROUND_RULE` | 打回修复阶段 |
 | `test_exec.md` | 独立测试：用例正文直接注入，按 TC 逐条执行并写 `report/TEST-<n>.md`（表 + CHECK 结论），不改源码/文档/用例 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `TESTS_CONTENT` `ASSIGN_FILE` `TEST_FILE` `TEST_NO` `VERDICT` `SKILL_BRIEF` | 检查 PASS 且存在 `TESTS.md` 时 |
 
 ## 片段模板（按运行时状态选择或追加，正文同样只存在于 md）
@@ -35,9 +35,11 @@
 | `chat_action_rule_readonly.md` | 只读聊天：仅允许 `/control/stop` | `BASE` `TOKEN` | 开发/PM 执行中聊天，填入 `{{ACTION_RULE}}` |
 | `chat_doc_rule_writable.md` | 可写聊天：可改文档不改源码 | `STATUS` | 空闲聊天，填入 `{{DOC_EDIT_RULE}}` |
 | `chat_goal_note.md` | 目标模式进行中的聊天提醒：不宣布「已完成」，进度以目标追问为准 | `GOAL` | 目标进行中时的聊天（只读/可写聊天都注入），填入 `pm_chat.md` 的 `{{GOAL_NOTE}}`；没有目标时为空串 |
-| `chat_plan_note.md` | 执行清单进行中的聊天提醒：清单没做完时不宣布全部完成 | `DONE` `TOTAL` | 清单进行中时的聊天，填入 `pm_chat.md` 的 `{{PLAN_NOTE}}`；没有清单时为空串 |
+| `chat_plan_note.md` | 执行清单进行中的聊天提醒：当前第几步、验收、上一步证据；清单没做完时不宣布全部完成，派单带 `step` | `PLAN_DONE` `PLAN_TOTAL` `STEP_ID` `STEP_TITLE` `STEP_AC` `STEP_EVIDENCE` | 清单进行中时的聊天，填入 `pm_chat.md` 的 `{{PLAN_NOTE}}`；没有清单时为空串 |
 | `control_rule.md` | PM 控制接口完整说明（`/dev` `/plan` `/prototype` `/steps` `/status` `/stop` `/commit`、复杂任务的测试用例约定与返回值语义） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 空闲聊天，填入 `{{ACTION_RULE}}`；内部嵌套已渲染的 `background_rule.md` |
-| `plan_block.md` | 执行清单片段：清单表、进度、当前步、标记完成/标卡住/改清单的调用方式与规则 | `BASE` `TOKEN` `PLAN_TABLE` `PLAN_DONE` `PLAN_TOTAL` `STEP_ID` `STEP_TITLE` `STEP_AC` `STEP_EVIDENCE` | 填入 `pm_goal_check.md` / `pm_plan_check.md` 的 `{{PLAN_BLOCK}}`；没有进行中的清单时为空串 |
+| `plan_block.md` | 执行清单片段：清单表、进度、当前步与验收、上一步证据、标卡住/改清单的调用方式与规则（**不含打勾命令**） | `BASE` `TOKEN` `PLAN_TABLE` `PLAN_DONE` `PLAN_TOTAL` `STEP_ID` `STEP_TITLE` `STEP_AC` `STEP_EVIDENCE` | 填入 `pm_goal_check.md` / `pm_plan_check.md` 的 `{{PLAN_BLOCK}}`；没有进行中的清单时为空串 |
+| `step_brief.md` | 本轮范围片段：第几步 / 共几步、标题、验收、「只做这一步」；同时写进任务书头部与开发提示词 | `STEP_ID` `STEP_TOTAL` `STEP_TITLE` `STEP_AC` | 填入 `dev_implement.md` / `dev_fix.md` 的 `{{STEP_BRIEF}}`；无清单时为空串 |
+| `review_step_scope.md` | 检查范围片段：只判当前步，不因后续步未做判不通过 | `STEP_ID` `STEP_TOTAL` `STEP_TITLE` `STEP_AC` | 填入 `pm_review.md` 的 `{{STEP_SCOPE}}`；无清单时为空串 |
 | `background_rule.md` | 长跑进程托管规则（精简版，PM 与开发共用一份措辞） | `EXEC_BASE` `TOKEN` | ① 嵌入 `control_rule.md`；② 填入 `dev_implement.md` / `dev_fix.md` 的 `{{BACKGROUND_RULE}}` |
 | `retry_docs.md` | 文档校验失败补丁 | `REASON` | 文档生成重试轮（attempt > 0）追加在提示词末尾 |
 | `retry_prototype.md` | 原型校验失败补丁 | `REASON` | 原型生成重试轮追加 |

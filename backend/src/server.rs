@@ -173,6 +173,9 @@ struct Intent {
     /// `/control/dev` 独有：PM 判断需要干净上下文（用户明说切新会话，或新需求与
     /// 已交付功能完全无关）时为 true，框架派发前让开发丢弃旧 CLI 会话。
     new_session: bool,
+    /// `/control/dev` 独有：执行清单的步骤号。清单进行中省略时由框架绑定当前步，
+    /// 保证「一次派单 = 一步」；编号与当前步不符直接拒绝。
+    step: Option<u32>,
 }
 
 impl AppState {
@@ -502,6 +505,7 @@ impl AppState {
         goal: &str,
         reason: &str,
         new_session: bool,
+        step: Option<u32>,
     ) {
         if let Ok(mut intents) = self.intents.lock() {
             intents.insert(
@@ -513,6 +517,7 @@ impl AppState {
                     goal: goal.to_string(),
                     reason: reason.to_string(),
                     new_session,
+                    step,
                 },
             );
         }
@@ -2306,6 +2311,7 @@ async fn send_chat(
                         &intent.goal,
                         &intent.reason,
                         intent.new_session,
+                        intent.step,
                     );
                     spawn_dev_now(&app_bg, &task_id);
                     return;
@@ -3360,6 +3366,9 @@ struct ControlDev {
     /// PM 在用户明确要求切新会话、或判断新需求与已交付功能完全无关时传。
     #[serde(default)]
     new_session: bool,
+    /// 执行清单的步骤号：清单进行中可省略（自动绑当前步），给了就必须是当前步。
+    #[serde(default)]
+    step: Option<u32>,
 }
 
 /// 派工单最少字数：写不到这个长度基本等于没写清目标/范围/验收。
@@ -3469,6 +3478,7 @@ fn register_intent(
     goal: &str,
     reason: &str,
     new_session: bool,
+    step: Option<u32>,
 ) -> Result<(), ApiError> {
     let ws = open_ws(app, id)?;
     check_control_token(&ws, headers)?;
@@ -3479,13 +3489,48 @@ fn register_intent(
         // PM 侧长任务（写文档/画原型/检查/说明书）占着 PM 串行锁，此时不受理。
         return Err(ApiError::conflict("PM 正在执行，请等这一轮结束再派发"));
     }
+    // 执行清单：一次派单只能对一步。清单进行中省略 step 就绑当前步；
+    // 给了但对不上直接拒绝，杜绝「一份任务书把后面几步一起派出去」。
+    let step = if kind == IntentKind::Dev {
+        match (state.plan_active(), step) {
+            (true, None) => state
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.current())
+                .map(|s| s.id),
+            (true, Some(given)) => {
+                let current = state
+                    .plan
+                    .as_ref()
+                    .and_then(|plan| plan.current())
+                    .map(|s| s.id);
+                if current == Some(given) {
+                    Some(given)
+                } else if let Some(current) = current {
+                    return Err(ApiError::conflict(format!(
+                        "当前是第 {current} 步，不能派第 {given} 步；清单一次只推进当前步"
+                    )));
+                } else {
+                    return Err(ApiError::conflict("执行清单已全部完成，不能再派步"));
+                }
+            }
+            (false, Some(_)) => {
+                return Err(ApiError::bad_request(
+                    "当前没有进行中的执行清单，派单不要带 step",
+                ));
+            }
+            (false, None) => None,
+        }
+    } else {
+        None
+    };
     let goal = normalize_goal(kind, goal)
         .map_err(ApiError::bad_request)?
         .to_string();
     let reason = reason.to_string();
 
     // last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
-    app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session);
+    app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session, step);
 
     if kind == IntentKind::Dev {
         if dev_busy {
@@ -3535,6 +3580,7 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
             &intent.goal,
             &intent.reason,
             intent.new_session,
+            intent.step,
         );
         return;
     }
@@ -3565,6 +3611,7 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
                 &intent.goal,
                 &intent.reason,
                 intent.new_session,
+                intent.step,
             );
             let retry_app = app_bg.clone();
             let retry_id = task_id.clone();
@@ -3583,7 +3630,12 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
                 runner.set_cancel(job_rx);
                 runner.set_pm_gate(pm_gate);
                 if let Err(err) = runner
-                    .run_assigned(&intent.goal, &intent.reason, intent.new_session)
+                    .run_assigned(
+                        &intent.goal,
+                        &intent.reason,
+                        intent.new_session,
+                        intent.step,
+                    )
                     .await
                 {
                     eprintln!("[调度] 派单执行失败：{err:#}");
@@ -3637,6 +3689,7 @@ async fn control_dev(
         &req.goal,
         &req.reason,
         req.new_session,
+        req.step,
     )?;
     Ok((
         StatusCode::ACCEPTED,
@@ -3661,6 +3714,7 @@ async fn control_plan(
         &req.goal,
         &req.reason,
         false,
+        None,
     )?;
     Ok((
         StatusCode::ACCEPTED,
@@ -3685,6 +3739,7 @@ async fn control_prototype(
         &req.goal,
         &req.reason,
         false,
+        None,
     )?;
     Ok((
         StatusCode::ACCEPTED,
@@ -3714,8 +3769,6 @@ struct ControlSteps {
 struct StepUpdate {
     #[serde(default)]
     status: String,
-    #[serde(default)]
-    evidence: Vec<String>,
     #[serde(default)]
     note: String,
 }
@@ -3757,26 +3810,11 @@ fn build_plan_steps(steps: Vec<StepSubmission>) -> Result<Vec<PlanStep>, ApiErro
             evidence: Vec::new(),
             note: String::new(),
             done_at: None,
+            dev_round: None,
+            review_no: None,
         });
     }
     Ok(out)
-}
-
-/// 证据路径必须真实存在，且落在会话目录或项目目录内。
-///
-/// 只认文件存在、不认 PM 的口头说明：清单的「完成」如果靠自报，就又回到了
-/// 「模型说做完了」，正好是这个框架最不信任的那件事。
-fn resolve_evidence(ws: &TaskWorkspace, raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request("证据路径不能为空"));
-    }
-    if ws.resolve_inside(trimmed).is_ok() || ws.resolve_in_code(trimmed).is_ok() {
-        return Ok(trimmed.to_string());
-    }
-    Err(ApiError::bad_request(format!(
-        "证据文件不存在：{trimmed}（相对会话目录或项目目录）"
-    )))
 }
 
 /// `POST /control/steps`：PM 提交执行清单。
@@ -3794,6 +3832,15 @@ async fn control_steps(
     let steps = build_plan_steps(req.steps)?;
     let state = TaskState::patch_try(&ws.state_path(), |state| {
         if state.plan_active() {
+            // 有步骤正在执行时改清单会把它从台账里挤掉：等这一步结束再改。
+            let running = state.plan.as_ref().is_some_and(|plan| {
+                plan.steps
+                    .iter()
+                    .any(|item| item.status == StepStatus::Doing)
+            });
+            if running {
+                anyhow::bail!("有步骤正在执行，等这一步结束再改清单");
+            }
             state.replace_plan_tail(steps.clone())
         } else {
             state.start_plan(steps.clone());
@@ -3817,9 +3864,10 @@ async fn control_steps(
     ))
 }
 
-/// `POST /control/steps/{step}`：标记当前步完成或卡住。
+/// `POST /control/steps/{step}`：标记当前步卡住。
 ///
-/// 只能标记当前步（不能跳步）；`done` 必须带至少一个真实存在的证据文件。
+/// 完成不再由 PM 手工标记：框架按检查结论自动写 `done`，这里只接受 `blocked`
+/// （必须写清卡在哪）。这样「自己打勾」这条路彻底关掉，清单进度只认真实结论。
 async fn control_step_update(
     State(app): State<Arc<AppState>>,
     Path((id, step)): Path<(String, u32)>,
@@ -3829,63 +3877,80 @@ async fn control_step_update(
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
     let status = match req.status.trim() {
-        "done" => StepStatus::Done,
         "blocked" => StepStatus::Blocked,
+        "done" => {
+            return Err(ApiError::bad_request(
+                "完成由框架按检查结论自动标记，PM 不再手工打勾；这一步做不下去请标 blocked",
+            ));
+        }
         other => {
             return Err(ApiError::bad_request(format!(
-                "status 只能是 done 或 blocked，收到：{other}"
+                "status 只能是 blocked（完成由框架标记），收到：{other}"
             )));
         }
     };
-    let mut evidence = Vec::new();
-    if status == StepStatus::Done {
-        if req.evidence.is_empty() {
-            return Err(ApiError::bad_request(
-                "标记完成必须带 evidence：至少一个真实存在的文件路径",
-            ));
-        }
-        for raw in &req.evidence {
-            evidence.push(resolve_evidence(&ws, raw)?);
-        }
-    }
     let note = req.note.trim().to_string();
     let state = TaskState::patch_try(&ws.state_path(), |state| {
-        state.mark_step(step, status, evidence, note)
+        state.mark_step(step, status, Vec::new(), note)
     })
     .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
-    let completed = state
-        .plan
-        .as_ref()
-        .is_some_and(|plan| plan.status == crate::state::PlanStatus::Completed);
     let (done, total) = state
         .plan
         .as_ref()
         .map(|plan| plan.progress())
         .unwrap_or((0, 0));
-    let event = if completed {
-        Some(format!("执行清单已完成：{done}/{total}"))
-    } else if status == StepStatus::Blocked {
-        Some(format!(
-            "执行清单第 {step} 步卡住：{}",
-            crate::protocol::one_line(&req.note, 60)
-        ))
-    } else {
-        None
-    };
-    if let Some(text) = &event {
-        if let Ok(reporter) =
-            crate::timeline::Reporter::with_bus(&ws.logs_dir(), &id, app.bus.clone())
-        {
-            reporter.info(text);
-        }
-        let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
-    } else if let Ok(reporter) =
-        crate::timeline::Reporter::with_bus(&ws.logs_dir(), &id, app.bus.clone())
+    let text = format!(
+        "执行清单第 {step} 步卡住：{}",
+        crate::protocol::one_line(&req.note, 60)
+    );
+    if let Ok(reporter) = crate::timeline::Reporter::with_bus(&ws.logs_dir(), &id, app.bus.clone())
     {
-        reporter.info(&format!("执行清单第 {step} 步已完成（{done}/{total}）"));
+        reporter.info(&text);
     }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", &text));
     app.publish_sync_event(&id);
-    Ok(Json(json!({ "plan": state.plan, "completed": completed })))
+    Ok(Json(
+        json!({ "plan": state.plan, "done": done, "total": total }),
+    ))
+}
+
+/// `GET /control/steps/current`：PM 查当前该做哪一步。
+///
+/// 用户停止后、换了 PM 会话或模型后，PM 用它重新接上清单上下文，
+/// 不必依赖会话记忆。
+async fn control_steps_current(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let state = load_state(&ws)?;
+    let Some(plan) = state.plan.as_ref().filter(|plan| plan.is_active()) else {
+        return Ok(Json(json!({
+            "planActive": false,
+            "message": "当前没有进行中的执行清单",
+        })));
+    };
+    let (done, total) = plan.progress();
+    let step = plan.current();
+    let prev_evidence: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Done)
+        .flat_map(|step| step.evidence.clone())
+        .collect();
+    Ok(Json(json!({
+        "planActive": true,
+        "done": done,
+        "total": total,
+        "step": step.map(|step| json!({
+            "id": step.id,
+            "title": step.title,
+            "acceptance": step.acceptance,
+        })),
+        "prevEvidence": prev_evidence,
+    })))
 }
 
 /// `POST /tasks/{id}/plan/stop`：用户手动结束执行清单（用户按钮，不需要控制令牌）。
@@ -4560,6 +4625,10 @@ pub async fn serve(
         .route("/tasks/{id}/control/plan", post(control_plan))
         .route("/tasks/{id}/control/prototype", post(control_prototype))
         .route("/tasks/{id}/control/steps", post(control_steps))
+        .route(
+            "/tasks/{id}/control/steps/current",
+            get(control_steps_current),
+        )
         .route(
             "/tasks/{id}/control/steps/{step}",
             post(control_step_update),

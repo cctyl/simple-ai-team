@@ -204,6 +204,12 @@ pub struct PlanStep {
     pub note: String,
     #[serde(default)]
     pub done_at: Option<String>,
+    /// 归属的开发轮次（报告编号）：框架派这一步时写入，报告就能归到具体步骤。
+    #[serde(default)]
+    pub dev_round: Option<u32>,
+    /// 归属的检查报告编号：框架在该步通过时写入。
+    #[serde(default)]
+    pub review_no: Option<u32>,
 }
 
 /// 单步状态。默认 `Pending`，旧台账里没有清单，不受影响。
@@ -411,6 +417,10 @@ pub struct TaskState {
     /// 执行清单：会话级，独立于目标模式。旧 state.json 没有该字段，默认 `None`。
     #[serde(default)]
     pub plan: Option<PlanState>,
+    /// 当前派单绑定的执行清单步骤号。派单时写入，任务收尾清空；
+    /// 旧 state.json 没有该字段，默认 `None`（等于没有绑定）。
+    #[serde(default)]
+    pub dev_step: Option<u32>,
     /// 当前正在跑的长任务；空闲时为 None。开发运行中派发靠它拦截。
     #[serde(default)]
     pub job: Option<JobState>,
@@ -460,6 +470,7 @@ impl TaskState {
             last_error: None,
             goal: None,
             plan: None,
+            dev_step: None,
             job: None,
             context_prev: None,
             control_token: String::new(),
@@ -558,6 +569,7 @@ impl TaskState {
         self.transition(StageStatus::Chatting, reason.clone());
         self.last_error = Some(reason);
         self.job = None;
+        self.pause_step();
         self.updated_at = timestamp();
     }
 
@@ -627,7 +639,10 @@ impl TaskState {
             step.evidence.clear();
             step.note.clear();
             step.done_at = None;
+            step.dev_round = None;
+            step.review_no = None;
         }
+        self.dev_step = None;
         self.plan = Some(PlanState {
             status: PlanStatus::Active,
             steps,
@@ -665,6 +680,8 @@ impl TaskState {
             step.evidence.clear();
             step.note.clear();
             step.done_at = None;
+            step.dev_round = None;
+            step.review_no = None;
             steps.push(step.clone());
         }
         plan.steps = steps;
@@ -742,6 +759,109 @@ impl TaskState {
             plan.updated_at = now.clone();
             self.updated_at = now;
         }
+        self.dev_step = None;
+    }
+
+    /// 派单绑定当前步：标成「进行中」并记下归属的开发轮次。
+    pub fn begin_step(&mut self, step: u32, dev_round: u32) -> Result<()> {
+        let now = timestamp();
+        let plan = self.plan.as_mut().context("当前没有执行清单")?;
+        if !plan.is_active() {
+            bail!("执行清单已结束，不能再推进");
+        }
+        let current = plan
+            .current()
+            .map(|item| item.id)
+            .context("清单已全部完成")?;
+        if current != step {
+            bail!("只能推进当前第 {current} 步，不能派第 {step} 步");
+        }
+        let item = plan
+            .steps
+            .iter_mut()
+            .find(|item| item.id == step)
+            .with_context(|| format!("清单里没有第 {step} 步"))?;
+        item.status = StepStatus::Doing;
+        item.dev_round = Some(dev_round);
+        plan.updated_at = now.clone();
+        self.dev_step = Some(step);
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// 框架按检查结论把当前步标完成：证据、检查报告编号都由框架写入，
+    /// 不再让 PM 自己调接口打勾。返回 true 表示清单已全部完成。
+    pub fn complete_current_step(
+        &mut self,
+        evidence: Vec<String>,
+        note: impl Into<String>,
+        review_no: u32,
+    ) -> Result<bool> {
+        let now = timestamp();
+        let completed;
+        {
+            let plan = self.plan.as_mut().context("当前没有执行清单")?;
+            if !plan.is_active() {
+                bail!("执行清单已结束，不能再标记");
+            }
+            let current = plan
+                .current()
+                .map(|item| item.id)
+                .context("清单已全部完成")?;
+            let step = plan
+                .steps
+                .iter_mut()
+                .find(|step| step.id == current)
+                .with_context(|| format!("清单里没有第 {current} 步"))?;
+            step.status = StepStatus::Done;
+            step.evidence = evidence;
+            step.note = note.into();
+            step.done_at = Some(now.clone());
+            step.review_no = Some(review_no);
+            completed = plan.all_done();
+            if completed {
+                plan.status = PlanStatus::Completed;
+                plan.completed_at = Some(now.clone());
+            }
+            plan.updated_at = now.clone();
+        }
+        self.dev_step = None;
+        self.updated_at = now;
+        Ok(completed)
+    }
+
+    /// 任务收尾时清掉派单绑定；没有绑定时是空的。
+    pub fn clear_dev_step(&mut self) {
+        if self.dev_step.take().is_some() {
+            self.updated_at = timestamp();
+        }
+    }
+
+    /// 任务被停止 / 失败：把「进行中」的那一步退回「待做」，清单本身保留，
+    /// 用户再说话时 PM 从当前步接着派。
+    pub fn pause_step(&mut self) {
+        if let Some(plan) = self.plan.as_mut()
+            && let Some(step) = plan
+                .steps
+                .iter_mut()
+                .find(|step| step.status == StepStatus::Doing)
+        {
+            step.status = StepStatus::Pending;
+            plan.updated_at = timestamp();
+        }
+        self.dev_step = None;
+    }
+
+    /// 当前清单步的展示信息：第几步、共几步、标题、验收。
+    pub fn plan_step_brief(&self) -> Option<(u32, u32, String, String)> {
+        let plan = self.plan.as_ref().filter(|plan| plan.is_active())?;
+        let step = plan.current()?;
+        Some((
+            step.id,
+            plan.steps.len() as u32,
+            step.title.clone(),
+            step.acceptance.clone().unwrap_or_default(),
+        ))
     }
 
     pub fn set_dev_session(&mut self, session_id: Option<String>) {
@@ -1305,6 +1425,8 @@ mod tests {
             evidence: Vec::new(),
             note: String::new(),
             done_at: None,
+            dev_round: None,
+            review_no: None,
         }
     }
 
@@ -1354,6 +1476,50 @@ mod tests {
         let plan = state.plan.unwrap();
         assert_eq!(plan.status, PlanStatus::Completed);
         assert!(plan.completed_at.is_some());
+    }
+
+    /// 框架派单绑步 → 检查通过自动标完成 → 最后一步收口清单；停止时当前步退回待做。
+    #[test]
+    fn framework_completes_steps_and_pause_keeps_plan() {
+        let mut state = TaskState::new("task-plan-auto", "清单", 5);
+        state.start_plan(vec![step("一"), step("二")]);
+        state.begin_step(1, 7).unwrap();
+        assert_eq!(state.dev_step, Some(1));
+        assert_eq!(
+            state.plan.as_ref().unwrap().steps[0].status,
+            StepStatus::Doing
+        );
+        assert!(state.begin_step(2, 8).is_err(), "不能跳步");
+
+        let completed = state
+            .complete_current_step(vec!["report/REVIEW-1.md".to_string()], "检查通过", 1)
+            .unwrap();
+        assert!(!completed, "还有第二步");
+        assert_eq!(state.dev_step, None);
+        let plan = state.plan.as_ref().unwrap();
+        assert_eq!(plan.steps[0].status, StepStatus::Done);
+        assert_eq!(plan.steps[0].dev_round, Some(7));
+        assert_eq!(plan.steps[0].review_no, Some(1));
+        assert_eq!(plan.steps[0].evidence, vec!["report/REVIEW-1.md"]);
+
+        state.begin_step(2, 9).unwrap();
+        state.stop_to_chat("用户停止了开发");
+        let plan = state.plan.as_ref().unwrap();
+        assert_eq!(
+            plan.steps[1].status,
+            StepStatus::Pending,
+            "停止后当前步退回待做"
+        );
+        assert!(state.plan_active(), "停止不结束清单");
+        assert_eq!(state.dev_step, None);
+
+        state.begin_step(2, 10).unwrap();
+        let completed = state
+            .complete_current_step(vec!["report/REVIEW-2.md".to_string()], "检查通过", 2)
+            .unwrap();
+        assert!(completed, "最后一步做完清单收口");
+        assert_eq!(state.plan.as_ref().unwrap().status, PlanStatus::Completed);
+        assert!(!state.plan_active());
     }
 
     /// 替换清单只换未完成的部分：已完成的步骤原样保留、编号不倒退。

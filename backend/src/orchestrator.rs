@@ -12,7 +12,7 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
 use crate::protocol::{self, CheckVerdict, has_marker};
-use crate::state::{PlanState, StageStatus, StepStatus, TaskState, timestamp};
+use crate::state::{PlanState, PlanStatus, StageStatus, StepStatus, TaskState, timestamp};
 use crate::timeline::{EventBus, Reporter};
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, bail};
@@ -58,17 +58,23 @@ pub fn session_agent_cfg(
 ///   落盘不能把它写回旧值，否则「只影响下次运行」会变成「改了等于没改」；
 /// - 目标模式：只在 API 层开启 / 结束。长任务往往在目标开启**之前**就打开了，
 ///   它手里那份状态里 `goal` 还是 `None`，收尾落盘会把刚设的目标写没。
-/// - 执行清单：PM 通过 `/control/steps` 在别的进程里改。Runner 的内存快照是旧的，
-///   不合并就会把刚标记的步骤写回未完成、把新清单整份覆盖掉。
-///
-/// 这几类都是「用户在别处改、Runner 从不碰」的数据，所以以磁盘为准永远是对的。
+/// - 执行清单：PM 通过 `/control/steps` 在别的进程里改。但 Runner 现在也会写它
+///   （检查通过后按结论自动标完成），所以不能无条件用磁盘覆盖：两边都带
+///   `updatedAt`，取较新的那一份；Runner 刚写过的会更晚，外部提交也会更新它。
 fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
     next.pm_model = disk.pm_model.clone();
     next.dev_model = disk.dev_model.clone();
     next.goal = disk.goal.clone();
-    next.plan = disk.plan.clone();
+    let disk_plan_newer = match (&next.plan, &disk.plan) {
+        (Some(mine), Some(theirs)) => theirs.updated_at > mine.updated_at,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if disk_plan_newer {
+        next.plan = disk.plan.clone();
+    }
     next
 }
 
@@ -712,17 +718,9 @@ impl Runner {
             Some(goal) => prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())]),
             None => String::new(),
         };
-        // 执行清单进行中：同样不许在聊天里提前宣布全部完成。
-        let plan_note = match self.state.plan.as_ref().filter(|plan| plan.is_active()) {
-            Some(plan) => {
-                let (done, total) = plan.progress();
-                prompts::render(
-                    prompts::CHAT_PLAN_NOTE,
-                    &[("DONE", &done.to_string()), ("TOTAL", &total.to_string())],
-                )
-            }
-            None => String::new(),
-        };
+        // 执行清单进行中：把当前第几步、验收、上一步证据带进聊天。用户暂停后
+        // 再开口时，PM 不用「想起来」也能接着派；清单没做完前不许宣布全部完成。
+        let plan_note = self.plan_fragment(prompts::CHAT_PLAN_NOTE);
         // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
         // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
         // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
@@ -841,6 +839,53 @@ impl Runner {
             self.state.control_token = self.ws.ensure_control_token()?;
         }
         Ok(self.state.control_token.clone())
+    }
+
+    /// 执行清单的轻量片段（本轮范围 / 检查范围 / 聊天提醒）：只填当前步信息，
+    /// 不带控制接口命令。没有进行中的清单时返回空串。
+    fn plan_fragment(&self, template: &str) -> String {
+        let Some(plan) = self.state.plan.as_ref().filter(|plan| plan.is_active()) else {
+            return String::new();
+        };
+        let Some(step) = plan.current() else {
+            return String::new();
+        };
+        let (done, total) = plan.progress();
+        let acceptance = step
+            .acceptance
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("任务书里的验收条目");
+        let evidence = plan
+            .steps
+            .iter()
+            .rev()
+            .find(|item| item.status == StepStatus::Done)
+            .map(|item| item.evidence.join("、"))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "（还没有已完成的步骤）".to_string());
+        let step_id = step.id.to_string();
+        prompts::render(
+            template,
+            &[
+                ("STEP_ID", &step_id),
+                ("STEP_TOTAL", &total.to_string()),
+                ("STEP_TITLE", step.title.trim()),
+                ("STEP_AC", acceptance),
+                ("STEP_EVIDENCE", &evidence),
+                ("PLAN_DONE", &done.to_string()),
+                ("PLAN_TOTAL", &total.to_string()),
+            ],
+        )
+    }
+
+    fn step_brief_text(&self) -> String {
+        self.plan_fragment(prompts::STEP_BRIEF)
+    }
+
+    fn review_step_scope_text(&self) -> String {
+        self.plan_fragment(prompts::REVIEW_STEP_SCOPE)
     }
 
     /// 渲染执行清单片段：清单表 + 当前步 + 标记完成/改清单的调用方式。
@@ -1408,15 +1453,24 @@ impl Runner {
         // 每次拉起开发都新开一份编号报告：开发不写，本轮就没有完成证据。
         let report_round = self.ws.next_dev_report_round();
         let report_file = self.ws.dev_report_display(report_round);
+        // 清单派单：把当前步标成「进行中」并记下开发轮次，报告就能归到这一步。
+        if let Some(step) = self.state.dev_step {
+            if let Err(err) = self.state.begin_step(step, report_round) {
+                self.reporter
+                    .warn(&format!("执行清单绑定失败（本轮照常执行）：{err:#}"));
+                self.state.clear_dev_step();
+            }
+            self.save()?;
+        }
         let mut rendered = prompts::render_meta(
             prompts::DEV_IMPLEMENT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
-                ("DOCS_DIR", &self.ws.docs_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REPORT_FILE", &report_file),
                 ("HARD_RULES", &hard_rules),
+                ("STEP_BRIEF", &self.step_brief_text()),
                 ("BACKGROUND_RULE", &background),
             ],
         );
@@ -1526,6 +1580,7 @@ impl Runner {
         brief: &str,
         reason: &str,
         new_session: bool,
+        step: Option<u32>,
     ) -> Result<()> {
         let brief = brief.trim();
         if brief.is_empty() {
@@ -1551,9 +1606,18 @@ impl Runner {
                 self.ws.relative_display(&archived.display().to_string())
             ));
         }
+        // 执行清单进行中：框架把「本轮第几步 + 验收」写在任务书最前面。
+        // 任务书正文仍然只有这一步，需求文档与后续步骤都不进来。
+        let scope = self.step_brief_text();
+        let body = if scope.trim().is_empty() {
+            brief.trim().to_string()
+        } else {
+            format!("{}\n---\n\n{}", scope.trim_end(), brief.trim())
+        };
+        self.state.dev_step = step;
         let path = self
             .ws
-            .write_assign(&self.state.task_id, &self.state.title, brief, reason)?;
+            .write_assign(&self.state.task_id, &self.state.title, &body, reason)?;
         self.state.artifacts.assignment = Some(path.display().to_string());
         self.save()?;
         self.reporter.info(&format!(
@@ -1763,6 +1827,47 @@ impl Runner {
         })
     }
 
+    /// 检查（与测试）通过后的清单收尾：按检查结论把当前步标完成并留痕。
+    ///
+    /// 证据由框架写（检查报告 + 本轮测试报告），不再让 PM 手工打勾。清单还有
+    /// 下一步时把任务交回讨论态，由收尾的清单追问派下一步；最后一步完成时
+    /// 由调用方继续走交付。
+    fn finish_current_step(&mut self, review_round: u32) -> Result<()> {
+        let Some((id, total, title, _)) = self.state.plan_step_brief() else {
+            return Ok(());
+        };
+        // 只认「这一轮确实绑定了当前步」的通过：换单、旧会话收尾等错位情况不标完成。
+        if let Some(bound) = self.state.dev_step
+            && bound != id
+        {
+            self.reporter.warn(&format!(
+                "检查通过的是第 {bound} 步，但当前步是第 {id} 步，不自动标记完成"
+            ));
+            return Ok(());
+        }
+        let mut evidence = vec![self.ws.review_relative(review_round)];
+        if let Some(report) = self.state.artifacts.test_reports.last() {
+            evidence.push(self.ws.relative_display(report));
+        }
+        let completed = self.state.complete_current_step(
+            evidence,
+            format!("检查通过（REVIEW-{review_round}）"),
+            review_round,
+        )?;
+        self.save()?;
+        let text = if completed {
+            format!("执行清单已完成：{total}/{total} 步（最后一步「{title}」）")
+        } else {
+            format!("第 {id} 步已完成（{id}/{total}）：{title}")
+        };
+        self.reporter.info(&text);
+        self.append_event(&text);
+        if !completed {
+            self.set_status(StageStatus::Chatting, "这一步已完成，等待 PM 派下一步")?;
+        }
+        Ok(())
+    }
+
     async fn review_loop(&mut self) -> Result<()> {
         loop {
             let Some((round, verdict)) = self.review_round().await? else {
@@ -1783,8 +1888,17 @@ impl Runner {
                         test_failed = true;
                     }
                     TestOutcome::Passed => {
-                        // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
+                        // 目标/清单可能在这轮开发跑起来之后才建立：先刷新再判断。
                         self.sync_flags_from_disk();
+                        // 有执行清单时，这一轮通过只代表「这一步做完了」：框架按检查
+                        // 结论自动标完成；清单没走完不交付，交给收尾的清单追问派下一步。
+                        if self.state.plan_active() {
+                            self.finish_current_step(round)?;
+                            if self.state.plan_active() {
+                                return Ok(());
+                            }
+                        }
+                        // 目标可能在这次开发跑起来之后才开启：先刷新，别把交付汇报当成本轮汇报。
                         self.set_status(StageStatus::Delivered, "检查与测试通过，自动交付")?;
                         if let Err(err) = self.deliver() {
                             self.reporter
@@ -1870,6 +1984,7 @@ impl Runner {
                 ("REPORT_FILE", &report_file),
                 ("PREV_REPORT_FILE", &prev_report_file),
                 ("PREV_REVIEW_FILE", &prev_review_file),
+                ("STEP_SCOPE", &self.review_step_scope_text()),
             ],
         );
         // TESTS.md 写得不合格时不能装作没看见：把校验原因注入本轮检查提示词，
@@ -2294,7 +2409,6 @@ impl Runner {
             &[
                 ("TASK_DIR", &self.ws.display_root()),
                 ("WORK_DIR", &self.ws.code_display()),
-                ("DOCS_DIR", &self.ws.docs_display()),
                 ("ASSIGN_FILE", &self.ws.assign_display()),
                 ("REJECT_COUNT", &reject_no.to_string()),
                 ("REVIEW_FILE", &self.ws.review_display(review_round)),
@@ -2302,6 +2416,7 @@ impl Runner {
                 ("HARD_RULES", &hard_rules),
                 ("REPORT_FILE", &report_file),
                 ("PREV_REPORT_FILE", &prev_report),
+                ("STEP_BRIEF", &self.step_brief_text()),
                 ("BACKGROUND_RULE", &background),
             ],
         );
@@ -2449,6 +2564,19 @@ impl Runner {
                 "- 测试报告：`{}`\n",
                 self.ws.relative_display(report)
             ));
+        }
+        // 清单收尾：交付摘要里写清是全部走完，还是被用户手动结束、还剩几步。
+        if let Some(plan) = &self.state.plan {
+            let (done, total) = plan.progress();
+            let line = match plan.status {
+                PlanStatus::Completed => format!("- 执行清单：{done}/{total} 步全部完成\n"),
+                PlanStatus::Abandoned => format!(
+                    "- 执行清单：被手动结束，还剩 {} 步没做\n",
+                    total.saturating_sub(done)
+                ),
+                PlanStatus::Active => String::new(),
+            };
+            artifact_lines.push_str(&line);
         }
         let design_line = self
             .state
@@ -2821,6 +2949,8 @@ mod tests {
             evidence: Vec::new(),
             note: String::new(),
             done_at: None,
+            dev_round: None,
+            review_no: None,
         }]);
 
         let mut next = TaskState::new("task-plan", "清单", 5);

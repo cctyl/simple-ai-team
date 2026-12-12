@@ -113,6 +113,10 @@ export interface PlanStepInfo {
   /** PM 的说明；卡住时写清需要用户做什么。 */
   note: string
   doneAt?: string | null
+  /** 归属的开发轮次（报告编号），框架派这一步时写入。 */
+  devRound?: number | null
+  /** 归属的检查报告编号，框架在这一步通过时写入。 */
+  reviewNo?: number | null
 }
 
 /** 会话级执行清单：独立于目标模式，没有目标也能用。 */

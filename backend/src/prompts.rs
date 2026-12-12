@@ -23,8 +23,12 @@ pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
 /// 执行清单：没有目标模式时，长任务结束后按清单提醒 PM 推进当前步。
 pub const PM_PLAN_CHECK: &str = include_str!("../prompts/pm_plan_check.md");
-/// 执行清单片段：清单表 + 当前步 + 标记完成/改清单的调用方式。
+/// 执行清单片段：清单表 + 当前步 + 标卡住/改清单的调用方式。
 pub const PLAN_BLOCK: &str = include_str!("../prompts/plan_block.md");
+/// 本轮范围片段：第几步 / 共几步、标题、验收、「只做这一步」。
+pub const STEP_BRIEF: &str = include_str!("../prompts/step_brief.md");
+/// 检查范围片段：有清单时本轮只判当前步，后续步没做不算不通过。
+pub const REVIEW_STEP_SCOPE: &str = include_str!("../prompts/review_step_scope.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 /// 独立测试阶段：按 `TESTS.md` 逐条执行并写 `report/TEST-<n>.md`。
@@ -242,6 +246,7 @@ mod tests {
                 ("REVIEW_DIR", "RD"),
                 ("REVIEW_NO", "1"),
                 ("VERDICT", "PASS"),
+                ("STEP_SCOPE", "SCOPE"),
             ],
         );
         assert!(rendered.contains("截图类 AC"));
@@ -251,9 +256,9 @@ mod tests {
         assert!(!rendered.contains("{{"));
     }
 
-    /// 执行清单：必须强调一次一步、done 带证据，且无目标模式时不认 GOAL 标记。
+    /// 执行清单：完成由框架按检查结论标记，PM 不再打勾；一次只推进当前步。
     #[test]
-    fn plan_prompts_require_evidence_and_single_step() {
+    fn plan_prompts_forbid_manual_done_and_split_steps() {
         let block = render(
             PLAN_BLOCK,
             &[
@@ -269,9 +274,13 @@ mod tests {
             ],
         );
         assert!(block.contains("http://b/control/steps/2"));
-        assert!(block.contains("evidence"));
-        assert!(block.contains("只能标记当前步"));
+        assert!(block.contains("完成由框架按检查结论自动标记"));
+        assert!(block.contains(r#""status":"blocked""#));
         assert!(block.contains("未完成的部分"));
+        assert!(
+            !block.contains("evidence"),
+            "清单片段不该再教 PM 手工打勾带证据"
+        );
         assert!(!block.contains("{{"));
 
         let plan = render(
@@ -285,9 +294,8 @@ mod tests {
                 ("HISTORY", "H"),
             ],
         );
-        assert!(plan.contains("执行清单"));
-        assert!(plan.contains("一次只推进当前这一步"));
-        assert!(plan.contains("没有目标模式"));
+        assert!(plan.contains("一次只派一步"));
+        assert!(plan.contains("不要自己调"));
         assert!(!plan.contains("{{"));
     }
 
@@ -414,10 +422,13 @@ mod tests {
                 "- tdd — 先写测试（D:/p/.ai-team/skills/tdd/SKILL.md）",
             ),
             ("PLAN_BLOCK", "PLAN-BLOCK"),
+            ("STEP_BRIEF", "STEP-BRIEF"),
+            ("STEP_SCOPE", "STEP-SCOPE"),
             ("PLAN_TABLE", "| 1 | 步骤 | AC-1 | 待做 |"),
             ("PLAN_DONE", "1"),
             ("PLAN_TOTAL", "3"),
             ("STEP_ID", "2"),
+            ("STEP_TOTAL", "3"),
             ("STEP_TITLE", "实现登录"),
             ("STEP_AC", "AC-2"),
             ("STEP_EVIDENCE", "report/REVIEW-1.md"),
@@ -442,6 +453,8 @@ mod tests {
             PM_GOAL_CHECK,
             PM_PLAN_CHECK,
             PLAN_BLOCK,
+            STEP_BRIEF,
+            REVIEW_STEP_SCOPE,
             DEV_IMPLEMENT,
             DEV_FIX,
             CHAT_DOC_RULE_READONLY,
@@ -510,6 +523,58 @@ mod tests {
         assert!(boundary.contains("`W` 里的源码"));
         assert!(boundary.contains("`T/docs`"));
         assert!(boundary.contains("`R`"));
+    }
+
+    /// 开发只看任务书：需求文档、用户原话、用例都不进开发提示词。
+    #[test]
+    fn dev_prompts_do_not_reference_requirement_docs() {
+        for template in [DEV_IMPLEMENT, DEV_FIX] {
+            for forbidden in [
+                "REQUIREMENT",
+                "ACCEPTANCE",
+                "HANDOFF",
+                "DOCS_DIR",
+                "用户原话",
+            ] {
+                assert!(
+                    !template.contains(forbidden),
+                    "开发提示词不该出现 {forbidden}（实测会诱导它去读文档）"
+                );
+            }
+            assert!(template.contains("{{STEP_BRIEF}}"));
+        }
+    }
+
+    /// 本轮范围片段：条数与验收直接可读，且要求只做这一步。
+    #[test]
+    fn step_brief_names_the_current_step() {
+        let brief = render(
+            STEP_BRIEF,
+            &[
+                ("STEP_ID", "2"),
+                ("STEP_TOTAL", "5"),
+                ("STEP_TITLE", "删除班级带二次确认"),
+                ("STEP_AC", "AC-3"),
+            ],
+        );
+        assert!(brief.contains("第 2 步 / 共 5 步"));
+        assert!(brief.contains("删除班级带二次确认"));
+        assert!(brief.contains("AC-3"));
+        assert!(brief.contains("只做这一步"));
+        assert!(!brief.contains("{{"));
+
+        let scope = render(
+            REVIEW_STEP_SCOPE,
+            &[
+                ("STEP_ID", "2"),
+                ("STEP_TOTAL", "5"),
+                ("STEP_TITLE", "删除班级带二次确认"),
+                ("STEP_AC", "AC-3"),
+            ],
+        );
+        assert!(scope.contains("只判定这一步"));
+        assert!(scope.contains("不能因为整个功能没做完就判不通过"));
+        assert!(!scope.contains("{{"));
     }
 
     /// 测试只吃用例：开发报告、检查报告不许进入测试的输入。
