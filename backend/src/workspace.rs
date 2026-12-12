@@ -398,11 +398,16 @@ impl DocsValidation {
     }
 }
 
-/// 一条测试用例的解析结果：编号 + 它声明的对应 AC。
+/// 一条测试用例的解析结果：编号 + 它声明的对应项。
+///
+/// `mapped` 表示用例正文里写了「对应：…」这一行（内容不限）。没有
+/// `ACCEPTANCE.md` 的任务拿不到 `AC-n` 编号，PM 会写「任务书验收 1」
+/// 之类的引用，硬要求 `AC-n` 会让这类任务的用例永远不合格。
 #[derive(Debug, Clone)]
 pub struct TestCaseItem {
     pub id: String,
     pub acs: Vec<String>,
+    pub mapped: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1806,6 +1811,7 @@ impl TaskWorkspace {
                 items.push(TestCaseItem {
                     id: format!("TC-{number}"),
                     acs: Vec::new(),
+                    mapped: false,
                 });
                 block.clear();
                 block.push_str(line);
@@ -1857,10 +1863,11 @@ impl TaskWorkspace {
                 report.problems.push(format!("{} 重复编号", case.id));
             }
             seen.push(case.id.clone());
-            if case.acs.is_empty() {
-                report
-                    .problems
-                    .push(format!("{} 没有标注 `对应：AC-n`", case.id));
+            if !case.mapped {
+                report.problems.push(format!(
+                    "{} 没有写「对应：…」（有 ACCEPTANCE.md 时写 AC-n，没有时写任务书验收条目）",
+                    case.id
+                ));
             }
         }
 
@@ -2163,7 +2170,8 @@ pub struct AcceptanceItem {
     pub text: String,
 }
 
-/// 从一段用例正文里提取 `AC-<数字>` 编号（正文里可能多处出现，去重）。
+/// 从一段用例正文里提取 `AC-<数字>` 编号（正文里可能多处出现，去重），
+/// 并记下是否写了「对应：…」——没有 ACCEPTANCE.md 时对应项可以是任务书验收条目。
 fn attach_case_acs(case: &mut TestCaseItem, block: &str) {
     let upper = block.to_ascii_uppercase();
     let mut rest = upper.as_str();
@@ -2180,6 +2188,15 @@ fn attach_case_acs(case: &mut TestCaseItem, block: &str) {
         }
         rest = &after[number.len()..];
     }
+    case.mapped = block.lines().any(|line| {
+        line.find("对应").is_some_and(|pos| {
+            line[pos + "对应".len()..]
+                .trim_start_matches(['：', ':', ' ', '\t', '*'])
+                .trim()
+                .chars()
+                .any(|c| !c.is_whitespace())
+        })
+    });
 }
 
 fn collect_entries(dir: &Path, root: &Path, depth: usize, out: &mut Vec<FileEntry>) {
@@ -3457,6 +3474,42 @@ mod tests {
         .unwrap();
         let check = ws.review_tests_check(1);
         assert!(check.ok, "{:?}", check.missing_tcs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 没有 `ACCEPTANCE.md` 时，用例写「对应：任务书验收 1」也必须算合格：
+    /// 这类任务拿不到 `AC-n` 编号，硬要求会让用例永远校验不过、测试阶段直接停。
+    #[test]
+    fn test_cases_accept_non_ac_mapping_without_acceptance_doc() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-tests-mapping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(ws.docs_dir()).unwrap();
+        std::fs::write(
+            ws.tests_path(),
+            "# 测试用例\n\n- TC-1：GET /ping 返回 pong\n  对应：任务书验收 1（/ping 输出 pong）\n  步骤：curl /ping\n  预期：pong\n\n- TC-2：未知路径 404\n  对应：任务书验收 2\n  预期：404\n",
+        )
+        .unwrap();
+        let report = ws.validate_tests();
+        assert!(report.ok, "{:?}", report.problems);
+        assert_eq!(report.tc_count, 2);
+
+        // 完全没写「对应」仍然不合格。
+        std::fs::write(
+            ws.tests_path(),
+            "# 测试用例\n\n- TC-1：随便写点\n  步骤：跑一下\n",
+        )
+        .unwrap();
+        let report = ws.validate_tests();
+        assert!(!report.ok);
+        assert!(report.problems.iter().any(|p| p.contains("对应")));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

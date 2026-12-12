@@ -1827,6 +1827,21 @@ impl Runner {
         })
     }
 
+    /// 当前步是不是清单里最后一个未完成的步骤。没有清单时返回 true。
+    fn is_last_open_step(&self) -> bool {
+        self.state
+            .plan
+            .as_ref()
+            .filter(|plan| plan.is_active())
+            .is_none_or(|plan| {
+                plan.steps
+                    .iter()
+                    .filter(|step| step.status != StepStatus::Done)
+                    .count()
+                    <= 1
+            })
+    }
+
     /// 检查（与测试）通过后的清单收尾：按检查结论把当前步标完成并留痕。
     ///
     /// 证据由框架写（检查报告 + 本轮测试报告），不再让 PM 手工打勾。清单还有
@@ -1878,8 +1893,17 @@ impl Runner {
             let mut test_failed = false;
 
             if verdict == CheckVerdict::Pass {
-                // 检查通过后再进独立测试阶段：测试只出证据，不通过仍由 PM 裁决。
-                match self.testing_round().await? {
+                // 清单进行中且还有后续步骤时先不跑整份测试用例：用例是任务级的，
+                // 后面几步的用例现在必然跑不过。只做检查，测试留到最后一步之后。
+                let outcome = if self.state.plan_active() && !self.is_last_open_step() {
+                    self.reporter
+                        .info("清单还有后续步骤：本轮只做检查，测试用例留到最后一步完成后整份执行");
+                    TestOutcome::Passed
+                } else {
+                    // 检查通过后再进独立测试阶段：测试只出证据，不通过仍由 PM 裁决。
+                    self.testing_round().await?
+                };
+                match outcome {
                     // 已经 stop() 过：不能再落到打回流程，否则一次基础设施错误会被
                     // 当成「测试没通过」，白烧一轮开发。
                     TestOutcome::Stopped => return Ok(()),

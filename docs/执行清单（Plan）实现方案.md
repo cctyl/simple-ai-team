@@ -269,6 +269,7 @@ devStep: u32?    // 当前派单绑定的步骤号；任务收尾清空
 | 检查只判当前步 | `prompts/pm_review.md` + `review_step_scope.md`（`{{STEP_SCOPE}}`） |
 | 检查（+测试）通过自动标完成 | `orchestrator.rs::finish_current_step` → `state.complete_current_step` |
 | 清单没走完不交付、转下一步追问 | `review_loop` 的 PASS 分支 + `pm_plan_check.md` 改写 |
+| 清单进行中的测试时机 | 前几步只检查，最后一步完成后整份跑用例（`is_last_open_step`）；按步映射留第二期 |
 | 手工打勾关掉 | `server.rs::control_step_update` 只接受 `blocked` |
 | 停止只暂停清单 | `state.pause_step()`（`stop_to_chat` 调用） |
 | 暂停后接上下文 | `chat_plan_note.md` 带当前步与证据；`GET /control/steps/current` |
