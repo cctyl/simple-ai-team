@@ -1424,6 +1424,188 @@ body.panel-resizing {
   line-height: 15px;
 }
 
+/* 右侧多了坐标条时，「回到最新」让开那一列 */
+.stream-wrap.has-rail .to-bottom {
+  right: 42px;
+}
+
+/* ---------- 右侧坐标条：我发过的每一句话 ---------- */
+
+/* 贴右边缘的一条窄轨，不占对话宽度；一列横杠就是一张「我发过的话」的目录 */
+.chat-rail {
+  position: relative;
+  flex: none;
+  width: 24px;
+  z-index: 7;
+}
+
+/* 一根横杠 = 我发过的一句话：有厚度、有宽度，不是点 */
+.rail-mark {
+  position: absolute;
+  left: 50%;
+  width: 13px;
+  height: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2.5px;
+  background: var(--faint);
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+  transition: width 0.12s ease, height 0.12s ease, background 0.12s ease;
+}
+
+/* 横杠只有 5px 高，用不可见的延伸把可点区域放大到 ~15px */
+.rail-mark::before {
+  content: '';
+  position: absolute;
+  inset: -5px -4px;
+}
+
+/* 提问很多时把横杠压薄一点，整列不会糊成一条实线 */
+.chat-rail.dense .rail-mark {
+  width: 11px;
+  height: 3px;
+}
+
+.chat-rail.dense .rail-mark:hover,
+.chat-rail.dense .rail-mark.hover {
+  width: 16px;
+  height: 5px;
+}
+
+.chat-rail.dense .rail-mark.on {
+  width: 15px;
+  height: 4px;
+}
+
+.rail-mark:hover,
+.rail-mark.hover {
+  width: 18px;
+  height: 6px;
+  background: var(--accent);
+}
+
+/* 当前看到的那条：比别的粗一点、换成主色，滚动时跟着走 */
+.rail-mark.on {
+  width: 16px;
+  height: 6px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.rail-mark.flash {
+  background: var(--accent);
+  animation: rail-flash 1.6s ease;
+}
+
+@keyframes rail-flash {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+  40% {
+    box-shadow: 0 0 0 4px var(--accent-soft);
+  }
+}
+
+/* 悬停预览卡：贴在横杠左侧，显示这条提问 + PM 回复开头。
+   横杠用 bottom 定位，卡片也按 bottom 摆，translateY(50%) 让卡片中心对齐那根横杠 */
+.rail-card {
+  position: absolute;
+  right: calc(100% + 6px);
+  transform: translateY(50%);
+  width: 268px;
+  max-width: 46vw;
+  padding: 9px 11px 8px;
+  border: 1px solid var(--border-2);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: var(--shadow-2);
+  pointer-events: none;
+  z-index: 9;
+  animation: fade-in 0.12s ease;
+}
+
+.rail-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.rail-card-order {
+  color: var(--muted-fg);
+  font-weight: 600;
+}
+
+.rail-card-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.rail-card-excerpt {
+  margin: 6px 0 0;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  color: var(--muted-fg);
+  font-size: 11.5px;
+  line-height: 1.6;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.rail-card-tag {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--pm-soft);
+  color: var(--pm);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 15px;
+  vertical-align: 1px;
+}
+
+.rail-card-hint {
+  display: block;
+  margin-top: 6px;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+/* 从坐标条跳过去的落点：气泡短暂描一圈，一眼看出停在哪 */
+.row.flash .bubble {
+  animation: row-flash 1.6s ease;
+}
+
+@keyframes row-flash {
+  0% {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  60% {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+
 /* 对话 / 轨迹 页签 */
 
 .chat-tabs {
