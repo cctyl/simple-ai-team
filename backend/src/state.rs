@@ -421,6 +421,13 @@ pub struct TaskState {
     /// 旧 state.json 没有该字段，默认 `None`（等于没有绑定）。
     #[serde(default)]
     pub dev_step: Option<u32>,
+    /// 开发会话最近一次上报的上下文 tokens（CLI 自报，`input + cacheRead`）。
+    /// 下一个派发点用它判断要不要先压缩；旧 state.json 默认 `None`。
+    #[serde(default)]
+    pub dev_context_tokens: Option<u64>,
+    /// 上次压缩开发会话的时间：只用于展示与避免重复压缩。
+    #[serde(default)]
+    pub dev_compacted_at: Option<String>,
     /// 当前正在跑的长任务；空闲时为 None。开发运行中派发靠它拦截。
     #[serde(default)]
     pub job: Option<JobState>,
@@ -471,6 +478,8 @@ impl TaskState {
             goal: None,
             plan: None,
             dev_step: None,
+            dev_context_tokens: None,
+            dev_compacted_at: None,
             job: None,
             context_prev: None,
             control_token: String::new(),
@@ -875,6 +884,7 @@ impl TaskState {
     /// 用新代数生成一个从未用过的 ID，保证不会 resume 回旧对话。
     pub fn start_new_dev_session(&mut self) {
         self.dev_session_id = None;
+        self.dev_context_tokens = None;
         self.test_session_id = None;
         self.dev_session_seq = self.dev_session_seq.saturating_add(1);
         self.updated_at = timestamp();

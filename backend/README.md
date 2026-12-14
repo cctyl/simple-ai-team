@@ -220,8 +220,24 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ## 7. 配置
 
 - `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`extraArgs`，
-  `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`。
+  `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`、
+  `compactTokens`（默认 150000）、`compactLogBytes`（默认 4 MiB）。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
+
+### 开发会话自动压缩
+
+框架在**每次派发开发之前**（首次实现与打回修复）按需压缩开发会话：`state.json` 的
+`devContextTokens` 是 CLI 自报的上下文大小（pi 取 `message_update.usage` 的
+`input + cacheRead`，codebuddy 取 `system/usage_update` 的
+`input_tokens + cache_read_input_tokens`）；超过 `compactTokens`，或上一轮开发日志超过
+`compactLogBytes`，就先调一次压缩。压缩失败只记警告、不阻断派单；成功后清空
+`devContextTokens` 并在聊天里留一行（例如「开发上下文已压缩：压缩前约 257216 tokens」）。
+`/control/dev` 遇到 `length`、或开发没写出报告时，会弃用当前开发会话（`start_new_dev_session()`），
+下次派单从新会话开始。
+
+codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + **空 result**，
+判定必须按「有分界即成功」，用 `compact_metadata.pre_tokens` 展示；拿最终文本当判据会误报失败。
+
 
 **agent 执行没有任何超时。** 一轮 PM 聊天、一轮开发跑多久都由它自己决定，框架不按
 时间自动杀。真卡住了只有两条出路：用户在界面上点暂停，或 PM 调 `/control/stop`。

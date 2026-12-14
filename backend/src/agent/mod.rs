@@ -68,6 +68,21 @@ pub enum Session<'a> {
     ContinueLatest,
 }
 
+/// 一次运行里从 CLI 事件流读到的上下文用量。
+///
+/// 两家都给得出真实数字：pi 在 `message_update.usage` 里报 `input + cacheRead`，
+/// codebuddy 在 `system/usage_update` 里报 `input_tokens + cache_read_input_tokens`。
+/// 框架用它判断「这个开发会话是不是太大了」，不再靠猜。
+#[derive(Debug, Clone, Default)]
+pub struct ContextUsage {
+    /// 最后一轮请求实际喂进去的上下文 tokens（多次上报取最大值）。
+    pub context_tokens: Option<u64>,
+    /// 本轮 CLI 自报发生过上下文压缩（pi 的 `compaction_end` / codebuddy 的 `compact_boundary`）。
+    pub compacted: bool,
+    /// 压缩前 tokens（CLI 给了才有，codebuddy 的 `compact_metadata.pre_tokens`）。
+    pub compact_pre_tokens: Option<u64>,
+}
+
 /// 事件流解析过程中累积的信息。
 #[derive(Debug, Default)]
 pub struct RunAccumulator {
@@ -80,6 +95,7 @@ pub struct RunAccumulator {
     pub event_count: usize,
     pub non_json_lines: usize,
     pub tool_names: HashMap<String, String>,
+    pub usage: ContextUsage,
 }
 
 impl RunAccumulator {
@@ -134,6 +150,8 @@ pub struct AgentRunResult {
     pub stderr_log: PathBuf,
     pub duration: Duration,
     pub event_count: usize,
+    /// 上下文用量：压缩判断与「压缩是否真的发生」都看它。
+    pub usage: ContextUsage,
 }
 
 impl AgentRunResult {
@@ -485,6 +503,7 @@ pub async fn run(
         stderr_log,
         duration,
         event_count: accumulator.event_count,
+        usage: accumulator.usage,
     })
 }
 

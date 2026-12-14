@@ -1421,6 +1421,31 @@ impl TaskWorkspace {
         self.root.join("logs")
     }
 
+    /// 最近一轮开发/修复日志的字节数。
+    ///
+    /// CLI 没上报 token 数时拿它当上下文大小的兜底指标：工具输出都进日志，
+    /// 日志越大上下文通常越大。只算 `dev-*.jsonl` / `fix-*.jsonl`，不掺分析和检查。
+    pub fn latest_dev_log_bytes(&self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(self.logs_dir()) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let is_dev = (name.starts_with("dev-") || name.starts_with("fix-"))
+                    && name.ends_with(".jsonl");
+                if !is_dev {
+                    return None;
+                }
+                let meta = entry.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len()))
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, len)| len)
+            .unwrap_or(0)
+    }
+
     /// 项目级元数据目录：`<项目>/.ai-team`（旧布局退回会话根目录）。
     /// 跨会话共享的数据放这里——比如后台进程台账，"这个项目在跑什么"
     /// 是项目的事，不是哪个会话的事。

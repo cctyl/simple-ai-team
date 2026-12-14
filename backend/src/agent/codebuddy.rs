@@ -79,6 +79,16 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
     acc.event_count += 1;
     let mut actions = Vec::new();
 
+    // 上下文用量：新版在 `system/usage_update` 里报 turnUsage，取
+    // `input_tokens + cache_read_input_tokens` 作为这一轮实际喂进去的上下文。
+    if let Some(tokens) = codebuddy_context_tokens(value) {
+        acc.usage.context_tokens = Some(
+            acc.usage
+                .context_tokens
+                .map_or(tokens, |old| old.max(tokens)),
+        );
+    }
+
     match value.get("type").and_then(|t| t.as_str()).unwrap_or("") {
         "system" => {
             let subtype = value.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
@@ -99,6 +109,20 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
                     actions.push(format!("后台任务{status}").into());
                 }
                 "task_progress" | "task_updated" => {}
+                // 新版 `/compact` 成功时只发一条「压缩分界」+ 空 result；这条事件
+                // 是唯一可靠的「压缩真的发生了」证据。
+                "compact_boundary" => {
+                    acc.usage.compacted = true;
+                    if let Some(tokens) = value
+                        .pointer("/compact_metadata/pre_tokens")
+                        .and_then(|v| v.as_u64())
+                    {
+                        acc.usage.compact_pre_tokens = Some(tokens);
+                        actions.push(format!("上下文已压缩（压缩前约 {tokens} tokens）").into());
+                    } else {
+                        actions.push("上下文已压缩".into());
+                    }
+                }
                 _ => {}
             }
         }
@@ -213,6 +237,21 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
     actions
 }
 
+/// 从 codebuddy 事件里取上下文 tokens。
+///
+/// 只认 `system/usage_update` 里 `_meta["codebuddy.ai/turnUsage"].stage.usage` 的
+/// `input_tokens`：这是「这一轮请求」的完整输入（缓存命中已包含，`cache_read` 是子集，
+/// 不能相加）。`result` 事件的顶层 `usage.input_tokens` 是整段会话的累计值（实测能到
+/// 几百万），拿它当上下文会严重高估，所以不做兜底。
+fn codebuddy_context_tokens(value: &Value) -> Option<u64> {
+    let usage = value.pointer("/_meta/codebuddy.ai~1turnUsage/stage/usage")?;
+    let input = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (input > 0).then_some(input)
+}
+
 fn describe_tool(name: &str, input: &Value) -> AgentAction {
     let label = match name {
         "Read" => "读取文件",
@@ -294,5 +333,57 @@ mod tests {
             actions[0].detail.is_none(),
             "没有描述时整行就是参数摘要，详情里不该再重复一遍"
         );
+    }
+
+    /// 新版 `/compact` 成功时只发压缩分界 + 空 result：解析器必须认出来。
+    #[test]
+    fn compact_boundary_is_recognized() {
+        let event = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "session_id": "s1",
+            "compact_metadata": {"trigger": "manual", "pre_tokens": 257216}
+        });
+        let mut acc = RunAccumulator::default();
+        let actions = parse_event(&event, &mut acc);
+        assert!(acc.usage.compacted);
+        assert_eq!(acc.usage.compact_pre_tokens, Some(257_216));
+        assert!(
+            actions.iter().any(|action| action.text.contains("257216")),
+            "{actions:?}"
+        );
+    }
+
+    /// 上下文用量在 `_meta["codebuddy.ai/turnUsage"]` 里，取 stage 的 input_tokens
+    /// （缓存命中已包含，不加 cache_read，也不读累计的 total）。
+    #[test]
+    fn usage_update_reports_context_tokens() {
+        let event = json!({
+            "type": "system",
+            "subtype": "usage_update",
+            "session_id": "s1",
+            "_meta": {
+                "codebuddy.ai/turnUsage": {
+                    "stage": {"usage": {
+                        "input_tokens": 257216,
+                        "output_tokens": 203,
+                        "cache_read_input_tokens": 1024
+                    }},
+                    "total": {"usage": {"input_tokens": 900000}}
+                }
+            }
+        });
+        let mut acc = RunAccumulator::default();
+        parse_event(&event, &mut acc);
+        assert_eq!(acc.usage.context_tokens, Some(257_216));
+
+        // `result` 的顶层 usage 是整段会话累计值：绝不能拿来当上下文。
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "usage": {"input_tokens": 3_794_536}
+        });
+        parse_event(&result, &mut acc);
+        assert_eq!(acc.usage.context_tokens, Some(257_216));
     }
 }

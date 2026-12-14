@@ -249,6 +249,14 @@ pub struct Config {
     #[serde(default = "default_artifact_retry")]
     pub artifact_retry: u32,
 
+    /// 开发会话上下文超过这个 token 数时，派发前先压缩（0 = 关闭自动压缩）。
+    #[serde(default = "default_compact_tokens")]
+    pub compact_tokens: u64,
+
+    /// 拿不到 token 数时的兜底：上一轮开发日志超过这个字节数也压缩。
+    #[serde(default = "default_compact_log_bytes")]
+    pub compact_log_bytes: u64,
+
     /// 设置库（SQLite）路径。省略时用 `data/ai-team.db`，相对配置文件目录解析。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_db: Option<String>,
@@ -263,6 +271,8 @@ impl Default for Config {
             test: default_test_agent(),
             max_reject_count: default_max_reject(),
             artifact_retry: default_artifact_retry(),
+            compact_tokens: default_compact_tokens(),
+            compact_log_bytes: default_compact_log_bytes(),
             settings_db: None,
         }
     }
@@ -288,6 +298,16 @@ fn default_max_reject() -> u32 {
 
 fn default_artifact_retry() -> u32 {
     DEFAULT_ARTIFACT_RETRY
+}
+
+/// 默认 15 万 tokens：256k 窗口的约 60%，再大就该压了。
+fn default_compact_tokens() -> u64 {
+    150_000
+}
+
+/// 日志兜底阈值 4 MiB：没有 token 数时，单轮开发/修复日志到这个量级也说明上下文不小。
+fn default_compact_log_bytes() -> u64 {
+    4 * 1024 * 1024
 }
 
 fn default_pm_agent() -> AgentConfig {

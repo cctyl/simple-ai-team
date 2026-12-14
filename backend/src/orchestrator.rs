@@ -399,6 +399,72 @@ impl Runner {
         session_agent_cfg(&self.cfg, bound, model, role)
     }
 
+    /// 派发开发前按需压缩：token 数超阈值，或上一轮日志过大时压一次。
+    ///
+    /// 只是保养，不阻断派单：压缩失败记一条警告继续；压缩成功在聊天里留一行。
+    /// 会话没建立、或两个指标都没超阈值时直接跳过。
+    async fn compact_dev_if_needed(&mut self, stage: &str) {
+        let Some(session_id) = self
+            .state
+            .dev_session_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return;
+        };
+        let token_threshold = self.cfg.config.compact_tokens;
+        if token_threshold == 0 {
+            return;
+        }
+        let tokens = self.state.dev_context_tokens.unwrap_or(0);
+        let log_bytes = self.ws.latest_dev_log_bytes();
+        let over_tokens = tokens >= token_threshold;
+        let over_log = log_bytes >= self.cfg.config.compact_log_bytes;
+        if !over_tokens && !over_log {
+            return;
+        }
+        let reason = if over_tokens {
+            format!("上下文约 {tokens} tokens（阈值 {token_threshold}）")
+        } else {
+            format!(
+                "上一轮开发日志 {} MB（阈值 {} MB）",
+                log_bytes / 1024 / 1024,
+                self.cfg.config.compact_log_bytes / 1024 / 1024
+            )
+        };
+        let cfg = self.agent_cfg(Role::Dev);
+        let cli = cfg.cli_kind(CliKind::Codebuddy);
+        self.reporter.info(&format!("派发前压缩开发会话：{reason}"));
+        match crate::agent::compact::run(
+            cli,
+            AgentKind::Dev,
+            &cfg,
+            &self.ws.code_dir(),
+            &session_id,
+            None,
+            std::time::Duration::from_secs(600),
+            &self.ws.logs_dir(),
+            &self.reporter,
+            stage,
+        )
+        .await
+        {
+            Ok(report) => {
+                let text = format!("开发上下文已压缩：{}（{reason}）", report.detail);
+                self.reporter.info(&text);
+                self.append_event(&text);
+                // 压缩后的真实大小要等下一轮 CLI 上报，这里先清掉旧值。
+                self.state.dev_context_tokens = None;
+                self.state.dev_compacted_at = Some(timestamp());
+                let _ = self.save();
+            }
+            Err(err) => {
+                self.reporter
+                    .warn(&format!("开发上下文压缩失败，继续派单：{err:#}"));
+            }
+        }
+    }
+
     fn pm_cli(&self) -> CliKind {
         self.agent_cfg(Role::Pm).cli_kind(CliKind::Pi)
     }
@@ -1439,6 +1505,8 @@ impl Runner {
 
     /// 阶段二：开发首次实现。返回 false 表示已停止。
     async fn dev_phase(&mut self) -> Result<bool> {
+        // 上一轮上下文太大就先压一次；失败只警告，不阻断本轮。
+        self.compact_dev_if_needed("compact-dev-auto").await;
         self.set_status(StageStatus::DevRunning, "开发开始实现")?;
         self.state.begin_job("dev", "dev");
         self.save()?;
@@ -1510,6 +1578,14 @@ impl Runner {
             self.state.set_dev_session(Some(id.clone()));
             self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
         }
+        // 记下 CLI 自报的上下文大小，下一个派发点据此决定要不要压缩。
+        if let Some(tokens) = result.usage.context_tokens {
+            self.state.dev_context_tokens = Some(tokens);
+        }
+        if result.usage.compacted {
+            self.reporter
+                .info("开发会话在本轮内被 CLI 自动压缩过（上下文已收缩）");
+        }
         if result.cancelled {
             // PM 通过 /control/stop 停开发时，来源随取消通道送到这里，
             // 写成「PM 通过控制接口停止了开发」而不是「用户停止了开发」。
@@ -1524,17 +1600,27 @@ impl Runner {
             result.event_count
         ));
         if let Some(err) = &result.error {
+            // 输出被截断（length）说明会话的上下文/输出预算已经耗尽，续用只会再来一次：
+            // 直接弃用该会话，下次派单从全新上下文开始。
+            let hint = if err.to_ascii_lowercase().contains("length") {
+                self.state.start_new_dev_session();
+                "；已弃用当前开发会话，下次派单从新会话开始"
+            } else {
+                ""
+            };
             self.state.end_job();
             self.stop(format!(
-                "开发执行失败：{}（{err}）。可让 PM 重新派单或直接重试",
+                "开发执行失败：{}（{err}）。可让 PM 重新派单或直接重试{hint}",
                 result.describe_failure()
             ))?;
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
+            // 没写报告 = 这一轮什么都没留下，旧会话里的失败过程不值得续用。
+            self.state.start_new_dev_session();
             self.state.end_job();
             self.stop(format!(
-                "开发未产出 {}，无法判定完成；事件流：{}",
+                "开发未产出 {}，无法判定完成；事件流：{}。已弃用当前开发会话，下次派单从新会话开始",
                 self.ws.dev_report_relative(report_round),
                 result.stdout_log.display()
             ))?;
@@ -2400,6 +2486,9 @@ impl Runner {
             return Ok(false);
         };
 
+        // 打回修复往往紧接在一轮长开发之后：上下文超阈值就先压一次。
+        self.compact_dev_if_needed("compact-dev-fix").await;
+
         self.set_status(
             StageStatus::DevFixing,
             &if from_test_fail {
@@ -2466,23 +2555,33 @@ impl Runner {
         if let Some(id) = &fix_result.session_id {
             self.state.set_dev_session(Some(id.clone()));
         }
+        if let Some(tokens) = fix_result.usage.context_tokens {
+            self.state.dev_context_tokens = Some(tokens);
+        }
         if fix_result.cancelled {
             self.state.start_new_dev_session();
             self.manual_stop("开发修复", "", fix_result.cancelled_by.as_deref())?;
             return Ok(false);
         }
         if let Some(err) = &fix_result.error {
+            let hint = if err.to_ascii_lowercase().contains("length") {
+                self.state.start_new_dev_session();
+                "；已弃用当前开发会话，下次派单从新会话开始"
+            } else {
+                ""
+            };
             self.state.end_job();
             self.stop(format!(
-                "开发修复执行失败：{}（{err}）",
+                "开发修复执行失败：{}（{err}）{hint}",
                 fix_result.describe_failure()
             ))?;
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
+            self.state.start_new_dev_session();
             self.state.end_job();
             self.stop(format!(
-                "开发修复后未产出 {}，无法判定修复完成；事件流：{}",
+                "开发修复后未产出 {}，无法判定修复完成；事件流：{}。已弃用当前开发会话，下次派单从新会话开始",
                 self.ws.dev_report_relative(report_round),
                 fix_result.stdout_log.display()
             ))?;

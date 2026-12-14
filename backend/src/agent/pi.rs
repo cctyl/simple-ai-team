@@ -59,9 +59,32 @@ pub fn rpc_plan(cfg: &AgentConfig, session_id: &str) -> Result<AgentCommandPlan>
     Ok(AgentCommandPlan { resolved, args })
 }
 
+/// 从 pi 事件里取上下文 tokens：优先 `input + cacheRead`，缺失时退回 `totalTokens`。
+fn pi_context_tokens(value: &Value) -> Option<u64> {
+    let usage = value
+        .get("usage")
+        .or_else(|| value.pointer("/message/usage"))?;
+    let get = |key: &str| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let prompt = get("input") + get("cacheRead");
+    if prompt > 0 {
+        return Some(prompt);
+    }
+    let total = get("totalTokens");
+    (total > 0).then_some(total)
+}
+
 pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> {
     acc.event_count += 1;
     let mut actions = Vec::new();
+
+    // 上下文用量：`input + cacheRead` 就是这一轮请求实际喂进去的上下文。
+    if let Some(tokens) = pi_context_tokens(value) {
+        acc.usage.context_tokens = Some(
+            acc.usage
+                .context_tokens
+                .map_or(tokens, |old| old.max(tokens)),
+        );
+    }
 
     match value.get("type").and_then(|t| t.as_str()).unwrap_or("") {
         "session" => {
@@ -134,7 +157,20 @@ pub fn parse_event(value: &Value, acc: &mut RunAccumulator) -> Vec<AgentAction> 
             }
         }
         "compaction_start" => actions.push("上下文压缩开始".into()),
-        "compaction_end" => actions.push("上下文压缩结束".into()),
+        "compaction_end" => {
+            // pi 自动压缩时不另发 token 数；能拿到就记一笔，拿不到只记「压缩过」。
+            acc.usage.compacted = true;
+            if let Some(tokens) = value
+                .get("tokensBefore")
+                .or_else(|| value.pointer("/data/tokensBefore"))
+                .and_then(|v| v.as_u64())
+            {
+                acc.usage.compact_pre_tokens = Some(tokens);
+                actions.push(format!("上下文压缩结束（约 {tokens} tokens）").into());
+            } else {
+                actions.push("上下文压缩结束".into());
+            }
+        }
         "auto_retry_start" => {
             let attempt = value.get("attempt").and_then(|a| a.as_u64()).unwrap_or(0);
             let message = value
@@ -297,5 +333,27 @@ mod tests {
             "second"
         );
         assert_eq!(error_detail(&json!({}), "length"), "length");
+    }
+
+    /// 上下文用量：`input + cacheRead` 是这一轮实际喂进去的上下文。
+    #[test]
+    fn message_usage_reports_context_tokens() {
+        let event = json!({
+            "type": "message_update",
+            "usage": {"input": 4341, "output": 181, "cacheRead": 6144, "totalTokens": 10666},
+            "assistantMessageEvent": {"type": "thinking_end", "content": ""}
+        });
+        let mut acc = RunAccumulator::default();
+        parse_event(&event, &mut acc);
+        assert_eq!(acc.usage.context_tokens, Some(10_485));
+    }
+
+    /// 自动压缩要记成「压缩过」，不能只在轨迹里留一行文字。
+    #[test]
+    fn compaction_end_marks_compacted() {
+        let mut acc = RunAccumulator::default();
+        let actions = parse_event(&json!({"type": "compaction_end"}), &mut acc);
+        assert!(acc.usage.compacted);
+        assert!(actions.iter().any(|a| a.text.contains("压缩")));
     }
 }

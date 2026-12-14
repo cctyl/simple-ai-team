@@ -77,6 +77,20 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 `plan` 属于 Runner 也会写的字段：`merge_external_fields_from_disk` 不再无条件用磁盘覆盖，而是比较两边 `updatedAt` 取较新的一份，避免自动标完成被旧快照写回。
 
+### 开发会话压缩（自动）
+
+框架在**每次派发开发之前**（首次实现与打回修复）按需压缩开发会话，阈值与策略：
+
+- 上下文大小看 CLI 自报：pi 取 `message_update.usage` 的 `input + cacheRead`，codebuddy 取 `system/usage_update` 的 `input_tokens + cache_read_input_tokens`；Runner 把最近一次结果写进 `state.devContextTokens`；
+- 超过 `compactTokens`（默认 150000），或上一轮开发日志超过 `compactLogBytes`（默认 4 MiB）时，调一次 `agent::compact`；
+- 压缩失败只记警告、不阻断派单；成功后清空 `devContextTokens`，写一条聊天事件（`开发上下文已压缩：…`）；
+- `/control/dev` 遇到 `length`、或开发没写出报告时，直接 `start_new_dev_session()`，下次派单从新会话开始（不再续用已经耗尽的上下文）。
+
+codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + 空 `result`，
+`compact.rs` 必须按「有分界即成功」判定（`compact_metadata.pre_tokens` 用于展示），
+拿最终文本当判据会误报失败；`usage_update` / `compact_boundary` 的解析在
+`agent/codebuddy.rs`，pi 的 `usage` / `compaction_end` 在 `agent/pi.rs`。
+
 ### 测试用例（复杂任务必须有，框架硬校验）
 
 复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。**框架硬校验**（`workspace.rs::validate_tests` / `review_tests_check`）：文档阶段 `TESTS.md` 不合格按 `artifactRetry` 重试；检查阶段报告缺「测试用例执行」表或漏判某条 TC，会补发 `pm_review_tests_remind.md`，仍缺则停止任务。覆盖校验只在有 `ACCEPTANCE.md` 时做（任务书的 AC 没有统一格式）。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。
