@@ -46,9 +46,14 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// 监听端口（只绑 127.0.0.1）
+    /// 监听端口
     #[arg(long, default_value_t = 8787)]
     pub port: u16,
+
+    /// 监听地址：默认 0.0.0.0（所有网卡），手机等局域网设备才能连上；
+    /// 只希望本机访问时传 127.0.0.1
+    #[arg(long, default_value = "0.0.0.0")]
+    pub host: String,
 
     /// 前端构建产物目录（默认为 config 同级的 ../web/dist）
     #[arg(long)]

@@ -16,7 +16,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 |---|---|
 | `cargo build` | 编译出 `target/debug/ai-team.exe`，即 `restart-backend.bat` 与 `scripts/launch.py` 期望的可执行文件。 |
 | `cargo run -- doctor` | 环境自检：CLI 可执行性、模型列表、目录可写；不启动服务、不调用模型。加 `--dir <路径>` 顺带检查该目录。失败退出码 2。 |
-| `cargo run -- serve --port 8787` | 启动唯一的常驻进程（axum），只绑 `127.0.0.1`。`--static-dir` 可覆盖默认的 `../web/dist`。打开 `http://127.0.0.1:8787`。 |
+| `cargo run -- serve --port 8787` | 启动唯一的常驻进程（axum），默认监听 `0.0.0.0`（手机端要连；只本机用加 `--host 127.0.0.1`）。`--static-dir` 可覆盖默认的 `../web/dist`。打开 `http://127.0.0.1:8787`。 |
 | `cargo run -- list` / `cargo run -- show <任务ID> --tail 30` | 只读查看跨工作区会话列表，或单个会话的状态、会话 ID、产物、状态迁移与时间线尾部。排查线上状态时优先用它们，不要手改 `state.json`。 |
 | `cargo test` | 运行后端全部单元测试（集中在 `protocol` / `prompts` / `state` / `workspace` / `procs` / `config` / `server` 等模块的 `#[cfg(test)]`）。 |
 | `cargo test <名称过滤>` | 跑单个测试，例如 `cargo test every_template_placeholder_is_provided`；加 `-- --nocapture` 看输出。改动 `backend/prompts/*.md` 后必须跑该测试，它保证所有 `{{KEY}}` 占位符都被提供。 |
@@ -27,7 +27,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 | 命令 | 说明 |
 |---|---|
 | `npm ci` | 依据 `package-lock.json` 安装依赖（`restart-frontend.bat` 用的是 `npm install`，仅在 `node_modules` 不存在时执行）。 |
-| `npm run dev` | Vite 开发服务器 `127.0.0.1:8788`，`/api` 代理到 8787。必须与后端同时运行。 |
+| `npm run dev` | Vite 开发服务器 `0.0.0.0:8788`（同一局域网可用电脑 IP 访问），`/api` 代理到 8787。必须与后端同时运行。 |
 | `npm run build` | 实际是 `vue-tsc -b && vite build`，输出到 `web/dist`，由 Rust 后端以 SPA fallback 托管，生产环境同源、无需代理。这是前端唯一的类型检查关口。 |
 | `npm run preview` | 本地预览 `web/dist`。 |
 
@@ -38,7 +38,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 | 命令 | 说明 |
 |---|---|
 | `restart-backend.bat` | `taskkill /F /T /IM ai-team.exe` → `cargo build` → `pythonw scripts/launch.py backend`（分离进程、隐藏窗口），日志追加到 `logs/backend.log`。 |
-| `restart-frontend.bat` | 按 8788 端口找到并杀掉旧进程 → 必要时 `npm install` → `pythonw scripts/launch.py frontend`，日志 `logs/frontend.log`，访问 `http://127.0.0.1:8788`。 |
+| `restart-frontend.bat` | 按 8788 端口找到并杀掉旧进程 → 必要时 `npm install` → `pythonw scripts/launch.py frontend`，日志 `logs/frontend.log`，本机 `http://127.0.0.1:8788`、局域网 `http://<电脑IP>:8788`。 |
 | `python scripts/launch.py backend\|frontend` | 单独后台拉起某一端；backend 直接执行 `ai-team.exe serve`，端口取 CLI 默认值。 |
 
 **关键约束：不要在脚本里 `set PORT=…`。** 该变量会被子进程继承并传给 agent 及它启动的项目进程，导致用户项目绑到框架端口；`procs.rs` 在启动托管进程前会显式 `env_remove("PORT")`。端口 8787（后端）、8788（Vite）、10000 起（被开发产品自用，由 PM 在 HANDOFF 中分配）。
@@ -118,6 +118,6 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 - **Windows 进程标志**：所有子进程带 `CREATE_NO_WINDOW`；`/exec` 额外加 `CREATE_NEW_PROCESS_GROUP`。**禁止 `cmd /C` 外套 `DETACHED_PROCESS`**，实测会让子进程 stdout 丢失、日志恒为 0 字节。agent 是短命子进程，它自己用 shell 起的服务会随进程树被回收，所以 dev server、预览服务、数据库这类长跑进程必须交给 `/control/exec` 托管。
 - **cwd 分工是硬耦合**：PM 的 cwd 是元数据目录 `ws.root`，开发的 cwd 是用户真实项目 `ws.code_dir()`；提示词里 `WORK_DIR` 与 `TASK_DIR` 严格区分，开发模板明令不许改 `docs/` / `input/`。
-- **路径与鉴权层层设防**：任务 ID 拒绝路径分隔符与 `..`，`resolve_inside` / `resolve_under` 一律 canonicalize 后 `starts_with(root)`；`/api/file/{*path}` 的绝对路径必须落在已登记工作区内；`/control/*` 校验每会话令牌，UI 侧 `/tasks/{id}/pause|resume` 不需要；服务只监听 127.0.0.1。读取有容量上限（文本 512KB、资源 12MB、diff 4000 行）。
+- **路径与鉴权层层设防**：任务 ID 拒绝路径分隔符与 `..`，`resolve_inside` / `resolve_under` 一律 canonicalize 后 `starts_with(root)`；`/api/file/{*path}` 的绝对路径必须落在已登记工作区内；`/control/*` 校验每会话令牌，UI 侧 `/tasks/{id}/pause|resume` 不需要；服务默认监听 `0.0.0.0`（安卓端依赖局域网访问，`--host 127.0.0.1` 可收紧）。读取有容量上限（文本 512KB、资源 12MB、diff 4000 行）。
 - **软删除**：`deleteTask` / `removeWorkspace` 只置 `state.hidden` 或移注册记录，文件、日志、代码全部保留。
 - **git 边界**：`git.rs` 的查询（状态/分支/提交/diff）全在进程内用 `gix` + `similar` 完成，不起子进程；写操作只有两处——`workspace.rs::commit_paths`（只暂存实际改动、排除 `.ai-team/`、不自动 `git init`）和 `git.rs::push_current`（走 git CLI，只推 HEAD 所在分支到它已设置的上游，不加 force、不改配置、`GIT_TERMINAL_PROMPT=0` 禁交互凭据）。PM 被明令不许自己执行 git。

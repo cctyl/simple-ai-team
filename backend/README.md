@@ -40,14 +40,15 @@ cd backend
 
 cargo run -- doctor                 # 环境自检，不消耗模型额度
 cargo run -- doctor --dir D:\项目    # 顺带检查目录可写
-cargo run -- serve --port 8787      # 启动 Web（只绑 127.0.0.1）
+cargo run -- serve --port 8787      # 启动 Web（默认监听 0.0.0.0，手机端可连）
 ```
 
-打开 `http://127.0.0.1:8787`。前端开发模式：
+打开 `http://127.0.0.1:8787`。同局域网的安卓端填 `http://<电脑IP>:8787`（服务启动时会打印局域网地址）；
+只希望本机访问时加 `--host 127.0.0.1`。前端开发模式：
 
 ```powershell
 cd web
-npm run dev        # 8788，/api 代理到 8787
+npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 ```
 
 另有只读命令：`cargo run -- list`、`cargo run -- show <任务ID>`。

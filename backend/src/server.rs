@@ -4519,6 +4519,7 @@ fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
 pub async fn serve(
     cfg: LoadedConfig,
     root: PathBuf,
+    host: String,
     port: u16,
     static_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -4680,16 +4681,32 @@ pub async fn serve(
         ])
         .allow_headers(Any);
     let app = app.layer(cors);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    // 默认监听所有网卡：手机端（同一局域网）必须能连上。只在本机用时可传 `--host 127.0.0.1`。
+    let bind_host = host.trim();
+    let listener = tokio::net::TcpListener::bind((bind_host, port))
         .await
-        .with_context(|| format!("监听 127.0.0.1:{port} 失败（端口被占用？）"))?;
+        .with_context(|| format!("监听 {bind_host}:{port} 失败（端口被占用？）"))?;
 
-    println!("[服务] http://127.0.0.1:{port}");
+    println!("[服务] 本机 http://127.0.0.1:{port}");
+    // 绑定所有网卡时顺手把局域网地址打出来：手机端填这个地址即可。
+    if bind_host == "0.0.0.0" || bind_host == "::" {
+        if let Some(ip) = local_ipv4() {
+            println!("[服务] 局域网 http://{ip}:{port}（手机端可连这个地址）");
+        }
+    }
     println!("[服务] 工作区：{}", root.display());
     axum::serve(listener, app)
         .await
         .context("HTTP 服务异常退出")?;
     Ok(())
+}
+
+/// 本机在默认路由上的局域网 IPv4：用一个不会真的发包的 UDP connect 取本地地址。
+fn local_ipv4() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let addr = socket.local_addr().ok()?;
+    Some(addr.ip())
 }
 
 #[cfg(test)]
