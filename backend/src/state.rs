@@ -419,6 +419,11 @@ pub struct TaskState {
     /// 「压缩 PM 会话 → 注入用户追问」。落盘是为了进程重启后也能补跑。
     #[serde(default)]
     pub cap_reflection_pending: bool,
+    /// 清单追问连续「叫了但没派活」的次数。连催几次仍不派活就停下等用户，
+    /// 避免链条无声断掉；只要真派了活或推进了一步，`begin_stage` / 追问收尾会清零。
+    /// 旧 state.json 没有这个字段，默认 0。
+    #[serde(default)]
+    pub chase_misses: u32,
     #[serde(default)]
     pub artifacts: Artifacts,
     #[serde(default)]
@@ -491,6 +496,7 @@ impl TaskState {
             max_reject_count,
             cap_reflections: 0,
             cap_reflection_pending: false,
+            chase_misses: 0,
             artifacts: Artifacts::default(),
             history: Vec::new(),
             last_error: None,
@@ -586,6 +592,8 @@ impl TaskState {
     /// 进入执行阶段：错误横幅随新工作开始一并清掉。
     pub fn begin_stage(&mut self, to: StageStatus, reason: impl Into<String>) {
         self.transition_inner(to, reason, true);
+        // 真有活开跑了，上一轮的「叫了没派活」不算数了。
+        self.chase_misses = 0;
     }
 
     /// 停止当前长任务并回到讨论态（新语义：没有暂停档，停止即回空闲）。
@@ -671,6 +679,7 @@ impl TaskState {
             step.review_no = None;
         }
         self.dev_step = None;
+        self.chase_misses = 0;
         self.plan = Some(PlanState {
             status: PlanStatus::Active,
             steps,
@@ -715,6 +724,7 @@ impl TaskState {
         plan.steps = steps;
         plan.updated_at = now.clone();
         self.updated_at = now;
+        self.chase_misses = 0;
         Ok(())
     }
 
@@ -1341,6 +1351,24 @@ mod tests {
         // 下一次进入执行阶段的流转会把错误清掉；停在讨论态则保留供横幅展示。
         state.begin_stage(StageStatus::DevRunning, "重新派发");
         assert_eq!(state.last_error, None);
+    }
+
+    /// 清单追问的「叫了没派活」计数：新清单与真正开跑都清零，停下则保留。
+    #[test]
+    fn chase_misses_are_cleared_by_new_plan_and_new_stage() {
+        let mut state = TaskState::new("task-chase", "追问", 5);
+        state.start_plan(vec![step("第一步"), step("第二步")]);
+        state.chase_misses = 2;
+        // 提交新清单：换了一套安排，计数重来。
+        state
+            .replace_plan_tail(vec![step("重排后的第一步")])
+            .unwrap();
+        assert_eq!(state.chase_misses, 0);
+
+        state.chase_misses = 2;
+        // 真有活开跑：上一轮的停滞不算数。
+        state.begin_stage(StageStatus::DevRunning, "开发开始实现");
+        assert_eq!(state.chase_misses, 0);
     }
 
     /// 只有讨论 / 交付两档的身位能被一句聊天接上；执行阶段则必须重新派单。

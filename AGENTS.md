@@ -71,7 +71,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 **一步 = 一次能独立验收的派单。** PM 派单时带 `step`（省略则框架自动绑当前步），`/control/dev` 校验编号必须等于当前步（对不上 409，没有清单却带 step 400）；任务书头部由框架写入「第 n 步 / 共 m 步 + 验收」，**开发只拿到这一步**——不给需求文档路径、不给后续步骤，需要背景由 PM 重述。所以 `dev_implement.md` / `dev_fix.md` 里不出现 `REQUIREMENT` / `ACCEPTANCE` / `HANDOFF`（回归测试 `dev_prompts_do_not_reference_requirement_docs`）。
 
-完成由框架标记：检查（+测试）通过后 `review_loop` 调 `finish_current_step()` 自动把当前步标 `done`，证据是 `REVIEW-n.md`（有测试再加 `TEST-n.md`），**PM 不再手工打勾**（`/control/steps/{n}` 只接受 `blocked`）。清单还有下一步时任务回到讨论态，由收尾的清单追问（`pm_plan_check.md`）让 PM 派下一步；**清单没走完不交付**，最后一步完成才写 `DELIVERY.md`。用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。
+完成由框架标记：检查（+测试）通过后 `review_loop` 调 `finish_current_step()` 自动把当前步标 `done`，证据是 `REVIEW-n.md`（有测试再加 `TEST-n.md`），**PM 不再手工打勾**（`/control/steps/{n}` 只接受 `blocked`）。清单还有下一步时任务回到讨论态，由收尾的清单追问（`pm_plan_check.md`）让 PM 派下一步；**清单没走完不交付**，最后一步完成才写 `DELIVERY.md`。用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。追问链有人看着：追问回合结束后 PM **既没派活也没推进步骤**时，框架再催一次（最多 2 次，计数在 `state.json` 的 `chaseMisses`，成功派活/标完成/提交新清单都会清零）；还催不动就写 `last_error` 停下、留一条事件并发 `takeover` 通知，绝不让链条像什么都没发生一样断掉（实测断掉后任务静默 40 分钟）。判断「有人在跑」按任务句柄（`is_executing`）而不是只看台账状态：开发从「已受理」到真正落地要等 PM 串行门与压缩，这段窗口里不能再催出一次重复派单。
 
 停止开发只暂停清单：`pause_step()` 把「进行中」的那一步退回「待做」，清单不结束；PM 的聊天提示词里带当前步、验收与上一步证据，也能调 `GET /control/steps/current` 重新接上（换了 PM 会话或模型同样有效）。
 

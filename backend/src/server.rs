@@ -2462,7 +2462,11 @@ fn spawn_advance_check(app: &Arc<AppState>, id: &str) {
             return;
         };
         // 等待期间目标/清单可能被结束、或又有人开始干活：交给那一轮收尾去判断。
-        if (!state.goal_active() && !state.plan_active()) || state.status.is_busy() {
+        // 「有人开始干活」以任务句柄为准：等 PM 串行门的开发此刻还没落盘成执行态。
+        if (!state.goal_active() && !state.plan_active())
+            || state.status.is_busy()
+            || app_bg.is_executing(&task_id)
+        {
             return;
         }
         let goal_active = state.goal_active();
@@ -2537,6 +2541,10 @@ fn reject_goal_with_open_plan(app: &Arc<AppState>, id: &str) -> bool {
     true
 }
 
+/// 清单追问最多连催几次「派活」。再催两次足够：第三次还不派活就停下等用户，
+/// 不再让链条无声地断掉（实测断掉后任务静默 40 分钟）。
+const MAX_PLAN_CHASE: u32 = 2;
+
 /// 追问结束后的分流：派了活就照常执行；出错时目标结束、清单暂停；
 /// 刚推进了一步且没派活，就立刻提醒下一步。
 fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
@@ -2562,6 +2570,11 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
         // 清单遇错不结束：这一步没做成，清单本身还在，等用户决定放弃还是重试。
         return;
     }
+    // 已经有活（含刚受理、还在排队/压缩的开发）：那一轮的收尾会再进这里一次，
+    // 这时再催一遍就是重复派单——实测会把刚压缩好的开发会话顶掉。
+    if app.is_executing(id) {
+        return;
+    }
     match app.take_intent(id) {
         Some(intent) if intent.kind == IntentKind::Dev => {
             spawn_dev_now(app, id);
@@ -2581,8 +2594,86 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
             .map(|plan| plan.done_count())
             .unwrap_or(0);
         if after_done > before_done {
+            reset_plan_chase(app, id);
             spawn_advance_check(app, id);
+            return;
         }
+        // 这一步没推进、也没派活：PM 大概只提交了清单或聊了两句。再催一次，
+        // 连催 [`MAX_PLAN_CHASE`] 次仍不派活就停下等用户，别静默空转。
+        let misses = state.chase_misses.saturating_add(1);
+        if misses > MAX_PLAN_CHASE {
+            give_up_plan_chase(app, id);
+            return;
+        }
+        if let Err(err) = TaskState::patch_try(&ws.state_path(), |state| {
+            state.chase_misses = misses;
+            Ok(())
+        }) {
+            eprintln!("[调度] 记录清单追问次数失败：{err:#}");
+        }
+        append_system_event(
+            app,
+            id,
+            &format!("PM 这一轮没有派活，框架再催一次（第 {misses}/{MAX_PLAN_CHASE} 次）"),
+        );
+        spawn_advance_check(app, id);
+    }
+}
+
+/// 追问链恢复正常（真派了活、或刚标完成一步）：把「叫了没派活」的计数清零。
+fn reset_plan_chase(app: &Arc<AppState>, id: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    if state.chase_misses == 0 {
+        return;
+    }
+    if let Err(err) = TaskState::patch_try(&ws.state_path(), |state| {
+        state.chase_misses = 0;
+        Ok(())
+    }) {
+        eprintln!("[调度] 清空清单追问计数失败：{err:#}");
+    }
+}
+
+/// 连催 [`MAX_PLAN_CHASE`] 次都没派活：写下停滞原因（横幅展示）、留一条事件、
+/// 发一条手机通知，等用户给 PM 一句话。
+///
+/// 只认这一种停滞：清单还在、没有派活、也没有别的错误。`last_error` 同时起到
+/// 「横幅提示」与「不再自动追问」两个作用——下一次真派活时 `begin_stage` 会清掉它
+/// 并把计数归零。
+fn give_up_plan_chase(app: &Arc<AppState>, id: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    let label = state.status.label().to_string();
+    let text = format!(
+        "执行清单推进停滞：连续 {MAX_PLAN_CHASE} 次叫 PM 派活都没有派，已停下等你给 PM 一句话"
+    );
+    if let Err(err) = TaskState::patch_try(&ws.state_path(), |state| {
+        state.chase_misses = MAX_PLAN_CHASE.saturating_add(1);
+        state.last_error = Some(text.clone());
+        Ok(())
+    }) {
+        eprintln!("[调度] 写清单停滞状态失败：{err:#}");
+        return;
+    }
+    append_system_event(app, id, &text);
+    if let Err(err) = crate::notify::emit(
+        &app.cfg().base_dir,
+        id,
+        &state.title,
+        "takeover",
+        &text,
+        &label,
+    ) {
+        eprintln!("[通知] 写入失败：{err:#}");
     }
 }
 
@@ -2602,7 +2693,9 @@ fn maybe_advance(app: &Arc<AppState>, id: &str) {
     }
     // 已经有别的活在跑（换单后的新开发、PM 在写文档）：它的收尾会再进这里一次。
     // 用户正在聊天则不拦——追问会等聊天锁，等它说完再问。
-    if state.status.is_busy() {
+    // 「已在跑」按任务句柄判定，不只看台账状态：开发从「已受理」到真正落地要等
+    // PM 串行门与压缩，这段窗口里状态还是讨论态，不拦就会催出一次重复派单。
+    if state.status.is_busy() || app.is_executing(id) {
         return;
     }
     if let Some(err) = state
