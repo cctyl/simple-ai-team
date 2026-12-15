@@ -59,7 +59,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 没有轮询式 scheduler loop，系统完全由 HTTP 驱动。`server.rs` 是唯一的常驻进程（`AppState` 持有任务锁、聊天锁、`jobs`/`chats` 两套独立的 watch 取消通道、PM 串行门、幂等键、意图表）。`POST /chat` 立即返回 202，后台拉起短命的 PM 进程；PM 在提示词指引下用 `curl` 调用 `/api/tasks/{id}/control/*`（头 `X-AiTeam-Token`，令牌在会话目录 `control.token`），`register_intent()` 只把意图存进 `AppState.intents` 就返回 202；**等 PM 进程退出后**，后台任务 `take_intent()` 再 `tokio::spawn` 长任务交给 `orchestrator::Runner`。因此 `/dev`、`/plan`、`/prototype` 的 202 只代表「已受理/排队」，真正执行在本轮聊天结束之后；`CONTROL_RULE` 硬性禁止 PM 把 202 说成「已完成」。聊天回复经 SSE 的 `chat` 事件与前端轮询收取，刷新页面不中断。
 
-`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Testing → Delivered`，检查 FAIL 先让 PM 规划下一轮，再 `DevFixing → Reviewing`；任意失败，或普通模式下打回超 `maxRejectCount`（默认 5；目标模式不设上限），停止并回到讨论态。转移写 history 与 `updated_at`；`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → rename 覆盖（Windows 上被瞬时占用时先重试、再退回删旧+rename），且落盘前把「只有外部会改」的字段（模型、CLI、目标、执行清单）以磁盘为准。若 `state.json` 缺失但 `.json.tmp` 完整，加载时按中断恢复：回讨论态、清 job，并把仍 active 的目标结束。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态。唯一真正的循环是 `review_loop()`（PASS 交付；会话有执行清单时 PASS 只把当前步标完成并交回清单追问，不交付）。启动时 `stop_interrupted_tasks` 把残留 busy 任务转回讨论态，并结束仍在进行中的目标。
+`Runner`（`orchestrator.rs`）是状态机与阶段执行的唯一枢纽，状态定义在 `state.rs`：`Chatting → DocsGenerating / Prototyping / ContextGenerating → DevRunning → Reviewing → Testing → Delivered`，检查 FAIL 先让 PM 规划下一轮，再 `DevFixing → Reviewing`；任意失败，或普通模式下打满 `maxRejectCount`（默认 3：第 3 次打回后不再发起第 4 轮；目标模式不设上限），停止并回到讨论态——还有反思额度时不停死，转去「打回上限与反思重试」那一节。转移写 history 与 `updated_at`；`state.json` 是唯一台账，`Runner::save()` 是集中写入口，落盘走 `.json.tmp` → rename 覆盖（Windows 上被瞬时占用时先重试、再退回删旧+rename），且落盘前把「只有外部会改」的字段（模型、CLI、目标、执行清单）以磁盘为准。若 `state.json` 缺失但 `.json.tmp` 完整，加载时按中断恢复：回讨论态、清 job，并把仍 active 的目标结束。**只读聊天阶段刻意不写 `state.json`**，避免覆盖并发状态。唯一真正的循环是 `review_loop()`（PASS 交付；会话有执行清单时 PASS 只把当前步标完成并交回清单追问，不交付）。启动时 `stop_interrupted_tasks` 把残留 busy 任务转回讨论态，并结束仍在进行中的目标；`resume_pending_reflections` 补跑没来得及执行的反思。
 
 ### 目标模式
 
@@ -91,18 +91,49 @@ codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + 空 `re
 拿最终文本当判据会误报失败；`usage_update` / `compact_boundary` 的解析在
 `agent/codebuddy.rs`，pi 的 `usage` / `compaction_end` 在 `agent/pi.rs`。
 
+### 打回上限与反思重试
+
+普通模式下打满 `maxRejectCount`（默认 3）后，框架不再直接停死：只要还没用满
+`maxCapReflections`（默认 2）次反思，就按下面这条路走一遍：
+
+1. `Runner::cap_reached()` 把任务停回讨论态、`rejectCount` 清零、`start_new_dev_session()`
+   换掉开发会话，并在 `state.json` 写 `capReflectionPending`（`capReflections` 加一）；
+2. 后台任务 `spawn_cap_reflection()` 先**压缩 PM 会话**（与手动压缩同一条 CLI 路径、
+   同样的 PM 串行锁 + 聊天锁；失败只记事件、不阻断），再用 `chat_injected()` 把
+   `prompts/user_cap_reflect.md` **以用户口吻**发进聊天：`chat.jsonl` 里 `role` 仍是
+   `user`，只多一个 `injected: true` 供排查；它不进 `input/REQUIREMENT.md`（需求归档
+   过滤 `injected`），界面上也照普通用户消息显示；
+3. PM 在这一轮里重写方案、重新派单（换不换开发会话由框架先换好）；如果它只交清单
+   没派活，反思结束后 `maybe_advance` 会照常发清单追问；
+4. 反思用满仍打回满 `maxRejectCount`，`stop_with_kind(..., "takeover")` 停下并告诉用户接管。
+
+反思额度、打回计数都存在 `state.json`（`capReflections` / `capReflectionPending`），
+进程重启后 `resume_pending_reflections` 会补跑没来得及执行的反思。目标模式不受打回
+上限约束，因此也不触发反思。
+
+### 任务通知（手机端）
+
+每次进入终态都往 `<配置目录>/data/notifications.jsonl` 追加一条通知（`notify.rs`）：
+交付 `done`、被停止 `stopped`、出错 `error`、反思用满需要接管 `takeover`。手机端
+`GET /api/notifications?since=<seq>` 增量拉取；文件只保留最近 500 条，够「离线期间
+错过的事件下次上线一次补发」用——手机 App 不在后台常驻，不做实时推送。不带 `since`
+只返回当前最大序号，客户端首次用它初始化水位，避免补弹历史。
+
 ### 测试用例（复杂任务必须有，框架硬校验）
 
-复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`，每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。**框架硬校验**（`workspace.rs::validate_tests` / `review_tests_check`）：文档阶段 `TESTS.md` 不合格按 `artifactRetry` 重试；检查阶段报告缺「测试用例执行」表或漏判某条 TC，会补发 `pm_review_tests_remind.md`，仍缺则停止任务。覆盖校验只在有 `ACCEPTANCE.md` 时做（任务书的 AC 没有统一格式）。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。
+复杂任务由 PM 在派第一轮前写 `<会话>/docs/TESTS.md`：条目 `- TC-n：…`（`### TC-n：…` 这类三级标题同样接受，`parse_test_cases` 会剥掉 `-`/`*`/`#` 前缀），每条标 `对应：AC-n`，再写「前置 / 步骤 / 预期 / 证据」；检查阶段 `pm_review.md` 要求逐条真跑，并在 `REVIEW-n.md` 里写「测试用例执行」表。**框架硬校验**（`workspace.rs::validate_tests` / `review_tests_check`）：文档阶段 `TESTS.md` 不合格按 `artifactRetry` 重试；检查阶段报告缺「测试用例执行」表或漏判某条 TC，会补发 `pm_review_tests_remind.md`，仍缺则停止任务。测试阶段启动时才发现用例不合格（PM 是在文档流程之后才补写的常见情形）**不再停任务**：记一条警告、`testsDoc` 置空、跳过独立测试直接交付，避免「所有检查都过了却因为一份格式不对的用例把成果作废」。覆盖校验只在有 `ACCEPTANCE.md` 时做（任务书的 AC 没有统一格式）。提示词里给的是**绝对路径**（`{{TESTS_FILE}}`，由 `workspace.rs::tests_display()` 生成）：实测只给相对 `docs/TESTS.md` 时，PM 会按项目根拼路径、把文件写到用户项目里，检查阶段读不到。用例写错或过时时，只有规划回合（`pm_replan.md`）能改，且必须在「决策依据」留痕；**不许为了让用例通过而放宽 AC**。这是「PM 唯一裁决 + 执行者独立」的折中：测试只出证据，不直接驱动开发。
 
 ### 独立测试阶段（Testing）
 
 检查 PASS 后，如果会话里有 `TESTS.md`，框架拉起**独立测试角色**（`AgentKind::Test`，独立会话 `{task}-test`，cwd 是用户项目，CLI/模型默认跟随开发、可在设置面板单独配）执行 `test_exec.md`：用例正文（`{{TESTS_CONTENT}}`）直接注入提示词最前面，逐条跑 TC，写 `report/TEST-<n>.md`（表 + `CHECK: PASS/FAIL`），**只写这一份文件**，不改源码/文档/用例。测试的输入只有用例、任务书和项目目录：**提示词里不出现开发报告/检查报告**（实测给了路径它就会去读，独立验收被开发自述污染）。`Testing` 是独立状态，actor 显示「测试」，失败不会跳过；测试角色可以像 PM/开发一样分配技能（`skills.test_enabled`），也出现在遥测执行者和轨迹里（`TEST`）。
 
 - 测试 PASS → 交付；没有 `TESTS.md` 的任务直接跳过 Testing（简单任务不多花一轮）。
+- **测试会话按需换新**：pi 的测试会话 ID 是 `{task}-test`，换过会话后带代数后缀（`{task}-test-N`）。换测试 CLI 会立即换新会话；手动 `/control/retest` 也一律从新会话开始（走到重测通常是因为上一轮崩了）；同一条测试轮内，报告缺失先在同会话补发一次指令，仍缺失才换新会话重跑一次，再失败才停。
+- **只重跑测试**：检查已经 PASS、只有测试阶段崩了/没写报告时，PM 调 `POST /api/tasks/{id}/control/retest`，不重做开发与检查；测试 PASS 后由框架标完成清单步并交付，FAIL 则回到讨论态让 PM 规划。
+- 测试角色支持**会话级** CLI 与模型（`PUT /api/tasks/{id}/agents` 的 `test` 字段，前端「本会话的模型」弹层第三栏）；模型从下一次测试生效，换 CLI 立即换会话。
 - **执行清单进行中**：前几步只做检查、不跑整份用例（用例是任务级的，后面几步还没实现，跑了必失败），最后一步完成后才整份执行；按步映射用例留第二期。
 - 测试 FAIL → 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` 并追加 `pm_test_fail_note.md`），PM 三选一：改代码 / 改用例（在「决策依据」留痕）/ 接受风险；检查报告的 `CHECK: PASS` 不许改。
-- 测试报告缺文件或缺结论只补发一次 `test_remind.md`，仍缺即停止。
+- 测试报告缺文件或缺结论：先在同一会话补发一次 `test_remind.md`；仍缺则换新测试会话重跑一次；再缺才停止（不再一次就停）。
 - 测试进程启动失败先自动重试一次；仍失败按 `TestOutcome::Stopped` 停止，**不走「测试未通过」的打回流程**（否则一次 `state.json` 占用会白烧一轮开发），`rejectCount` 也不递增。
 - 测试角色是独立配置项（`Role::Test`，设置面板「测试」一栏）；没单独配时跟随开发。会话首次进测试阶段时把 CLI 绑定进 `state.testCl`，之后改设置不影响已跑会话。
 

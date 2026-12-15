@@ -143,6 +143,8 @@ export interface Task {
   testSessionId?: string | null
   /** 测试角色绑定的 CLI 类型（没单独配时跟随开发）。 */
   testCli?: CliKind
+  /** 测试角色的会话级模型（空串 = 跟随设置面板「测试」一栏）。 */
+  testModel?: string
   /** 会话绑定的 PM / 开发 CLI 类型（建立会话时写死）。 */
   pmCli: CliKind
   devCli: CliKind
@@ -554,7 +556,10 @@ export const api = {
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   /** 会话内改模型（随时）与 agent 类型（仅会话开始前）。 */
-  updateTaskAgents: (id: string, patch: { pm?: AgentPatch; dev?: AgentPatch }) =>
+  updateTaskAgents: (
+    id: string,
+    patch: { pm?: AgentPatch; dev?: AgentPatch; test?: AgentPatch },
+  ) =>
     request<Task>(`/tasks/${id}/agents`, { method: 'PUT', body: JSON.stringify(patch) }),
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),

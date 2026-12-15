@@ -101,6 +101,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var pollJob: Job? = null
     private var refreshJob: Job? = null
     private var draftSaveJob: Job? = null
+    private var notifyJob: Job? = null
     private var pendingBaseline = 0
     private var lastTaskRestored = false
 
@@ -124,6 +125,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 tick++
             }
         }
+        startNotificationPolling()
     }
 
     /* ================= 连接与列表 ================= */
@@ -488,6 +490,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /* ================= 任务终态通知 ================= */
+
+    /**
+     * 全局轮询：和当前打开的会话无关，App 启动先跑一次，之后每 15 秒看一次新事件。
+     * 用独立 Job，失败只静默跳过，不碰 connected / notice，不影响会话轮询的界面状态。
+     */
+    private fun startNotificationPolling() {
+        notifyJob?.cancel()
+        notifyJob = viewModelScope.launch {
+            Notifications.ensureChannel(getApplication())
+            while (isActive) {
+                pollNotifications()
+                delay(NOTIFY_INTERVAL)
+            }
+        }
+    }
+
+    private suspend fun pollNotifications() {
+        // lastSeq 按服务端地址分开存：换服务器后各算各的水位，不会把别人的 seq 当成已读。
+        val key = KEY_NOTIF_SEQ + baseUrl
+        val client = api
+        try {
+            val saved = prefs.getLong(key, -1L)
+            if (saved < 0L) {
+                // 首次连这台服务器：只记当前水位，历史事件不补弹通知。
+                val init = client.notifications()
+                prefs.edit().putLong(key, init.lastSeq).apply()
+                return
+            }
+            val page = client.notifications(saved)
+            page.events.forEach { event ->
+                if (event.seq > saved) Notifications.post(getApplication(), event)
+            }
+            // 水位以服务端 lastSeq 为准，即使事件被截断也只会少弹、不会重复补发。
+            prefs.edit().putLong(key, maxOf(saved, page.lastSeq)).apply()
+        } catch (_: Exception) {
+            // 后端没起、断网或旧版本没有这个接口：静默忽略，下次轮询再试。
+        }
+    }
+
     /* ================= 连接设置 ================= */
 
     fun applyBaseUrl(raw: String) {
@@ -507,6 +549,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         initialLoading = true
         lastTaskRestored = true
         refreshAll(initial = true)
+        // 换服务器后立刻重新初始化水位，不用等下一轮 15 秒。
+        startNotificationPolling()
         notice = "已切换到 $normalized"
     }
 
@@ -537,5 +581,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_WORKSPACE = "workspace_id"
         private const val KEY_LAST_TASK = "last_task_id"
+
+        /** SharedPreferences 里每个服务器地址一份通知水位，key 后缀是 baseUrl。 */
+        private const val KEY_NOTIF_SEQ = "notif_last_seq_"
+        private const val NOTIFY_INTERVAL = 15_000L
     }
 }

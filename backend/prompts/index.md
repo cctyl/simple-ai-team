@@ -52,6 +52,7 @@
 | `context_existing_merge.md` | 说明书已存在：先读再增量合并，不推倒重写 | `BYTES` | 项目 `AGENTS.md` 已存在时填入 `pm_context.md` 的 `{{EXISTING_RULE}}` |
 | `context_existing_create.md` | 说明书不存在：直接创建 | 无 | 项目 `AGENTS.md` 不存在时填入 `{{EXISTING_RULE}}` |
 | `skill_brief.md` | 技能简介段：清单规则文字（按需读 `SKILL.md`，不用不读） | `SKILL_LIST` | `skills::brief_lines` 生成清单后渲染；空清单整段不注入。PM 填入 `pm_chat.md` 的 `{{SKILL_BRIEF}}`；开发在 `dev_implement.md` / `dev_fix.md` 渲染结果之后追加 |
+| `user_cap_reflect.md` | 打回上限后的「用户追问」：以用户口吻要求 PM 停下反思、重写方案、换新开发会话再试 | `REJECTS` | 框架在反思轮用 `chat_injected` 发进聊天（`chat.jsonl` 里带 `injected` 标记），**不是系统提示词**；不注入任何模板 |
 
 ## 约定
 

@@ -16,6 +16,8 @@
 - 轨迹：时间线分页、阶段分组、工具调用详情弹窗。
 - 完整聊天记录：菜单里的全量记录视图，含系统事件与报告快照，可复制。
 - 连接设置：可改服务地址、测试连通性；支持深色模式。
+- 任务通知：交付 / 出错 / 停止 / 反思重试到上限需要接管时发系统通知（Android 13+ 启动时申请通知权限）。
+  App 在后台/未运行时不实时推送，下次打开时把漏掉的事件补发出来。
 
 ## 构建 Debug
 
@@ -96,6 +98,7 @@ android/app/src/main/java/com/aiteam/mobile/
 ├── MainActivity.kt / AppRoot.kt    入口与根状态
 ├── AppViewModel.kt                 唯一状态持有者（列表、当前会话、轮询、动作）
 ├── TimeFmt.kt                      时间解析与展示
+├── Notifications.kt                任务终态系统通知（渠道、点击回到 App）
 ├── data/Api.kt                     /api 客户端与 DTO
 └── ui/
     ├── theme/Theme.kt              飞书风格色彩/字体令牌

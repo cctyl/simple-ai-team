@@ -161,6 +161,24 @@ data class ActivityPageDto(
     val events: List<ActivityEventDto> = emptyList(),
 )
 
+/** 任务终态事件：seq 全局递增，客户端靠它做增量水位（断网后补发漏掉的）。 */
+@Serializable
+data class NotificationEventDto(
+    val seq: Long = 0,
+    val at: String = "",
+    val taskId: String = "",
+    val title: String = "",
+    val kind: String = "done",
+    val text: String = "",
+    val statusLabel: String = "",
+)
+
+@Serializable
+data class NotificationsDto(
+    val lastSeq: Long = 0,
+    val events: List<NotificationEventDto> = emptyList(),
+)
+
 @Serializable
 data class ModelDto(
     val id: String = "",
@@ -340,6 +358,11 @@ class ApiClient(baseUrl: String) {
         }
         return decode(raw(query))
     }
+
+    suspend fun notifications(since: Long): NotificationsDto = decode(raw("/notifications?since=$since"))
+
+    /** 不带 since：后端只回当前 lastSeq，首次初始化用，不会把历史事件当新事件补发。 */
+    suspend fun notifications(): NotificationsDto = decode(raw("/notifications"))
 
     suspend fun createTask(workspaceId: String, title: String? = null): TaskDto =
         decode(raw("/tasks", "POST", json.encodeToString(TaskCreateDto.serializer(), TaskCreateDto(workspaceId, title))))

@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod git;
 mod models;
+mod notify;
 mod opener;
 mod orchestrator;
 mod procs;

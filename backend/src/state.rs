@@ -379,6 +379,10 @@ pub struct TaskState {
     /// 测试角色的独立会话 ID（与开发分开，避免测试提示词污染开发上下文）。
     #[serde(default)]
     pub test_session_id: Option<String>,
+    /// 测试会话的代数：一直续用会让上下文越滚越大（实测 1.5 小时 / 223k tokens 后
+    /// 模型输出退化成乱码），换新会话时递增，使 pi 生成全新的确定性会话 ID。
+    #[serde(default)]
+    pub test_session_seq: u32,
     /// 换 PM agent 后的一次性标记：下一轮聊天把全部文字消息（而不是最近 24 条）
     /// 塞进 HISTORY，让新 agent 接上完整来龙去脉；发完那一轮就清除。
     /// 旧 state.json 没有这个字段，默认 false。
@@ -401,9 +405,20 @@ pub struct TaskState {
     pub pm_model: Option<String>,
     #[serde(default)]
     pub dev_model: Option<String>,
+    /// 测试角色的会话级模型覆盖（空 = 跟随设置面板的「测试」一栏）。
+    #[serde(default)]
+    pub test_model: Option<String>,
     #[serde(default)]
     pub reject_count: u32,
     pub max_reject_count: u32,
+    /// 打回上限触发后，已经「停下来反思重排、换新开发会话再试」过几次。
+    /// 用满配置的上限后不再自动重试，直接停下等用户接管。旧 state.json 默认 0。
+    #[serde(default)]
+    pub cap_reflections: u32,
+    /// 有一条反思待执行：框架先把任务停到讨论态，再由后台任务接手
+    /// 「压缩 PM 会话 → 注入用户追问」。落盘是为了进程重启后也能补跑。
+    #[serde(default)]
+    pub cap_reflection_pending: bool,
     #[serde(default)]
     pub artifacts: Artifacts,
     #[serde(default)]
@@ -464,14 +479,18 @@ impl TaskState {
             dev_session_id: None,
             dev_session_seq: 0,
             test_session_id: None,
+            test_session_seq: 0,
             pm_full_replay: false,
             pm_cli: None,
             dev_cli: None,
             test_cli: None,
             pm_model: None,
             dev_model: None,
+            test_model: None,
             reject_count: 0,
             max_reject_count,
+            cap_reflections: 0,
+            cap_reflection_pending: false,
             artifacts: Artifacts::default(),
             history: Vec::new(),
             last_error: None,
@@ -861,6 +880,28 @@ impl TaskState {
         self.dev_step = None;
     }
 
+    /// 打回上限触发一次反思：记次数、置待执行标记、清零打回计数。
+    ///
+    /// 打回计数必须清零：反思后的新一轮要按配置重新拥有完整的打回额度，
+    /// 否则「重置之后还是三次」不成立。返回本次是第几次反思（从 1 开始）。
+    pub fn begin_cap_reflection(&mut self) -> u32 {
+        self.cap_reflections = self.cap_reflections.saturating_add(1);
+        self.cap_reflection_pending = true;
+        self.reject_count = 0;
+        self.updated_at = timestamp();
+        self.cap_reflections
+    }
+
+    /// 取走待执行的反思（同一时刻只允许一个后台任务接手）。
+    pub fn take_cap_reflection(&mut self) -> bool {
+        if !self.cap_reflection_pending {
+            return false;
+        }
+        self.cap_reflection_pending = false;
+        self.updated_at = timestamp();
+        true
+    }
+
     /// 当前清单步的展示信息：第几步、共几步、标题、验收。
     pub fn plan_step_brief(&self) -> Option<(u32, u32, String, String)> {
         let plan = self.plan.as_ref().filter(|plan| plan.is_active())?;
@@ -904,9 +945,32 @@ impl TaskState {
         self.updated_at = timestamp();
     }
 
-    /// 测试角色的确定性会话 ID：`{task_id}-test`，与 PM/开发都不同。
+    /// 测试角色的确定性会话 ID：`{task_id}-test`，换过会话后带代数后缀。
+    ///
+    /// pi 的 `--session-id` 有则续、无则建；只清空 `test_session_id` 会重新生成
+    /// 同一个 ID、续回那个已经被长上下文拖垮的会话，所以必须靠代数换一个新 ID。
     pub fn fallback_test_session_id(&self) -> String {
-        format!("{}-test", self.task_id)
+        if self.test_session_seq == 0 {
+            format!("{}-test", self.task_id)
+        } else {
+            format!("{}-test-{}", self.task_id, self.test_session_seq)
+        }
+    }
+
+    /// 换一个全新的测试会话：清空 ID 并递增代数（下一轮用新上下文，不续旧对话）。
+    pub fn start_new_test_session(&mut self) {
+        self.test_session_id = None;
+        self.test_session_seq = self.test_session_seq.saturating_add(1);
+        self.updated_at = timestamp();
+    }
+
+    /// 给测试角色换 CLI：CLI 的会话记录各自存放，换过去必须从新会话开始。
+    pub fn reset_test_session(&mut self, cli: CliKind) {
+        self.test_cli = Some(cli);
+        self.test_session_id = None;
+        self.test_session_seq = self.test_session_seq.saturating_add(1);
+        self.test_model = None;
+        self.updated_at = timestamp();
     }
 
     /// PM 会话是否已真实建立。
@@ -1091,6 +1155,40 @@ pub fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_session_rotation_changes_the_deterministic_id() {
+        let mut state = TaskState::new("task-test", "测试会话", 3);
+        assert_eq!(state.fallback_test_session_id(), "task-test-test");
+        state.set_test_session(Some("old".to_string()));
+        state.start_new_test_session();
+        assert!(state.test_session_id.is_none());
+        assert_eq!(state.fallback_test_session_id(), "task-test-test-1");
+        // 换 CLI 也要换新会话：旧 CLI 的会话 ID 在新 CLI 里根本不存在。
+        state.set_test_session(Some("old-again".to_string()));
+        state.reset_test_session(CliKind::Codebuddy);
+        assert_eq!(state.test_cli, Some(CliKind::Codebuddy));
+        assert!(state.test_session_id.is_none());
+        assert_eq!(state.fallback_test_session_id(), "task-test-test-2");
+        assert!(
+            state.test_model.is_none(),
+            "换 CLI 不能沿用旧 CLI 的模型覆盖"
+        );
+    }
+
+    #[test]
+    fn cap_reflection_resets_budget_and_can_only_be_taken_once() {
+        let mut state = TaskState::new("task-cap", "反思", 3);
+        state.reject_count = 3;
+        assert_eq!(state.begin_cap_reflection(), 1);
+        assert_eq!(state.reject_count, 0, "反思后要重新拥有完整的打回额度");
+        assert!(state.cap_reflection_pending);
+        assert!(state.take_cap_reflection());
+        assert!(!state.take_cap_reflection(), "同一轮反思只能被接手一次");
+        assert!(!state.cap_reflection_pending);
+        assert_eq!(state.begin_cap_reflection(), 2);
+        assert_eq!(state.cap_reflections, 2);
+    }
 
     #[test]
     fn title_from_first_message_flattens_and_truncates() {

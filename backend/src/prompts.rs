@@ -60,6 +60,11 @@ pub const SKILL_BRIEF: &str = include_str!("../prompts/skill_brief.md");
 /// 空清单时的技能段：明确告诉 agent「本项目没启用技能」，
 /// 否则被问「你有什么技能」时它会拿自己的内置能力瞎答。
 pub const SKILL_NONE: &str = include_str!("../prompts/skill_brief_none.md");
+/// 打回到上限后，框架「以用户口吻」发进聊天的那句追问。
+///
+/// 它不是系统提示词：PM 看到的就是一条普通用户消息（`chat_injected` 只多写
+/// 一个 `injected` 标记，不进需求归档），所以措辞必须是用户会说的话。
+pub const USER_CAP_REFLECT: &str = include_str!("../prompts/user_cap_reflect.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
@@ -434,6 +439,7 @@ mod tests {
             ("STEP_EVIDENCE", "report/REVIEW-1.md"),
             ("DONE", "1"),
             ("TOTAL", "3"),
+            ("REJECTS", "3"),
         ];
         for template in [
             PM_CHAT,
@@ -476,6 +482,7 @@ mod tests {
             CONTEXT_EXISTING_CREATE,
             SKILL_BRIEF,
             SKILL_NONE,
+            USER_CAP_REFLECT,
         ] {
             let rendered = render(template, &vars);
             assert!(

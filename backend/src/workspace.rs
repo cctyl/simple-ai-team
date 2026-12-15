@@ -1817,9 +1817,11 @@ impl TaskWorkspace {
         let mut items: Vec<TestCaseItem> = Vec::new();
         let mut block = String::new();
         for line in text.lines() {
+            // 用例条目允许三种写法：`- TC-1：…`、`### TC-1：…`、`**TC-1**：…`。
+            // 实测 PM 很爱写成三级标题，只认 bullet 会让一份正常的用例被判「没有任何用例」。
             let trimmed = line
                 .trim()
-                .trim_start_matches(['-', '*', '|', ' ', '\t'])
+                .trim_start_matches(['-', '*', '|', '#', ' ', '\t'])
                 .trim();
             let upper = trimmed.to_ascii_uppercase();
             if upper.starts_with("TC-") {
@@ -1879,7 +1881,7 @@ impl TaskWorkspace {
         if cases.is_empty() {
             report
                 .problems
-                .push("没有任何 `- TC-n：…` 用例".to_string());
+                .push("没有任何 TC-n 用例（`- TC-1：` 或 `### TC-1：` 均可）".to_string());
         }
 
         let mut seen: Vec<String> = Vec::new();
@@ -3535,6 +3537,33 @@ mod tests {
         let report = ws.validate_tests();
         assert!(!report.ok);
         assert!(report.problems.iter().any(|p| p.contains("对应")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归：PM 常把用例写成 Markdown 三级标题（`### TC-1：…`）。
+    /// 只认 `- TC-n：` 会把一份格式正常的用例判成「没有任何用例」，测试阶段直接停。
+    #[test]
+    fn test_cases_accept_markdown_headings() {
+        let base =
+            std::env::temp_dir().join(format!("ai-team-tests-heading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace {
+            task_id: "task-1".to_string(),
+            root: base.join(META_DIR).join("task-1"),
+            work_dir: Some(base.clone()),
+            workspace_id: None,
+        };
+        std::fs::create_dir_all(ws.docs_dir()).unwrap();
+        std::fs::write(
+            ws.tests_path(),
+            "# 用例\n\n### TC-1：添加任务\n- 对应：任务书验收 1\n- 步骤：输入并点添加\n- 预期：列表出现\n\n### TC-2：删除任务\n- 对应：任务书验收 2\n- 预期：列表为空\n",
+        )
+        .unwrap();
+        let report = ws.validate_tests();
+        assert!(report.ok, "{:?}", report.problems);
+        assert_eq!(report.tc_count, 2);
+        assert_eq!(ws.parse_test_cases()[1].id, "TC-2");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

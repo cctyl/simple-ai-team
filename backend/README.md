@@ -185,6 +185,17 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
   在后台一直持着任务锁，抢它必然失败）；
 - `target=dev`：要求整条任务空闲，并独占任务锁 + 聊天锁——压开发上下文会打断正在跑的开发。
 
+### 只重跑测试（检查已 PASS）
+
+`POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS、
+只有测试阶段崩了或没写出 `TEST-<n>.md` 时用，不重做开发与检查。校验最近一份 `REVIEW-<n>.md`
+必须是 `CHECK: PASS` 且 `docs/TESTS.md` 存在；受理即 202。测试 PASS 后由框架标完成清单步并交付，
+FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**（测试的输入只有用例、任务书和项目，
+不需要跨轮记忆），旧测试会话上下文坏掉时不会再把坏上下文拖进来。
+
+测试角色也支持**会话级** CLI 与模型：`PUT /api/tasks/{id}/agents` 的 `test` 字段与 pm/dev 同构，
+写入 `state.json` 的 `testCli`/`testModel`；换测试 CLI 会立即换新测试会话，改模型从下一次测试生效。
+
 ## 6. 目录
 
 ```
@@ -220,7 +231,7 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ## 7. 配置
 
 - `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`extraArgs`，
-  `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`、
+  `maxRejectCount`（默认 3）、`maxCapReflections`（默认 2）、`artifactRetry`（默认 2）、`settingsDb`、
   `compactTokens`（默认 150000）、`compactLogBytes`（默认 4 MiB）。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
 
@@ -237,6 +248,22 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 
 codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + **空 result**，
 判定必须按「有分界即成功」，用 `compact_metadata.pre_tokens` 展示；拿最终文本当判据会误报失败。
+
+### 打回上限后的反思重试
+
+普通模式下打满 `maxRejectCount`（默认 3，即第 3 次打回后不再发起第 4 轮）时，只要
+`capReflections` 还没到 `maxCapReflections`（默认 2），框架会：停回讨论态、清零打回计数、
+换一个全新开发会话，然后压缩一次 PM 会话，再以**用户口吻**发一条追问
+（`prompts/user_cap_reflect.md`，`chat.jsonl` 里 `role=user` + `injected:true`），
+要求 PM 复盘方向、重写方案、重新派单。两次反思后用满仍打回，则停下并提示用户接管。
+反思标记落在 `state.json` 的 `capReflectionPending`，进程重启会补跑。
+
+### 任务通知
+
+`GET /api/notifications?since=<seq>` 返回任务终态通知（`done` / `stopped` / `error` /
+`takeover`），字段 `seq`、`at`、`taskId`、`title`、`kind`、`text`、`statusLabel`，
+按 `seq` 升序；不带 `since` 只返回 `lastSeq`（客户端初始化水位，不回放历史）。
+事件存在 `<配置目录>/data/notifications.jsonl`，保留最近 500 条，供手机端离线补发。
 
 
 **agent 执行没有任何超时。** 一轮 PM 聊天、一轮开发跑多久都由它自己决定，框架不按

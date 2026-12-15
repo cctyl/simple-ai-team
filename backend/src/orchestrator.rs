@@ -349,12 +349,75 @@ impl Runner {
     ///
     /// `reason` 会同时写进台账（last_error）与聊天事件，必须写明
     /// 「谁停的、停了什么」，例如「用户停止了开发」「PM 通过控制接口停止了开发」。
+    ///
+    /// 默认按「出错」记一条手机通知；正常的主动停止走 [`Self::manual_stop`]，
+    /// 反思重试的中间态用 [`Self::stop_without_notify`] 避免误报。
     fn stop(&mut self, reason: impl Into<String>) -> Result<()> {
+        self.finish_stop(reason, Some("error"))
+    }
+
+    /// 停下但不发手机通知：用于「马上还会自动接着跑」的中间态。
+    fn stop_without_notify(&mut self, reason: impl Into<String>) -> Result<()> {
+        self.finish_stop(reason, None)
+    }
+
+    /// 停下并按指定类别发通知（`stopped` / `takeover` 等）。
+    fn stop_with_kind(&mut self, reason: impl Into<String>, kind: &'static str) -> Result<()> {
+        self.finish_stop(reason, Some(kind))
+    }
+
+    fn finish_stop(&mut self, reason: impl Into<String>, kind: Option<&'static str>) -> Result<()> {
         let reason = reason.into();
+        // 通知里的状态标签要写「停在哪一阶段」：stop_to_chat 之后一律是讨论中，
+        // 写出去会让手机端以为任务从没开始跑过。
+        let stage = self.state.status.label().to_string();
         self.reporter.error(&reason);
         self.state.stop_to_chat(reason.clone());
         self.save()?;
+        if let Some(kind) = kind {
+            self.notify(kind, &reason, &stage);
+        }
         Ok(())
+    }
+
+    /// 写一条手机端通知（交付 / 停止 / 出错 / 需要接管）。
+    ///
+    /// 失败只打日志：通知是旁路能力，不能因为它写不进去就影响任务本身的收尾。
+    fn notify(&self, kind: &str, text: &str, status_label: &str) {
+        if let Err(err) = crate::notify::emit(
+            &self.cfg.base_dir,
+            &self.state.task_id,
+            &self.state.title,
+            kind,
+            text,
+            status_label,
+        ) {
+            eprintln!("[通知] 写入失败：{err:#}");
+        }
+    }
+
+    /// 打回打到上限：还有反思额度就停下来让 PM 重排，否则收摊等人接管。
+    ///
+    /// 反思不是「再打回一次」，而是换框架：停下来、压缩 PM 会话、以用户口吻
+    /// 追问方向、重写执行清单，再换一个干净的开发会话重试。反思本身由后台任务
+    /// 接着跑（要等这条 Runner 收尾、任务锁释放），这里只负责落标记与停。
+    fn cap_reached(&mut self) -> Result<()> {
+        let max = self.state.max_reject_count;
+        let allowed = self.cfg.config.max_cap_reflections;
+        if self.state.cap_reflections < allowed {
+            let used = self.state.begin_cap_reflection();
+            // 旧开发会话已经把错误方向记住了，反思后的重试必须从新会话开始。
+            self.state.start_new_dev_session();
+            self.save()?;
+            self.stop_without_notify(format!(
+                "打回次数已达上限（{max} 次）：已让 PM 停下来反思并重排方案（第 {used}/{allowed} 次），随后换新开发会话再试"
+            ))?;
+            return Ok(());
+        }
+        let text = format!(
+            "打回次数已达上限（{max} 次），且 {allowed} 次「反思重排 + 换新会话」重试都没能解决，已停止：请检查最新检查报告后给 PM 明确指示"
+        );
+        self.stop_with_kind(text, "takeover")
     }
 
     /// 手动停止的收尾：写台账（last_error）+ 调度日志 + 对话事件，且按
@@ -381,10 +444,12 @@ impl Runner {
             format!("{who}{sep}{target}：{detail}")
         };
         // 停止是中性动作，不是失败：用 info 而非 error，避免「[错误]」误标。
+        let stage = self.state.status.label().to_string();
         self.reporter.info(&text);
         self.state.stop_to_chat(text.clone());
         self.save()?;
         self.append_event(&text);
+        self.notify("stopped", &text, &stage);
         Ok(())
     }
 
@@ -394,7 +459,7 @@ impl Runner {
         let (bound, model) = match role {
             Role::Pm => (self.state.pm_cli, self.state.pm_model.as_ref()),
             Role::Dev => (self.state.dev_cli, self.state.dev_model.as_ref()),
-            Role::Test => (self.state.test_cli, None),
+            Role::Test => (self.state.test_cli, self.state.test_model.as_ref()),
         };
         session_agent_cfg(&self.cfg, bound, model, role)
     }
@@ -658,12 +723,23 @@ impl Runner {
     /// `images` 是已落盘的图片相对路径（`input/images/...`），随消息一起存档；
     /// PM 拿到的不是图片字节而是路径清单，由它自己的 `read` 工具去读。
     pub async fn chat(&mut self, message: &str, images: &[String]) -> Result<String> {
-        self.chat_inner(message, images, false, true, false).await
+        self.chat_inner(message, images, false, true, false, false)
+            .await
+    }
+
+    /// 框架代用户发的一轮追问（打回上限后的「停下来反思」）。
+    ///
+    /// 对 PM 与界面都按用户消息处理，只有 `chat.jsonl` 里多一个 `injected`
+    /// 标记：它不算需求补充，不能进 `input/REQUIREMENT.md`。
+    pub async fn chat_injected(&mut self, message: &str) -> Result<String> {
+        self.chat_inner(message, &[], false, true, false, true)
+            .await
     }
 
     /// 执行中的只读聊天：不修改任务状态，也不写工作区文件。
     pub async fn chat_readonly(&mut self, message: &str, images: &[String]) -> Result<String> {
-        self.chat_inner(message, images, true, true, false).await
+        self.chat_inner(message, images, true, true, false, false)
+            .await
     }
 
     /// 重试最后一条没有拿到 PM 回复的用户消息，不重复写入用户原话。
@@ -678,7 +754,7 @@ impl Runner {
             bail!("没有待重试的用户消息");
         };
         // 图片路径从聊天记录里带回来：重试要重放同一轮（含图），不能丢附件。
-        self.chat_inner(&pending.text, &pending.images, false, false, true)
+        self.chat_inner(&pending.text, &pending.images, false, false, true, false)
             .await
     }
 
@@ -689,6 +765,7 @@ impl Runner {
         readonly: bool,
         append_user: bool,
         retried: bool,
+        injected: bool,
     ) -> Result<String> {
         let message = message.trim();
         // 只发图不打字是合法的一条消息；文字和图片都空才算空。
@@ -709,10 +786,9 @@ impl Runner {
 
         let path = self.ws.chat_path();
         if append_user {
-            chat::append(
-                &path,
-                &ChatMessage::with_images("user", message, images.to_vec()),
-            )?;
+            let mut stored = ChatMessage::with_images("user", message, images.to_vec());
+            stored.injected = injected;
+            chat::append(&path, &stored)?;
             // 用户消息也要广播：前端发完消息会立刻读一次，但那次可能赶在落盘之前。
             self.reporter.chat_changed();
             if self.state.title.trim() == crate::state::DEFAULT_TITLE {
@@ -1772,11 +1848,18 @@ impl Runner {
         }
         let tests = self.ws.validate_tests();
         if !tests.ok {
-            self.stop(format!(
-                "测试用例不合格，不能交给测试执行：{}",
+            // 所有检查都过了才发现用例不合格：这时停掉等于把已经做完的工作全部作废。
+            // 用例是 PM 的文档质量问题，按「没有可执行用例」处理：跳过独立测试直接
+            // 交付，同时在聊天与时间线里留明确警告，别让人以为这次有独立测试兜底。
+            let text = format!(
+                "测试用例不合格（{}），本次跳过独立测试直接交付：检查阶段已按 AC 逐条核对，但缺少可执行的 TC 兜底",
                 tests.describe()
-            ))?;
-            return Ok(TestOutcome::Stopped);
+            );
+            self.reporter.warn(&text);
+            self.append_event(&text);
+            self.state.artifacts.tests_doc = None;
+            self.save()?;
+            return Ok(TestOutcome::Passed);
         }
 
         let round = self.ws.next_test_round();
@@ -1870,6 +1953,33 @@ impl Runner {
             }
         }
 
+        // 补发一次指令仍然没有结论：旧测试会话很可能已经被长上下文拖垮（实测
+        // 1.5 小时 / 223k tokens 后输出退化成乱码），换一个全新会话把整轮重跑一次。
+        // 这次仍然失败才停——不因为一次上下文耗尽就把整条任务作废。
+        if verdict.is_none() {
+            self.reporter.warn(
+                "补写测试报告后仍没有结论，换一个全新的测试会话重跑这一轮（旧会话的上下文已不可信）",
+            );
+            self.state.start_new_test_session();
+            self.save()?;
+            match self
+                .run_test(&format!("test-{round}-fresh"), rendered.clone())
+                .await
+            {
+                Ok(re) => {
+                    if let Some(err) = &re.error {
+                        self.reporter.warn(err);
+                    }
+                    verdict = protocol::verdict_from_file(&test_path);
+                }
+                Err(err) => {
+                    self.state.end_job();
+                    self.stop(format!("换新测试会话后重跑失败，可点重试：{err:#}"))?;
+                    return Ok(TestOutcome::Stopped);
+                }
+            }
+        }
+
         if !test_path.is_file() {
             self.state.end_job();
             self.stop(format!(
@@ -1911,6 +2021,51 @@ impl Runner {
         } else {
             TestOutcome::Failed
         })
+    }
+
+    /// 只重跑独立测试阶段：不重做开发，也不重做检查。
+    ///
+    /// 给「检查已经 PASS、测试却崩了 / 没写出报告」这种收尾用：按正常流程得把
+    /// 整步重派一遍（开发复验 + 检查），纯粹浪费。前提由调用方保证：任务空闲、
+    /// 最近一份检查报告是 PASS；这里再校验一次，避免误用。
+    pub async fn retest(&mut self) -> Result<()> {
+        let round = self.ws.next_review_round().saturating_sub(1);
+        let Some(verdict) = protocol::verdict_from_file(&self.ws.review_path(round)) else {
+            bail!("最近一次检查没有 CHECK 结论，不能只重跑测试");
+        };
+        if verdict != CheckVerdict::Pass {
+            bail!("最近一次检查是 FAIL，不能只重跑测试：请先让 PM 重新规划");
+        }
+        // 手动重测一律从新的测试会话开始：走到这一步通常是因为上一轮测试崩了/
+        // 没写出报告，旧上下文已经不可信；测试的输入本来就是用例 + 任务书 + 项目，
+        // 不需要任何跨轮记忆。
+        self.state.start_new_test_session();
+        self.save()?;
+        match self.testing_round().await? {
+            TestOutcome::Stopped => Ok(()),
+            // 只重跑测试时没有「规划下一轮」的上下文，交回讨论态让 PM 决定怎么改。
+            TestOutcome::Failed => self.stop("测试未通过：请让 PM 规划下一轮（改代码或改用例）"),
+            TestOutcome::Passed => {
+                if self.state.plan_active() {
+                    self.finish_current_step(round)?;
+                    if self.state.plan_active() {
+                        return Ok(());
+                    }
+                }
+                self.set_status(StageStatus::Delivered, "重跑测试通过，自动交付")?;
+                if let Err(err) = self.deliver() {
+                    self.reporter
+                        .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+                }
+                if self.state.goal_active() {
+                    self.reporter.info("目标模式：交付完成，接着核对目标");
+                } else if let Err(err) = self.report_delivery().await {
+                    self.reporter
+                        .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// 当前步是不是清单里最后一个未完成的步骤。没有清单时返回 true。
@@ -2036,11 +2191,7 @@ impl Runner {
                 self.state.reject_count,
                 self.state.max_reject_count,
             ) {
-                self.stop(format!(
-                    "打回次数已达上限（{} 次），需要人工介入：请检查最新检查报告后给 PM 明确指示",
-                    self.state.max_reject_count
-                ))?;
-                return Ok(());
+                return self.cap_reached();
             }
 
             // 先让 PM 想清楚下一轮怎么走；它说打回才启动开发，说结束就停。
@@ -2807,6 +2958,15 @@ impl Runner {
             "交付完成：检查通过，共打回 {} 次。交付摘要见 `{}`。",
             self.state.reject_count, delivery_rel
         ));
+        // 交付是三个终态里最值得推手机的一条：用户离开电脑时也能知道做完了。
+        self.notify(
+            "done",
+            &format!(
+                "「{}」已完成并交付，交付摘要见 {delivery_rel}",
+                self.state.title
+            ),
+            &self.state.status.label(),
+        );
         Ok(())
     }
 
@@ -2901,8 +3061,11 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
 ///
 /// 目标模式不设上限：目标就是「一直做到达成为止」，要不要停由 PM 判断，
 /// 用户随时可以手动停止；普通模式保留上限，避免无人值守时反复打回空转。
+///
+/// 用 `>=`：打满 `max` 次就停，不再发起第 `max + 1` 次派单。用户要的是
+/// 「第 3 次打回之后、准备第 4 次之前停」。
 fn reject_limit_reached(goal_active: bool, reject_count: u32, max: u32) -> bool {
-    !goal_active && reject_count > max
+    !goal_active && reject_count >= max
 }
 
 /// 三份文档在会话目录里的相对路径，供 `ChatMessage.files` 使用。
@@ -3090,10 +3253,13 @@ mod tests {
     }
 
     /// 打回上限只约束普通模式：目标模式要做到达成为止，次数不设红线。
+    ///
+    /// `>=` 语义：打满上限就停，不再发起第 `max + 1` 次派单。
     #[test]
     fn reject_limit_only_applies_outside_goal_mode() {
+        assert!(reject_limit_reached(false, 5, 5));
         assert!(reject_limit_reached(false, 6, 5));
-        assert!(!reject_limit_reached(false, 5, 5));
+        assert!(!reject_limit_reached(false, 4, 5));
         assert!(!reject_limit_reached(true, 99, 5));
     }
 

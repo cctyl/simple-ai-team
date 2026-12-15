@@ -700,6 +700,8 @@ struct TaskDto {
     test_session_id: Option<String>,
     /// 测试角色绑定的 CLI 类型；没有单独配置时跟随开发。
     test_cli: String,
+    /// 测试角色的会话级模型（空串 = 跟随设置面板「测试」一栏）。
+    test_model: String,
     /// 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。
     compacting_pm: bool,
     compacting_dev: bool,
@@ -843,6 +845,7 @@ fn task_dto(
             })
             .as_str()
             .to_string(),
+        test_model: state.test_model.clone().unwrap_or_default(),
         compacting_pm: compacting.pm,
         compacting_dev: compacting.dev,
         goal: state.goal.clone(),
@@ -1881,6 +1884,9 @@ struct AgentsUpdate {
     pm: Option<AgentPatch>,
     #[serde(default)]
     dev: Option<AgentPatch>,
+    /// 独立测试角色：和 PM/开发一样支持会话级换 CLI 与模型。
+    #[serde(default)]
+    test: Option<AgentPatch>,
 }
 
 fn normalize_model(model: &str) -> Result<String, ApiError> {
@@ -1931,6 +1937,8 @@ async fn update_task_agents(
     let mut pm_model: Option<String> = None;
     let mut dev_cli: Option<CliKind> = None;
     let mut dev_model: Option<String> = None;
+    let mut test_cli: Option<CliKind> = None;
+    let mut test_model: Option<String> = None;
 
     if let Some(patch) = &req.pm {
         let current = state
@@ -1983,7 +1991,35 @@ async fn update_task_agents(
         }
     }
 
-    if pm_cli.is_none() && pm_model.is_none() && dev_cli.is_none() && dev_model.is_none() {
+    if let Some(patch) = &req.test {
+        let current = state
+            .test_cli
+            .unwrap_or_else(|| cfg.config.test.cli_kind(CliKind::Codebuddy));
+        if state.test_cli.is_none() {
+            test_cli = Some(current);
+        }
+        if let Some(cli) = requested_cli(patch)? {
+            if cli != current {
+                if any_running {
+                    return Err(ApiError::conflict(
+                        "任务正在执行，等这一轮结束再换测试 agent；模型可以随时改",
+                    ));
+                }
+                test_cli = Some(cli);
+            }
+        }
+        if let Some(model) = patch.model.as_deref() {
+            test_model = Some(normalize_model(model)?);
+        }
+    }
+
+    if pm_cli.is_none()
+        && pm_model.is_none()
+        && dev_cli.is_none()
+        && dev_model.is_none()
+        && test_cli.is_none()
+        && test_model.is_none()
+    {
         // 没有任何改动：原样返回，不碰磁盘（也不用刷新 updated_at）。
         return Ok(Json(task_dto(
             &state,
@@ -2011,6 +2047,14 @@ async fn update_task_agents(
         }
         if let Some(model) = &dev_model {
             disk.dev_model = Some(model.clone());
+        }
+        if let Some(cli) = test_cli {
+            if disk.test_cli != Some(cli) {
+                disk.reset_test_session(cli);
+            }
+        }
+        if let Some(model) = &test_model {
+            disk.test_model = Some(model.clone());
         }
     })
     .map_err(ApiError::internal)?;
@@ -2463,7 +2507,7 @@ fn spawn_advance_check(app: &Arc<AppState>, id: &str) {
                     let reason = format!("目标核对失败：{err:#}");
                     end_goal(&app_bg, &task_id, &reason, &format!("目标已结束：{reason}"));
                 } else {
-                    append_plan_event(&app_bg, &task_id, &format!("执行清单核对失败：{err:#}"));
+                    append_system_event(&app_bg, &task_id, &format!("执行清单核对失败：{err:#}"));
                 }
             }
         }
@@ -2482,7 +2526,7 @@ fn reject_goal_with_open_plan(app: &Arc<AppState>, id: &str) -> bool {
         return false;
     };
     let (done, total) = plan.progress();
-    append_plan_event(
+    append_system_event(
         app,
         id,
         &format!(
@@ -2574,8 +2618,10 @@ fn maybe_advance(app: &Arc<AppState>, id: &str) {
     spawn_advance_check(app, id);
 }
 
-/// 写一条「执行清单」事件：时间线 + 聊天事件 + 通知前端刷新。
-fn append_plan_event(app: &Arc<AppState>, id: &str, text: &str) {
+/// 写一条系统事件：时间线 + 聊天事件 + 通知前端刷新。
+///
+/// 执行清单追问、反思重试这类「框架代 PM 说的一句话」都用它留痕。
+fn append_system_event(app: &Arc<AppState>, id: &str, text: &str) {
     let Ok(ws) = open_ws(app, id) else {
         return;
     };
@@ -2965,6 +3011,188 @@ async fn compact_task(
     });
 
     Ok(StatusCode::ACCEPTED)
+}
+
+// ---------------- 通知与打回上限后的「反思重试」 ----------------
+
+/// `GET /api/notifications?since=<seq>`：手机端拉取任务终态通知。
+///
+/// 不带 `since` 只回当前最大序号（客户端首次初始化水位，避免补弹历史）。
+async fn list_notifications(
+    State(app): State<Arc<AppState>>,
+    Query(query): Query<NotifyQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let base = app.cfg().base_dir;
+    let (last, events) = crate::notify::since(&base, query.since)
+        .map_err(|err| ApiError::internal(format!("读取通知失败：{err:#}")))?;
+    Ok(Json(json!({ "lastSeq": last, "events": events })))
+}
+
+#[derive(Debug, Deserialize)]
+struct NotifyQuery {
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+/// 反思前把 PM 会话压一次：和手动压缩走同一条 CLI 路径、同样的互斥。
+///
+/// 打回几次之后 PM 的上下文已经掺进大量失败细节，先压成摘要，再把「用户」
+/// 的追问递进去，反思才不会被上一轮的错误思路绑住。失败不阻断反思。
+async fn compact_pm_for_reflection(app: &Arc<AppState>, id: &str) -> Result<String> {
+    let ws = open_ws(app, id).map_err(|err| anyhow::anyhow!("打开会话失败：{}", err.message))?;
+    let state = load_state(&ws).map_err(|err| anyhow::anyhow!("读取状态失败：{}", err.message))?;
+    if !pm_has_conversation(&ws) {
+        anyhow::bail!("PM 会话还没开始");
+    }
+    let cfg = app.cfg();
+    let agent_cfg =
+        orchestrator::session_agent_cfg(&cfg, state.pm_cli, state.pm_model.as_ref(), Role::Pm);
+    let cli = agent_cfg.cli_kind(Role::Pm.default_cli());
+
+    // 压缩要独占 PM 串行锁与聊天锁：两个进程同时写同一个会话文件会损坏数据。
+    let gate = app.pm_gate(id);
+    let mut guards = None;
+    for _ in 0..20 {
+        if let (Some(pm), Some(chat)) = (
+            gate.clone().try_lock_owned().ok(),
+            app.chat_locks.try_acquire(id),
+        ) {
+            guards = Some((pm, chat));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let Some((_pm, _chat)) = guards else {
+        anyhow::bail!("PM 正忙，跳过压缩");
+    };
+
+    let reporter = Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone())?;
+    app.set_compacting(id, false, true);
+    let result = compact::run(
+        cli,
+        AgentKind::Pm,
+        &agent_cfg,
+        &ws.root,
+        &state.pm_session_id,
+        None,
+        Duration::from_secs(600),
+        &ws.logs_dir(),
+        &reporter,
+        "compact-pm-reflect",
+    )
+    .await;
+    app.set_compacting(id, false, false);
+    Ok(result?.detail)
+}
+
+/// 打回打到上限后，框架主动接手的一轮反思。
+///
+/// 触发点在开发整链跑完之后（`spawn_dev_now`）：此时任务已停回讨论态、开发
+/// 会话已换新。这里依次做三件事：压缩 PM 上下文 → 以用户口吻追问 →
+/// 让 PM 在新一轮里重写方案并重新派单。
+fn spawn_cap_reflection(app: &Arc<AppState>, id: &str) {
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        // 只认磁盘上的待执行标记：进程重启补跑、重复触发都靠它去重。
+        let Ok(before) = load_state(&ws) else {
+            return;
+        };
+        if !before.cap_reflection_pending {
+            return;
+        }
+        let _ = TaskState::patch_try(&ws.state_path(), |state| {
+            state.take_cap_reflection();
+            Ok(())
+        });
+        let Ok(state) = load_state(&ws) else {
+            return;
+        };
+        // 模板里写的是「试了 N 次」：N 取配置的打回上限（清零前的真实轮数）。
+        let rejects = state.max_reject_count.to_string();
+
+        // 1) 先压缩 PM：把失败细节压成摘要，再给一个新的起点。
+        let text = match compact_pm_for_reflection(&app_bg, &task_id).await {
+            Ok(detail) => format!("反思前已压缩 PM 上下文：{detail}"),
+            Err(err) => format!("反思前压缩 PM 上下文失败（继续反思）：{err:#}"),
+        };
+        append_system_event(&app_bg, &task_id, &text);
+
+        // 2) 等聊天锁：用户可能正在说话，反思追问插在中间没有意义。
+        let mut guard = None;
+        for _ in 0..120 {
+            if let Some(locked) = app_bg.chat_locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(_chat_guard) = guard else {
+            append_system_event(
+                &app_bg,
+                &task_id,
+                "反思追问没能开始：等聊天锁超时（用户一直在说话），下一轮再触发",
+            );
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let cfg = app_bg.cfg();
+        let bus = app_bg.bus.clone();
+        let control_url = app_bg.control_url.clone();
+        let pm_gate = app_bg.pm_gate(&task_id);
+        let chat_rx = app_bg.register_chat(&task_id);
+        let prompt =
+            crate::prompts::render(crate::prompts::USER_CAP_REFLECT, &[("REJECTS", &rejects)]);
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(chat_rx);
+                runner.set_pm_gate(pm_gate);
+                runner.set_chat_mode(true);
+                runner.chat_injected(&prompt).await
+            }
+            Err(err) => Err(err),
+        };
+        app_bg.clear_chat(&task_id);
+        match result {
+            Ok(_) => {
+                app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string());
+                // 反思这一轮只清掉「打回上限」留下的错误横幅：否则清单追问会被
+                // `maybe_advance` 的 last_error 挡掉，PM 说完方案却没人催它派单。
+                clear_cap_error(&app_bg, &task_id);
+                maybe_advance(&app_bg, &task_id);
+            }
+            Err(err) => {
+                app_bg.publish_chat_event(&task_id, format!("PM 反思回复失败：{err:#}"));
+                append_system_event(&app_bg, &task_id, &format!("反思追问失败：{err:#}"));
+            }
+        }
+    });
+}
+
+/// 反思追问成功后清掉「打回上限」的错误横幅。
+///
+/// 只认这一种文案：用户手动停止、开发出错留下的 `last_error` 保持原样——那些
+/// 横幅描述的是真实故障，不该因为 PM 说了一句话就被抹掉。
+fn clear_cap_error(app: &Arc<AppState>, id: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let _ = TaskState::patch_try(&ws.state_path(), |state| {
+        let is_cap = state
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.starts_with("打回次数已达上限"));
+        if is_cap && state.status == StageStatus::Chatting {
+            state.last_error = None;
+        }
+        Ok(())
+    });
+    app.publish_sync_event(id);
 }
 
 async fn task_events(
@@ -3649,6 +3877,15 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
         if app_bg.take_replacing_dev(&task_id, job_seq) {
             return;
         }
+        // 反思优先于清单追问：打回到上限后要先把 PM 压一遍、以用户口吻重问方向，
+        // 而不是立刻催「下一步派谁」。
+        if let Ok(ws_now) = open_ws(&app_bg, &task_id)
+            && let Ok(state_now) = load_state(&ws_now)
+            && state_now.cap_reflection_pending
+        {
+            spawn_cap_reflection(&app_bg, &task_id);
+            return;
+        }
         maybe_advance(&app_bg, &task_id);
     });
 }
@@ -3951,6 +4188,87 @@ async fn control_steps_current(
         })),
         "prevEvidence": prev_evidence,
     })))
+}
+
+/// `POST /control/retest`：只重跑独立测试阶段（检查已 PASS 的任务）。
+///
+/// 场景：检查通过、测试却崩了或没写出报告。正常流程要整步重派（开发复验 +
+/// 检查）才能再进测试，这里给 PM 一个只补测试的入口，配合「测试会话换新」
+/// 一起用：旧会话的上下文不可信时，重跑会从新会话开始。
+async fn control_retest(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let state = load_state(&ws)?;
+    if state.status.is_busy() || app.chat_running(&id) {
+        return Err(ApiError::conflict("任务正在执行，等这一轮结束再重跑测试"));
+    }
+    let round = ws.next_review_round().saturating_sub(1);
+    match crate::protocol::verdict_from_file(&ws.review_path(round)) {
+        Some(crate::protocol::CheckVerdict::Pass) => {}
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "最近一次检查没通过，不能只重跑测试：请先让 PM 规划下一轮",
+            ));
+        }
+        None => {
+            return Err(ApiError::bad_request(
+                "最近一次检查没有 CHECK 结论，不能只重跑测试",
+            ));
+        }
+    }
+    if !ws.tests_path().is_file() {
+        return Err(ApiError::bad_request(
+            "会话里没有 docs/TESTS.md，重跑测试没有输入",
+        ));
+    }
+    spawn_retest(&app, &id);
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+}
+
+/// 只重跑测试的后台任务：拿任务锁 + 注册可停止的 job，跑完再收尾。
+fn spawn_retest(app: &Arc<AppState>, id: &str) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            append_system_event(&app_bg, &task_id, "重跑测试没能开始：任务锁被占用");
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "test");
+        match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                if let Err(err) = runner.retest().await {
+                    eprintln!("[调度] 重跑测试失败：{err:#}");
+                    append_system_event(&app_bg, &task_id, &format!("重跑测试失败：{err:#}"));
+                }
+            }
+            Err(err) => eprintln!("[调度] 重跑测试打开任务失败：{err:#}"),
+        }
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        maybe_advance(&app_bg, &task_id);
+    });
 }
 
 /// `POST /tasks/{id}/plan/stop`：用户手动结束执行清单（用户按钮，不需要控制令牌）。
@@ -4516,6 +4834,28 @@ fn stop_interrupted_tasks(cfg: &LoadedConfig, root: &std::path::Path) {
     }
 }
 
+/// 重启后补跑没来得及执行的反思。
+///
+/// 打回到上限时框架先把任务停回讨论态、把「待反思」写进 `state.json`，压缩 PM
+/// 与追问在后台跑；进程若在中途退出，标记会留着——这里按标记补跑一次。
+fn resume_pending_reflections(app: &Arc<AppState>, root: &std::path::Path) {
+    let cfg = app.cfg();
+    let mut workspaces = Vec::new();
+    for scope in workspace::workspace_scopes(&cfg.store, root) {
+        workspaces.extend(TaskWorkspace::list(&scope.meta).unwrap_or_default());
+    }
+    for ws in workspaces {
+        let Ok(state) = TaskState::load(&ws.state_path()) else {
+            continue;
+        };
+        if state.hidden || !state.cap_reflection_pending {
+            continue;
+        }
+        println!("[启动恢复] 任务 {} 有未执行的反思重试，继续", state.task_id);
+        spawn_cap_reflection(app, &state.task_id);
+    }
+}
+
 pub async fn serve(
     cfg: LoadedConfig,
     root: PathBuf,
@@ -4552,9 +4892,12 @@ pub async fn serve(
 
     // 启动时对已登记工作区各同步一次技能副本（后台，不阻塞启动）。
     app_state.spawn_skill_sync_all();
+    // 上次进程可能在「已停待反思」和「反思追问」之间退出：标记还在就补跑。
+    resume_pending_reflections(&app_state, &root);
 
     let api = Router::new()
         .route("/health", get(health))
+        .route("/notifications", get(list_notifications))
         .route("/config", get(get_config).put(put_config))
         .route("/models", get(list_models))
         .route("/workspaces", get(list_workspaces).post(open_workspace))
@@ -4634,6 +4977,7 @@ pub async fn serve(
             "/tasks/{id}/control/steps/{step}",
             post(control_step_update),
         )
+        .route("/tasks/{id}/control/retest", post(control_retest))
         .route("/tasks/{id}/plan/stop", post(stop_plan))
         .route("/tasks/{id}/control/stop", post(control_stop))
         .route("/tasks/{id}/control/commit", post(control_commit))
