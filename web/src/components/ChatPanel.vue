@@ -313,18 +313,22 @@ const busy = computed(() => Boolean(props.task?.busy))
  * `job` 缺失但状态是 busy 时返回 null，下面两边都按「在跑」处理（保守）：
  * 宁可多禁一个按钮，也别让两个进程同时写同一个会话。
  */
-const jobAgent = computed<'pm' | 'dev' | null>(() => {
+const jobAgent = computed<'pm' | 'dev' | 'test' | null>(() => {
   const agent = props.task?.job?.agent
-  return agent === 'pm' || agent === 'dev' ? agent : null
+  return agent === 'pm' || agent === 'dev' || agent === 'test' ? agent : null
 })
+/** 测试侧在跑：独立验收阶段。 */
+const testRunning = computed(() => busy.value && jobAgent.value === 'test')
 /** 开发侧在跑：开发长任务（含整链里的修复阶段）。 */
-const devRunning = computed(() => busy.value && jobAgent.value !== 'pm')
-/** PM 侧在跑：回复聊天，或 PM 自己的长任务。开发在跑时 PM 是空闲的。 */
+const devRunning = computed(
+  () => busy.value && jobAgent.value !== 'pm' && jobAgent.value !== 'test',
+)
+/** PM 侧在跑：回复聊天，或 PM 自己的长任务。开发/测试在跑时 PM 是空闲的。 */
 const pmRunning = computed(
   () =>
     Boolean(props.sending) ||
     Boolean(props.task?.chatRunning) ||
-    (busy.value && jobAgent.value !== 'dev'),
+    (busy.value && jobAgent.value !== 'dev' && jobAgent.value !== 'test'),
 )
 // 聊天框旁的停止键 = 「停 PM 名下的一切」：PM 正在回复聊天，或 PM 侧长任务
 // （写文档 / 画原型 / 检查 / 说明书）在跑时都出现。开发在遥测面板有自己的停止键。
@@ -508,7 +512,7 @@ interface TraceRow {
   text: string
   /** 弹窗里才看的完整命令，没有就是 null。 */
   detail: string | null
-  agent: 'pm' | 'dev' | 'frame'
+  agent: 'pm' | 'dev' | 'test' | 'frame'
   kind: string
 }
 
@@ -560,15 +564,16 @@ async function copyTrace() {
  * 其余事件为空（框架发起，如派工单写入、拉起子进程），显示成中性的「框架」，
  * 不再兜底归给 PM。旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
  */
-function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'frame' {
+function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'test' | 'frame' {
   const raw = (event.agent ?? '').trim().toLowerCase()
   if (raw === 'dev' || raw === '开发') return 'dev'
+  if (raw === 'test' || raw === '测试') return 'test'
   if (raw === 'pm') return 'pm'
   return 'frame'
 }
 
 function agentLabel(agent: TraceRow['agent']): string {
-  return agent === 'dev' ? '开发' : agent === 'pm' ? 'PM' : '框架'
+  return agent === 'dev' ? 'DEV' : agent === 'test' ? 'TEST' : agent === 'pm' ? 'PM' : 'SYS'
 }
 
 const traceRows = computed<TraceRow[]>(() =>
@@ -591,6 +596,50 @@ const counts = computed(() => ({
   trace: props.traceTotal,
   prompt: props.promptRecords.length,
 }))
+
+/**
+ * 角色调用流程：把 PM / 开发 / 检查 / 测试 / 交付串成一条流水线，
+ * 当前所在节点高亮，注入次数来自提示词记录（pm / dev / test）。
+ */
+const flowStage = computed(() => {
+  const s = props.task?.status
+  if (s === 'devRunning' || s === 'devFixing') return 'dev'
+  if (s === 'reviewing') return 'review'
+  if (s === 'testing') return 'test'
+  if (s === 'delivered') return 'deliver'
+  return 'pm'
+})
+
+const flowCounts = computed(() => {
+  const c = { pm: 0, review: 0, dev: 0, test: 0 }
+  for (const record of props.promptRecords) {
+    if (record.role === 'pm') {
+      // PM 的检查注入单独算：request/plan 阶段算「派单」，review 阶段算「检查」。
+      if (record.stage.startsWith('review')) c.review += 1
+      else c.pm += 1
+    } else if (record.role === 'dev') {
+      c.dev += 1
+    } else if (record.role === 'test') {
+      c.test += 1
+    }
+  }
+  return c
+})
+
+const flowNodes = computed(() => [
+  { key: 'user', label: '用户', sub: '提需求', count: 0 },
+  { key: 'pm', label: 'PM', sub: '需求/拆步/派单', count: flowCounts.value.pm },
+  { key: 'dev', label: 'DEV', sub: '实现 + REPORT', count: flowCounts.value.dev },
+  { key: 'review', label: 'PM 检查', sub: 'REVIEW + CHECK', count: flowCounts.value.review },
+  { key: 'test', label: 'TEST', sub: 'TEST + CHECK', count: flowCounts.value.test },
+  { key: 'deliver', label: '交付', sub: 'DELIVERY', count: 0 },
+])
+
+const flowCurrent = computed(() => {
+  if (!props.task) return '未选择会话'
+  const job = props.task.job?.label ? ` · ${props.task.job.label}` : ''
+  return `${props.task.statusLabel}${job}`
+})
 /** 上方还有更早的轨迹可翻。 */
 const traceHasOlder = computed(() => props.traceStart > 0)
 /** 下方还有更新的轨迹可翻。 */
@@ -598,7 +647,7 @@ const traceHasNewer = computed(() => props.traceStart + props.events.length < pr
 
 /* ---------- 提示词页签：注入记录的本地筛选、展开与复制 ---------- */
 
-const promptRole = ref<'all' | 'pm' | 'dev'>('all')
+const promptRole = ref<'all' | 'pm' | 'dev' | 'test'>('all')
 const promptCli = ref('all')
 const promptQuery = ref('')
 /** 当前展开哪条记录（按 seq 定位，同一时刻只展开一条）。 */
@@ -675,8 +724,8 @@ const now = ref(Date.now())
 const busySince = ref(Date.now())
 let ticker: number | undefined
 
-/** 本会话此刻有没有进程在跑：开发长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
-const running = computed(() => pmRunning.value || devRunning.value)
+/** 本会话此刻有没有进程在跑：开发/测试长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
+const running = computed(() => pmRunning.value || devRunning.value || testRunning.value)
 
 /**
  * 本轮开始时的轨迹总数。
@@ -705,6 +754,8 @@ onMounted(() => {
   // 打开页面时如果已经有选中的会话，直接读它的草稿（watch 只在变化时才触发）。
   draftTaskId = props.task?.id ?? null
   void loadDraft(draftTaskId)
+  // 坐标条的高亮要先对一次，刷新后不会一直空着。
+  syncActiveMark()
 })
 
 onUnmounted(() => {
@@ -713,6 +764,7 @@ onUnmounted(() => {
   if (promptCopyTimer) window.clearTimeout(promptCopyTimer)
   window.removeEventListener('keydown', onKeydownEsc)
   window.removeEventListener('pagehide', onPageHide)
+  if (flashTimer !== null) window.clearTimeout(flashTimer)
   flushDraft(draftTaskId, true)
 })
 
@@ -747,6 +799,184 @@ const showPending = computed(() => {
   const lastUser = [...props.messages].reverse().find((message) => message.role === 'user')
   return (lastUser?.text ?? '').trim() !== pending
 })
+
+/* ---------- 右侧坐标条：我发过的每一句话 ---------- */
+
+/**
+ * 坐标条只收「我」发出去的消息，从轨道底部往上堆叠——一列横杠就是一张
+ * 「我发过的话」的目录，点哪根就跳到哪句；PM 的回复只作为悬浮卡里的一行摘要。
+ */
+interface RailItem {
+  key: string
+  /** 第几条提问，从 1 开始。 */
+  order: number
+  time: string
+  /** 这条消息的首行，悬浮卡的标题。 */
+  title: string
+  /** 紧跟在后面的 PM 回复开头；没回复就空着。 */
+  excerpt: string
+  /** 离轨道底边的距离（像素），越新的越靠下。 */
+  bottom: number
+}
+
+/** 标题 / 摘要的字数上限：卡片里只做预览，太长反而看不出重点。 */
+const RAIL_TITLE_CHARS = 96
+const RAIL_EXCERPT_CHARS = 220
+
+/** 把 Markdown 压成一行纯文本：卡片不渲染 HTML，只显示文字。 */
+function compactText(text: string, max: number): string {
+  const oneLine = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*`_~|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine
+}
+
+/** 取消息首行：扫一眼就知道「这句问的是什么」。 */
+function firstLineOf(text: string): string {
+  return (
+    text
+      .split('\n')
+      .map((line) => line.replace(/^[\s#>\-*]+/, '').trim())
+      .find(Boolean) ?? ''
+  )
+}
+
+/** 当前视口里（或刚经过）的那条提问。 */
+const activeKey = ref<string | null>(null)
+/** 鼠标停在哪根横杠上，决定预览卡显示什么。 */
+const hoverKey = ref<string | null>(null)
+/** 刚跳过去的那条消息，短暂高亮落点，免得滚过去还找不到。 */
+const flashKey = ref<string | null>(null)
+let flashTimer: number | null = null
+
+const railItems = computed<RailItem[]>(() => {
+  const rows = chatRows.value
+  const items: RailItem[] = []
+  let order = 0
+  rows.forEach((row, index) => {
+    if (row.role !== 'user') return
+    order += 1
+    let reply = ''
+    for (let i = index + 1; i < rows.length; i += 1) {
+      const next = rows[i]
+      if (next.role === 'user') break
+      if (next.role === 'pm' && next.text.trim()) {
+        reply = next.text
+        break
+      }
+    }
+    items.push({
+      key: row.key,
+      order,
+      time: row.time,
+      title: compactText(firstLineOf(row.text), RAIL_TITLE_CHARS) || '（图片消息）',
+      excerpt: compactText(reply, RAIL_EXCERPT_CHARS),
+      bottom: 0,
+    })
+  })
+  const count = items.length
+  // 从底边往上堆叠：最新一条固定在底部，提问多了就往上涨，不再拉满整条轨道；
+  // 条数多到放不下时把行距收紧，保证一屏能装下全部横杠。
+  const pitch = count > 60 ? 6 : count > 30 ? 8 : 10
+  return items.map((item, index) => ({
+    ...item,
+    bottom: 10 + (count - 1 - index) * pitch,
+  }))
+})
+
+const hoverItem = computed(() => railItems.value.find((item) => item.key === hoverKey.value) ?? null)
+
+/** 预览卡的实际高度：贴着横杠摆时要靠它算上下夹紧，不然底部的卡片会跑出滚动区。 */
+const hoverCardEl = ref<HTMLElement | null>(null)
+const cardHeight = ref(0)
+
+// post 时机：卡片已经挂到 DOM 上再量，第一次悬停也能量到真实高度。
+watch(
+  hoverKey,
+  () => {
+    cardHeight.value = hoverCardEl.value?.offsetHeight ?? 0
+  },
+  { flush: 'post' },
+)
+
+/** 预览卡中心贴着对应横杠，但上下用卡片自身的高度夹住，不跑出滚动区。 */
+const hoverStyle = computed(() => {
+  const bottom = Math.round(hoverItem.value?.bottom ?? 10)
+  const half = Math.round(cardHeight.value / 2) + 8
+  return {
+    bottom: `clamp(${half}px, ${bottom}px, calc(100% - ${half}px))`,
+  }
+})
+
+/**
+ * 当前看到哪一条：取已经越过视口顶部的那一条；贴底就是最后一条。
+ *
+ * 直接在 DOM 上量，不做缓存——消息会被流式回复撑高、图片加载后撑高，
+ * 缓存反而要在各种时机重算，得不偿失；这里只扫「我」的那几行。
+ */
+function syncActiveMark() {
+  const el = scroller.value
+  if (!el || tab.value !== 'chat') return
+  const rows = Array.from(el.querySelectorAll<HTMLElement>('.row.r-user[data-key]'))
+  if (!rows.length) {
+    activeKey.value = null
+    return
+  }
+  const top = el.getBoundingClientRect().top
+  let current = rows[0].dataset.key ?? null
+  for (const row of rows) {
+    if (row.getBoundingClientRect().top - top <= 24) current = row.dataset.key ?? current
+  }
+  if (nearBottom(el)) current = rows[rows.length - 1].dataset.key ?? current
+  activeKey.value = current
+}
+
+/** 滚轮落在轨道上时把滚动交给会话：24px 的窄条不该变成滚不动的死角。 */
+function onRailWheel(event: WheelEvent) {
+  if (event.ctrlKey) return
+  const el = scroller.value
+  if (!el) return
+  el.scrollTop += event.deltaY
+}
+
+/** 点横杠：滚到那条消息，并短暂高亮它。 */
+function jumpToMark(item: RailItem) {
+  const el = scroller.value
+  if (!el) return
+  const rows = Array.from(el.querySelectorAll<HTMLElement>('.row.r-user[data-key]'))
+  const row = rows.find((node) => node.dataset.key === item.key)
+  if (!row) return
+  const top = row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 10
+  el.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+  activeKey.value = item.key
+  flashKey.value = item.key
+  if (flashTimer !== null) window.clearTimeout(flashTimer)
+  flashTimer = window.setTimeout(() => {
+    flashKey.value = null
+  }, 1800)
+}
+
+// 新消息（含切会话后整表替换）、切回对话页签：重新对一次「当前看到哪一条」。
+watch(
+  () => props.messages.length,
+  () => {
+    if (tab.value === 'chat') void nextTick(syncActiveMark)
+  },
+)
+watch(tab, () => {
+  if (tab.value === 'chat') void nextTick(syncActiveMark)
+})
+watch(
+  () => props.task?.id,
+  () => {
+    hoverKey.value = null
+    activeKey.value = null
+  },
+)
 
 /* ---------- 滚动跟随：只有你停在底部时才跟着新数据走 ---------- */
 
@@ -896,6 +1126,7 @@ function onStreamScroll() {
   if (atBottom) unseen[kind] = 0
   else savedTop[kind] = el.scrollTop
   if (kind === 'trace') maybePageTrace(el, atBottom)
+  else if (kind === 'chat') syncActiveMark()
 }
 
 // 对话：新消息只在停在底部时跟随，上翻看历史时不打断。
@@ -1020,6 +1251,20 @@ function onKeydown(event: KeyboardEvent) {
 
 <template>
   <section class="chat">
+    <!-- 角色调用流程：一行显示「现在轮到谁、在做什么」，任何页签都可见 -->
+    <div v-if="task" class="flow-strip" :title="`当前：${flowCurrent}`">
+      <span class="flow-now">当前：{{ flowCurrent }}</span>
+      <span class="flow-sep"></span>
+      <template v-for="(node, index) in flowNodes" :key="node.key">
+        <span
+          class="flow-node"
+          :class="{ current: node.key === flowStage, seen: node.count > 0 }"
+          :title="node.count ? `${node.sub}：${node.count} 次提示词注入` : node.sub"
+        >{{ node.label }}</span>
+        <span v-if="index < flowNodes.length - 1" class="flow-arrow">→</span>
+      </template>
+    </div>
+
     <div class="chat-tabs">
       <button type="button" class="ctab" :class="{ on: tab === 'chat' }" @click="tab = 'chat'">
         对话 <span class="n">{{ counts.chat }}</span>
@@ -1046,7 +1291,7 @@ function onKeydown(event: KeyboardEvent) {
       <span v-if="running" class="live-chip"><i></i>执行中</span>
     </div>
 
-    <div class="stream-wrap">
+    <div class="stream-wrap" :class="{ 'has-rail': tab === 'chat' && railItems.length }">
       <div ref="scroller" class="stream" @scroll.passive="onStreamScroll">
         <!-- 实时状态：单行原地刷新，不堆叠 -->
         <div v-if="liveRow && tab === 'chat'" class="live-line">
@@ -1106,11 +1351,13 @@ function onKeydown(event: KeyboardEvent) {
 
         <!-- 提示词：框架注入给 agent 的完整提示词，一行一次注入，点开看全文与变量 -->
         <template v-else-if="tab === 'prompt'">
+
           <div class="prompt-toolbar">
             <div class="pseg" role="group" aria-label="按角色筛选">
               <button type="button" :class="{ on: promptRole === 'all' }" @click="promptRole = 'all'">全部</button>
               <button type="button" :class="{ on: promptRole === 'pm' }" @click="promptRole = 'pm'">PM</button>
-              <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">开发</button>
+              <button type="button" :class="{ on: promptRole === 'dev' }" @click="promptRole = 'dev'">DEV</button>
+              <button type="button" :class="{ on: promptRole === 'test' }" @click="promptRole = 'test'">TEST</button>
             </div>
             <div v-if="promptCliOptions.length" class="pseg" role="group" aria-label="按 CLI 筛选">
               <button type="button" :class="{ on: promptCli === 'all' }" @click="promptCli = 'all'">全部 CLI</button>
@@ -1166,7 +1413,7 @@ function onKeydown(event: KeyboardEvent) {
                 @keydown.space.prevent="togglePrompt(record)"
               >
                 <span class="prompt-time">{{ promptTime(record.at) }}</span>
-                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : '开发' }}</span>
+                <span class="trace-agent" :class="record.role">{{ record.role === 'pm' ? 'PM' : record.role === 'dev' ? 'DEV' : 'TEST' }}</span>
                 <span class="prompt-cli">{{ record.cli }}</span>
                 <span class="prompt-tpl">{{ record.template }}</span>
                 <span class="prompt-summary">{{ promptSummary(record) }}</span>
@@ -1230,7 +1477,8 @@ function onKeydown(event: KeyboardEvent) {
             <div
               v-if="row.role === 'user' || row.role === 'pm'"
               class="row"
-              :class="`r-${row.role}`"
+              :class="[`r-${row.role}`, { flash: flashKey === row.key }]"
+              :data-key="row.key"
             >
               <span class="gut">{{ row.time }}</span>
               <span class="spine"><span class="avatar" :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</span></span>
@@ -1373,6 +1621,42 @@ function onKeydown(event: KeyboardEvent) {
         </template>
       </div>
 
+      <!-- 右侧坐标条：我发过的每一句话从底部往上堆成一列横杠；悬停看预览，点一下跳过去 -->
+      <div
+        v-if="tab === 'chat' && railItems.length"
+        class="chat-rail"
+        :class="{ dense: railItems.length > 40 }"
+        role="navigation"
+        aria-label="我的提问坐标"
+        @wheel.passive="onRailWheel"
+      >
+        <button
+          v-for="item in railItems"
+          :key="item.key"
+          type="button"
+          class="rail-mark"
+          :class="{ on: activeKey === item.key, hover: hoverKey === item.key, flash: flashKey === item.key }"
+          :style="{ bottom: `${item.bottom}px` }"
+          :aria-label="`第 ${item.order} 条提问：${item.title}`"
+          @mouseenter="hoverKey = item.key"
+          @focus="hoverKey = item.key"
+          @mouseleave="hoverKey = null"
+          @blur="hoverKey = null"
+          @click="jumpToMark(item)"
+        ></button>
+        <div v-if="hoverItem" ref="hoverCardEl" class="rail-card" :style="hoverStyle" aria-hidden="true">
+          <div class="rail-card-head">
+            <span class="rail-card-order">第 {{ hoverItem.order }} 条提问</span>
+            <time>{{ hoverItem.time }}</time>
+          </div>
+          <p class="rail-card-title">{{ hoverItem.title }}</p>
+          <p v-if="hoverItem.excerpt" class="rail-card-excerpt">
+            <span class="rail-card-tag">PM</span>{{ hoverItem.excerpt }}
+          </p>
+          <span class="rail-card-hint">点击跳到这条消息</span>
+        </div>
+      </div>
+
       <!-- 回到最新：往上翻离开底部时出现，对话与轨迹共用 -->
       <button
         v-if="task && !currentPinned"
@@ -1457,9 +1741,11 @@ function onKeydown(event: KeyboardEvent) {
               ? '先选择或新建会话'
               : sending || task?.chatRunning
                 ? 'PM 正在回复，再发会排队，等这条说完自动发'
-                : busy
-                  ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
-                  : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
+                : testRunning
+                  ? '测试正在按用例验收；可以直接问 PM，但 PM 只回答、不改任务'
+                  : busy
+                    ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
+                    : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
           "
           @keydown="onKeydown"
           @paste="onPaste"

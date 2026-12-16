@@ -39,7 +39,9 @@ const emit = defineEmits<{
   /** 用系统默认文件管理器打开产物目录。 */
   openDir: []
   /** 停止某个角色：pm 停这一轮回复，dev 停开发长任务。 */
-  stopAgent: [target: 'pm' | 'dev']
+  stopAgent: [target: 'pm' | 'dev' | 'test']
+  /** 用户手动结束执行清单（清单作废，已完成的记录保留）。 */
+  stopPlan: []
   /** 全局技能只能去设置页改：技能页里的「去设置管理」走这里。 */
   openSettings: []
 }>()
@@ -388,17 +390,18 @@ const artifacts = computed(() => {
     { label: 'REQUIREMENT.md', path: a?.requirementDoc ?? null, note: '需求说明' },
     { label: 'ACCEPTANCE.md', path: a?.acceptanceDoc ?? null, note: '验收标准' },
     { label: 'HANDOFF.md', path: a?.handoffDoc ?? null, note: '交接说明' },
+    { label: 'TESTS.md', path: a?.testsDoc ?? null, note: '测试用例' },
     { label: 'DELIVERY.md', path: a?.delivery ?? null, note: '交付摘要' },
   ]
 })
 
-/** 开发报告与复审报告混排的一项：同一轮里开发报告在前、复审报告在后。 */
+/** 开发报告、复审报告与测试报告混排的一项：同一轮里开发报告 → 复审 → 测试。 */
 type ReportItem = {
   key: string
   label: string
   path: string
   round: number
-  kind: 'report' | 'review'
+  kind: 'report' | 'review' | 'test'
 }
 
 function fileNameOf(path: string): string {
@@ -417,6 +420,18 @@ const reportItems = computed<ReportItem[]>(() => {
       path: entry.path,
       round: Number(matched[1]),
       kind: 'report',
+    })
+  }
+  // 测试报告也是每轮一份 TEST-<n>.md；和开发/复审报告一起按轮次排。
+  for (const entry of props.files) {
+    const matched = /^report\/TEST-(\d+)\.md$/.exec(entry.path)
+    if (!matched) continue
+    items.push({
+      key: entry.path,
+      label: fileNameOf(entry.path),
+      path: entry.path,
+      round: Number(matched[1]),
+      kind: 'test',
     })
   }
   // 旧会话只有单份 REPORT.md，不上产物列表，用台账里的路径兜底。
@@ -447,8 +462,9 @@ const reportItems = computed<ReportItem[]>(() => {
       kind: 'review',
     })
   })
-  // 编号大的在前；同一轮里开发报告（0）排在复审报告（1）前面。
-  return items.sort((a, b) => b.round - a.round || (a.kind === b.kind ? 0 : a.kind === 'report' ? -1 : 1))
+  // 编号大的在前；同一轮里开发报告 → 复审 → 测试。
+  const rank: Record<ReportItem['kind'], number> = { report: 0, review: 1, test: 2 }
+  return items.sort((a, b) => b.round - a.round || rank[a.kind] - rank[b.kind])
 })
 
 /** 默认只露最新的一份开发报告和一份复审报告，其余折叠。 */
@@ -459,10 +475,16 @@ const latestReportKey = computed(
 const latestReviewKey = computed(
   () => reportItems.value.find((item) => item.kind === 'review')?.key,
 )
+const latestTestKey = computed(
+  () => reportItems.value.find((item) => item.kind === 'test')?.key,
+)
 const visibleReports = computed(() => {
   if (showAllReports.value) return reportItems.value
   return reportItems.value.filter(
-    (item) => item.key === latestReportKey.value || item.key === latestReviewKey.value,
+    (item) =>
+      item.key === latestReportKey.value ||
+      item.key === latestReviewKey.value ||
+      item.key === latestTestKey.value,
   )
 })
 const foldedReportCount = computed(() => reportItems.value.length - visibleReports.value.length)
@@ -518,7 +540,7 @@ const prototypeDir = computed(() => {
 })
 
 interface AgentRow {
-  key: 'pm' | 'dev'
+  key: 'pm' | 'dev' | 'test'
   name: string
   active: boolean
   note: string
@@ -537,6 +559,7 @@ const agents = computed<AgentRow[]>(() => {
   const jobAgent = task?.job?.agent
   const pmActive = (busy && (jobAgent ? jobAgent === 'pm' : /pm/i.test(actor))) || (!busy && chatRunning)
   const devActive = busy && (jobAgent ? jobAgent === 'dev' : /dev|开发/i.test(actor))
+  const testActive = busy && (jobAgent ? jobAgent === 'test' : /test|测试/i.test(actor))
   return [
     {
       key: 'pm',
@@ -557,8 +580,67 @@ const agents = computed<AgentRow[]>(() => {
       note: devActive ? '正在执行' : task?.devSessionId ? '空闲 / 可续聊' : '未启动',
       stopTitle: devActive ? '停止开发（任务回到空闲，可重新派单）' : '',
     },
+    {
+      key: 'test',
+      name: '测试 · 按用例验收',
+      active: testActive,
+      note: testActive
+        ? '正在执行'
+        : task?.testSessionId
+          ? '空闲 / 可续聊'
+          : '未启动',
+      // 测试阶段在开发整链句柄里跑，停止入口暂只保留 PM / 开发两处。
+      stopTitle: '',
+    },
   ]
 })
+
+/* ---- 遥测里的执行清单：执行者下方、托管进程上方 ---- */
+
+const plan = computed(() => props.task?.plan ?? null)
+
+const planSteps = computed(() => plan.value?.steps ?? [])
+
+const planStatus = computed(() => plan.value?.status ?? 'active')
+
+const planIsActive = computed(() => plan.value?.status === 'active')
+
+const planProgress = computed(() => {
+  const done = planSteps.value.filter((step) => step.status === 'done').length
+  return { done, total: planSteps.value.length, remaining: planSteps.value.length - done }
+})
+
+/** 当前步：正在进行的优先，否则第一个没完成的；全部完成时为 null。 */
+const planCurrent = computed(
+  () =>
+    planSteps.value.find((step) => step.status === 'doing') ??
+    planSteps.value.find((step) => step.status !== 'done') ??
+    null,
+)
+
+const PLAN_STATUS_TEXT: Record<'active' | 'completed' | 'abandoned', string> = {
+  active: '进行中',
+  completed: '已完成',
+  abandoned: '已结束（手动）',
+}
+
+const STEP_STATUS_TEXT: Record<'pending' | 'doing' | 'done' | 'blocked', string> = {
+  pending: '待做',
+  doing: '进行中',
+  done: '已完成',
+  blocked: '卡住',
+}
+
+function stepMark(status: 'pending' | 'doing' | 'done' | 'blocked', id: number): string {
+  if (status === 'done') return '✓'
+  if (status === 'blocked') return '!'
+  if (status === 'doing') return '▶'
+  return String(id)
+}
+
+const planPercent = computed(() =>
+  planProgress.value.total ? (planProgress.value.done / planProgress.value.total) * 100 : 0,
+)
 
 </script>
 
@@ -594,7 +676,7 @@ const agents = computed<AgentRow[]>(() => {
       <button
         type="button"
         :class="{ active: tab === 'skills' }"
-        title="本项目的技能：导入、分配给 PM / 开发、删除"
+        title="本项目的技能：导入、分配给 PM / 开发 / 测试、删除"
         @click="emit('tab', 'skills')"
       >
         技能
@@ -614,7 +696,7 @@ const agents = computed<AgentRow[]>(() => {
             </span>
           </p>
           <div v-for="agent in agents" :key="agent.key" class="agent-row">
-            <span class="agent-badge" :class="agent.key">{{ agent.key === 'pm' ? 'PM' : 'DEV' }}</span>
+            <span class="agent-badge" :class="agent.key">{{ agent.key.toUpperCase() }}</span>
             <div class="agent-main">
               <p class="agent-name">
                 {{ agent.name }}
@@ -634,6 +716,61 @@ const agents = computed<AgentRow[]>(() => {
               </svg>
             </button>
           </div>
+        </div>
+
+        <!-- 执行清单：位置固定在执行者下方、托管进程上方；没有清单时整块不显示 -->
+        <div v-if="plan" class="tele-card plan-card">
+          <div class="plan-head">
+            <div>
+              <p class="tele-title">执行清单</p>
+              <p class="plan-sub">
+                已完成 {{ planProgress.done }} / {{ planProgress.total }}
+                <template v-if="planProgress.remaining">
+                  · 还剩 {{ planProgress.remaining }} 步
+                </template>
+                <template v-if="planCurrent">
+                  · 当前第 {{ planCurrent.id }} 步：{{ planCurrent.title }}
+                </template>
+              </p>
+            </div>
+            <button
+              v-if="planIsActive"
+              type="button"
+              class="btn ghost small"
+              title="结束这份清单（已完成的步骤记录保留，不再按它推进）"
+              @click="emit('stopPlan')"
+            >
+              结束清单
+            </button>
+          </div>
+
+          <div class="plan-bar">
+            <i :style="{ width: `${planPercent}%` }"></i>
+          </div>
+          <p class="plan-state" :class="planStatus">{{ PLAN_STATUS_TEXT[planStatus] }}</p>
+
+          <ol class="plan-list">
+            <li
+              v-for="step in planSteps"
+              :key="step.id"
+              class="plan-step"
+              :class="step.status"
+            >
+              <span class="plan-mark">{{ stepMark(step.status, step.id) }}</span>
+              <div class="plan-step-main">
+                <p class="plan-step-title">{{ step.title }}</p>
+                <p class="plan-step-meta">
+                  <span v-if="step.acceptance" class="plan-ac">{{ step.acceptance }}</span>
+                  <span>{{ STEP_STATUS_TEXT[step.status] }}</span>
+                  <span v-if="step.reviewNo">· 检查 REVIEW-{{ step.reviewNo }}</span>
+                  <span v-if="step.note">· {{ step.note }}</span>
+                </p>
+                <p v-if="step.evidence.length" class="plan-evidence">
+                  证据：{{ step.evidence.join('、') }}
+                </p>
+              </div>
+            </li>
+          </ol>
         </div>
 
         <!-- 托管进程：本工作区交给框架跑的长跑进程（dev server / 预览 / 数据库） -->

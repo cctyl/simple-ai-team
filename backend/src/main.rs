@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod git;
 mod models;
+mod notify;
 mod opener;
 mod orchestrator;
 mod procs;
@@ -66,7 +67,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Serve(args) => {
-            server::serve(loaded, legacy_root, args.port, args.static_dir).await?;
+            server::serve(loaded, legacy_root, args.host, args.port, args.static_dir).await?;
             Ok(0)
         }
     }

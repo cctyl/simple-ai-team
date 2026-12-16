@@ -33,6 +33,7 @@ const settingsDb = ref('')
 
 const pm = reactive<RoleForm>({ cli: 'pi', model: '' })
 const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '' })
+const test = reactive<RoleForm>({ cli: 'codebuddy', model: '' })
 
 // 各 CLI 的可选模型列表：打开弹窗不自动拉取，由用户点「刷新」按钮按需获取；
 // 获取结果存 localStorage（按 CLI 类型），下次打开直接可用。拉取失败不影响手输。
@@ -84,8 +85,8 @@ function persistStored(cli: CliKind) {
   }
 }
 
-async function refreshModels(role: 'pm' | 'dev') {
-  const cli = role === 'pm' ? pm.cli : dev.cli
+async function refreshModels(role: 'pm' | 'dev' | 'test') {
+  const cli = role === 'pm' ? pm.cli : role === 'dev' ? dev.cli : test.cli
   if (refreshing[cli]) return
   refreshing[cli] = true
   modelsHint.value = `正在获取 ${CLI_LABELS[cli]} 的可用模型列表…`
@@ -95,7 +96,7 @@ async function refreshModels(role: 'pm' | 'dev') {
     modelLists[cli] = list
     fetchedAt[cli] = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     persistStored(cli)
-    modelsHint.value = `已刷新${role === 'pm' ? ' PM' : ' 开发'}（${cli}）的模型列表：共 ${list.length} 个。`
+    modelsHint.value = `已刷新${role === 'pm' ? ' PM' : role === 'dev' ? ' 开发' : ' 测试'}（${cli}）的模型列表：共 ${list.length} 个。`
   } catch (err) {
     modelsHint.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入模型标识）`
   } finally {
@@ -132,8 +133,16 @@ const DEV_HINTS: Record<CliKind, string> = {
   opencode: '开发使用 OpenCode：自动放行工具权限，打回后在原会话续修。',
 }
 
-function hint(role: 'pm' | 'dev'): string {
-  return role === 'pm' ? PM_HINTS[pm.cli] : DEV_HINTS[dev.cli]
+const TEST_HINTS: Record<CliKind, string> = {
+  pi: '测试使用 Pi：检查通过后按用例逐条执行，独立会话，不复用开发上下文。',
+  codebuddy: '测试使用 CodeBuddy：检查通过后按用例逐条执行，独立会话，不复用开发上下文。',
+  opencode: '测试使用 OpenCode：检查通过后按用例逐条执行，独立会话，不复用开发上下文。',
+}
+
+function hint(role: 'pm' | 'dev' | 'test'): string {
+  if (role === 'pm') return PM_HINTS[pm.cli]
+  if (role === 'dev') return DEV_HINTS[dev.cli]
+  return TEST_HINTS[test.cli]
 }
 
 function fill(target: RoleForm, source: AgentSettings) {
@@ -148,6 +157,7 @@ async function load() {
     const config = await api.getConfig()
     fill(pm, config.pm)
     fill(dev, config.dev)
+    fill(test, config.test)
     configPath.value = config.path
     settingsDb.value = config.settingsDb
     applyStored()
@@ -158,7 +168,9 @@ async function load() {
   }
 }
 
-const modelInvalid = computed(() => pm.model.trim().length > 200 || dev.model.trim().length > 200)
+const modelInvalid = computed(
+  () => pm.model.trim().length > 200 || dev.model.trim().length > 200 || test.model.trim().length > 200,
+)
 
 async function save() {
   if (modelInvalid.value) {
@@ -176,6 +188,10 @@ async function save() {
       dev: {
         cli: dev.cli,
         model: dev.model.trim() || null,
+      },
+      test: {
+        cli: test.cli,
+        model: test.model.trim() || null,
       },
     })
     emit('saved', config)
@@ -346,6 +362,34 @@ onUnmounted(() => {
             </label>
           </div>
           <p class="settings-hint">{{ hint('dev') }}</p>
+        </section>
+
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <span class="settings-badge test">TEST</span>
+            <span class="settings-role">测试</span>
+          </div>
+          <div class="settings-row">
+            <label>
+              <span class="settings-label">CLI 类型</span>
+              <select v-model="test.cli">
+                <option v-for="option in CLI_OPTIONS" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+            <label class="settings-model-col">
+              <span class="settings-label">模型</span>
+              <ModelCombobox
+                v-model="test.model"
+                :options="modelLists[test.cli]"
+                :loading="refreshing[test.cli]"
+                placeholder="留空使用 CLI 默认模型"
+                @refresh="refreshModels('test')"
+              />
+            </label>
+          </div>
+          <p class="settings-hint">{{ hint('test') }}</p>
         </section>
 
         <p class="settings-path" :title="settingsDb">设置存储：{{ settingsDb }}（SQLite）</p>
@@ -526,6 +570,11 @@ onUnmounted(() => {
 .settings-badge.dev {
   background: var(--ok-soft);
   color: var(--ok);
+}
+
+.settings-badge.test {
+  background: #fff7ed;
+  color: #b45309;
 }
 
 .settings-role {

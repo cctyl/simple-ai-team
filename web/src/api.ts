@@ -5,13 +5,25 @@ export type Status =
   | 'contextGenerating'
   | 'devRunning'
   | 'reviewing'
+  | 'testing'
   | 'devFixing'
   | 'delivered'
 
 /** 当前正在执行的长任务（一行状态用）。 */
 export interface JobInfo {
-  kind: 'docs' | 'prototype' | 'context' | 'dev' | 'review' | 'fix' | 'deliver'
-  agent: 'pm' | 'dev'
+  kind:
+    | 'docs'
+    | 'prototype'
+    | 'context'
+    | 'dev'
+    | 'review'
+    | 'replan'
+    | 'fix'
+    | 'deliver'
+    | 'goal'
+    | 'plan-check'
+    | 'test'
+  agent: 'pm' | 'dev' | 'test'
   label: string
   startedAt: string
   elapsedSec: number
@@ -32,6 +44,10 @@ export interface Artifacts {
   /** 设计令牌（docs/prototype/tokens.css）。 */
   designTokens?: string | null
   devReport?: string | null
+  /** 复杂任务的测试用例文件（会话目录 docs/TESTS.md）。 */
+  testsDoc?: string | null
+  /** 测试报告（report/TEST-<n>.md），按轮次累计。 */
+  testReports?: string[]
   reviews: string[]
   delivery?: string | null
 }
@@ -83,6 +99,35 @@ export interface GoalInfo {
   endedReason?: string | null
 }
 
+/** 执行清单单步状态：待做 / 进行中 / 已完成 / 卡住。 */
+export type PlanStepStatus = 'pending' | 'doing' | 'done' | 'blocked'
+
+export interface PlanStepInfo {
+  id: number
+  title: string
+  /** 关联的验收项（如 `AC-8`）。 */
+  acceptance?: string | null
+  status: PlanStepStatus
+  /** 标记完成时提交的证据路径（相对会话目录或项目目录）。 */
+  evidence: string[]
+  /** PM 的说明；卡住时写清需要用户做什么。 */
+  note: string
+  doneAt?: string | null
+  /** 归属的开发轮次（报告编号），框架派这一步时写入。 */
+  devRound?: number | null
+  /** 归属的检查报告编号，框架在这一步通过时写入。 */
+  reviewNo?: number | null
+}
+
+/** 会话级执行清单：独立于目标模式，没有目标也能用。 */
+export interface PlanInfo {
+  status: 'active' | 'completed' | 'abandoned'
+  steps: PlanStepInfo[]
+  createdAt: string
+  updatedAt: string
+  completedAt?: string | null
+}
+
 export interface Task {
   id: string
   title: string
@@ -94,6 +139,12 @@ export interface Task {
   maxRejectCount: number
   pmSessionId: string
   devSessionId?: string | null
+  /** 测试角色的独立会话；没跑过测试为 null。 */
+  testSessionId?: string | null
+  /** 测试角色绑定的 CLI 类型（没单独配时跟随开发）。 */
+  testCli?: CliKind
+  /** 测试角色的会话级模型（空串 = 跟随设置面板「测试」一栏）。 */
+  testModel?: string
   /** 会话绑定的 PM / 开发 CLI 类型（建立会话时写死）。 */
   pmCli: CliKind
   devCli: CliKind
@@ -124,6 +175,8 @@ export interface Task {
   compactingDev?: boolean
   /** 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。 */
   goal?: GoalInfo | null
+  /** 执行清单：没提交过为 null；与目标模式相互独立。 */
+  plan?: PlanInfo | null
 }
 
 export interface ChatMessage {
@@ -198,8 +251,8 @@ export interface PromptRecord {
   seq: number
   /** 注入时刻（本地时间，含日期）。 */
   at: string
-  /** 角色：pm / dev。 */
-  role: 'pm' | 'dev'
+  /** 角色：pm / dev / test。 */
+  role: 'pm' | 'dev' | 'test'
   /** 实际启动的 CLI：pi / codebuddy / opencode … */
   cli: string
   /** 日志阶段名（chat、dev-2、review-1 …）。 */
@@ -290,6 +343,8 @@ export interface AppConfig {
   settingsDb: string
   pm: AgentSettings
   dev: AgentSettings
+  /** 独立测试角色：不单独配时跟随开发。 */
+  test: AgentSettings
 }
 
 export interface ModelInfo {
@@ -312,6 +367,7 @@ export interface SkillInfo {
   files: number
   pmEnabled: boolean
   devEnabled: boolean
+  testEnabled: boolean
   /** 登记行是否存在（磁盘上有、库里没登记的目录也会出现在工作区列表里）。 */
   registered: boolean
   onDisk: boolean
@@ -471,7 +527,7 @@ export const api = {
    */
   health: () => request<{ ok: boolean; instance?: number }>('/health'),
   getConfig: () => request<AppConfig>('/config'),
-  saveConfig: (config: { pm: AgentSettings; dev: AgentSettings }) =>
+  saveConfig: (config: { pm: AgentSettings; dev: AgentSettings; test?: AgentSettings }) =>
     request<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(config) }),
   listModels: (cli: CliKind, refresh = false) =>
     request<ModelInfo[]>(`/models?cli=${cli}${refresh ? '&refresh=true' : ''}`),
@@ -500,7 +556,10 @@ export const api = {
   renameTask: (id: string, title: string) =>
     request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   /** 会话内改模型（随时）与 agent 类型（仅会话开始前）。 */
-  updateTaskAgents: (id: string, patch: { pm?: AgentPatch; dev?: AgentPatch }) =>
+  updateTaskAgents: (
+    id: string,
+    patch: { pm?: AgentPatch; dev?: AgentPatch; test?: AgentPatch },
+  ) =>
     request<Task>(`/tasks/${id}/agents`, { method: 'PUT', body: JSON.stringify(patch) }),
   /** 软删除：任务目录保留在 .ai-team 下，只从列表移除。 */
   deleteTask: (id: string) => request<Task>(`/tasks/${id}`, { method: 'DELETE' }),
@@ -651,6 +710,10 @@ export const api = {
       body: JSON.stringify({ target }),
     }),
 
+  /** 用户手动结束执行清单（清单作废，已完成的步骤记录保留）。 */
+  stopPlan: (id: string) =>
+    request<void>(`/tasks/${id}/plan/stop`, { method: 'POST' }),
+
   // ---------- 技能管理 ----------
 
   /** 全局技能列表。 */
@@ -663,10 +726,10 @@ export const api = {
     }),
   deleteSkill: (name: string) => request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   /** 全局技能分配：一处勾选所有项目生效。 */
-  assignSkill: (name: string, pm: boolean, dev: boolean) =>
+  assignSkill: (name: string, pm: boolean, dev: boolean, test: boolean) =>
     request<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}/assign`, {
       method: 'PUT',
-      body: JSON.stringify({ pm, dev }),
+      body: JSON.stringify({ pm, dev, test }),
     }),
   /** 本工作区已加载的技能副本（右侧面板数据源，磁盘实际内容）。 */
   workspaceSkills: (id: string) =>
@@ -684,9 +747,9 @@ export const api = {
       method: 'DELETE',
     }),
   /** 项目级技能分配：仅本工作区生效。 */
-  assignWorkspaceSkill: (id: string, name: string, pm: boolean, dev: boolean) =>
+  assignWorkspaceSkill: (id: string, name: string, pm: boolean, dev: boolean, test: boolean) =>
     request<{ ok: boolean }>(`/workspaces/${id}/skills/${encodeURIComponent(name)}/assign`, {
       method: 'PUT',
-      body: JSON.stringify({ pm, dev }),
+      body: JSON.stringify({ pm, dev, test }),
     }),
 }

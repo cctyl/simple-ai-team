@@ -87,7 +87,10 @@ impl CliKind {
         }
     }
 }
-pub const DEFAULT_MAX_REJECT: u32 = 5;
+pub const DEFAULT_MAX_REJECT: u32 = 3;
+/// 连续打回到上限后，允许「停下来反思重排、换新开发会话再试」的次数。
+/// 用满之后不再自动重试，直接停下等用户接管。
+pub const DEFAULT_MAX_CAP_REFLECTIONS: u32 = 2;
 pub const DEFAULT_ARTIFACT_RETRY: u32 = 2;
 
 /// agent 启动命令：可以是单个字符串（`"pi"`），也可以是数组（`["node", "C:/.../codebuddy"]`）。
@@ -178,6 +181,8 @@ impl AgentConfig {
 pub enum Role {
     Pm,
     Dev,
+    /// 独立测试角色（检查通过后按用例执行验收）。
+    Test,
 }
 
 impl Role {
@@ -186,6 +191,7 @@ impl Role {
         match self {
             Role::Pm => "pm",
             Role::Dev => "dev",
+            Role::Test => "test",
         }
     }
 
@@ -193,6 +199,7 @@ impl Role {
         match self {
             Role::Pm => "PM",
             Role::Dev => "开发",
+            Role::Test => "测试",
         }
     }
 
@@ -201,6 +208,7 @@ impl Role {
         match self {
             Role::Pm => CliKind::Pi,
             Role::Dev => CliKind::Codebuddy,
+            Role::Test => CliKind::Codebuddy,
         }
     }
 
@@ -208,6 +216,7 @@ impl Role {
         match value.trim().to_ascii_lowercase().as_str() {
             "pm" => Some(Role::Pm),
             "dev" => Some(Role::Dev),
+            "test" => Some(Role::Test),
             _ => None,
         }
     }
@@ -233,11 +242,27 @@ pub struct Config {
     #[serde(default = "default_dev_agent")]
     pub dev: AgentConfig,
 
+    /// 独立测试角色：不配时跟随开发的 CLI/模型（`test_plan` 里按此回退）。
+    #[serde(default = "default_test_agent")]
+    pub test: AgentConfig,
+
     #[serde(default = "default_max_reject")]
     pub max_reject_count: u32,
 
+    /// 打回上限触发后，最多自动「反思重排 + 换新开发会话再试」几次。
+    #[serde(default = "default_max_cap_reflections")]
+    pub max_cap_reflections: u32,
+
     #[serde(default = "default_artifact_retry")]
     pub artifact_retry: u32,
+
+    /// 开发会话上下文超过这个 token 数时，派发前先压缩（0 = 关闭自动压缩）。
+    #[serde(default = "default_compact_tokens")]
+    pub compact_tokens: u64,
+
+    /// 拿不到 token 数时的兜底：上一轮开发日志超过这个字节数也压缩。
+    #[serde(default = "default_compact_log_bytes")]
+    pub compact_log_bytes: u64,
 
     /// 设置库（SQLite）路径。省略时用 `data/ai-team.db`，相对配置文件目录解析。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,8 +275,12 @@ impl Default for Config {
             workspace_root: default_workspace_root(),
             pm: default_pm_agent(),
             dev: default_dev_agent(),
+            test: default_test_agent(),
             max_reject_count: default_max_reject(),
+            max_cap_reflections: default_max_cap_reflections(),
             artifact_retry: default_artifact_retry(),
+            compact_tokens: default_compact_tokens(),
+            compact_log_bytes: default_compact_log_bytes(),
             settings_db: None,
         }
     }
@@ -262,6 +291,7 @@ impl Config {
         match role {
             Role::Pm => &mut self.pm,
             Role::Dev => &mut self.dev,
+            Role::Test => &mut self.test,
         }
     }
 }
@@ -274,8 +304,22 @@ fn default_max_reject() -> u32 {
     DEFAULT_MAX_REJECT
 }
 
+fn default_max_cap_reflections() -> u32 {
+    DEFAULT_MAX_CAP_REFLECTIONS
+}
+
 fn default_artifact_retry() -> u32 {
     DEFAULT_ARTIFACT_RETRY
+}
+
+/// 默认 15 万 tokens：256k 窗口的约 60%，再大就该压了。
+fn default_compact_tokens() -> u64 {
+    150_000
+}
+
+/// 日志兜底阈值 4 MiB：没有 token 数时，单轮开发/修复日志到这个量级也说明上下文不小。
+fn default_compact_log_bytes() -> u64 {
+    4 * 1024 * 1024
 }
 
 fn default_pm_agent() -> AgentConfig {
@@ -288,6 +332,15 @@ fn default_pm_agent() -> AgentConfig {
 }
 
 fn default_dev_agent() -> AgentConfig {
+    AgentConfig {
+        cli: None,
+        command: Some(CommandSpec::Single("codebuddy".to_string())),
+        model: Some(DEFAULT_DEV_MODEL.to_string()),
+        extra_args: Vec::new(),
+    }
+}
+
+fn default_test_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
         command: Some(CommandSpec::Single("codebuddy".to_string())),
@@ -425,6 +478,15 @@ pub fn normalize(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_role_round_trips() {
+        assert_eq!(Role::parse(" Test "), Some(Role::Test));
+        assert_eq!(Role::Test.as_str(), "test");
+        assert_eq!(Role::Test.label(), "测试");
+        let cfg = Config::default();
+        assert!(cfg.test.model.is_some(), "测试角色要有默认模型");
+    }
 
     #[test]
     fn cli_kind_from_program_handles_common_names() {

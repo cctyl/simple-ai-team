@@ -1,0 +1,7 @@
+# Local-only signing configuration for release builds.
+# Copy to signing.properties (git-ignored) and fill in real values.
+# Never commit signing.properties, the keystore, or passwords.
+RELEASE_STORE_FILE=D:/path/to/test.jks
+RELEASE_STORE_PASSWORD=change-me
+RELEASE_KEY_ALIAS=key0
+RELEASE_KEY_PASSWORD=change-me

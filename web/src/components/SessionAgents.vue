@@ -46,8 +46,10 @@ const saving = ref(false)
 
 const pmCli = ref<CliKind>('pi')
 const devCli = ref<CliKind>('codebuddy')
+const testCli = ref<CliKind>('codebuddy')
 const pmModel = ref('')
 const devModel = ref('')
+const testModel = ref('')
 
 const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [], opencode: [] })
 const refreshing = reactive<Record<CliKind, boolean>>({
@@ -89,6 +91,7 @@ function shortModel(model?: string | null): string {
 
 const pmLabel = computed(() => shortModel(props.task?.pmModel))
 const devLabel = computed(() => shortModel(props.task?.devModel))
+const testLabel = computed(() => shortModel(props.task?.testModel))
 
 /* ---------- 手动压缩：两个角色各一个入口 ---------- */
 
@@ -162,7 +165,7 @@ function positionPop() {
   if (!trigger) return
   const rect = trigger.getBoundingClientRect()
   const width = Math.min(348, window.innerWidth - 16)
-  const estimate = 316
+  const estimate = 430
   const spaceBelow = window.innerHeight - rect.bottom
   const openUp = spaceBelow < estimate + 8 && rect.top > spaceBelow
   const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
@@ -178,8 +181,10 @@ function positionPop() {
 function applyTask(task: Task) {
   pmCli.value = roleCli(task.pmCli, 'pm')
   devCli.value = roleCli(task.devCli, 'dev')
+  testCli.value = roleCli(task.testCli, 'dev')
   pmModel.value = roleModel(task.pmModel)
   devModel.value = roleModel(task.devModel)
+  testModel.value = roleModel(task.testModel)
 }
 
 function syncFromTask() {
@@ -240,7 +245,13 @@ async function save() {
     roleCli(task.devCli, 'dev'),
     roleModel(task.devModel),
   )
-  if (!pm && !dev) {
+  const test = buildPatch(
+    testCli.value,
+    testModel.value,
+    roleCli(task.testCli, 'dev'),
+    roleModel(task.testModel),
+  )
+  if (!pm && !dev && !test) {
     open.value = false
     return
   }
@@ -250,6 +261,7 @@ async function save() {
     const updated = await api.updateTaskAgents(task.id, {
       ...(pm ? { pm } : {}),
       ...(dev ? { dev } : {}),
+      ...(test ? { test } : {}),
     })
     emit('saved', updated)
     open.value = false
@@ -324,8 +336,12 @@ onBeforeUnmount(() => {
           <span class="model-name">{{ pmLabel }}</span>
         </span>
         <span class="agents-row">
-          <span class="role-dot dev">开</span>
+          <span class="role-dot dev">DEV</span>
           <span class="model-name">{{ devLabel }}</span>
+        </span>
+        <span class="agents-row">
+          <span class="role-dot test">TEST</span>
+          <span class="model-name">{{ testLabel }}</span>
         </span>
       </span>
       <svg viewBox="0 0 24 24" class="chev"><path d="M6 9l6 6 6-6" /></svg>
@@ -340,7 +356,7 @@ onBeforeUnmount(() => {
         </header>
 
         <p v-if="locked" class="agents-lock">
-          PM / 开发正在执行：等这一轮结束再换 agent，模型仍可随时更换。
+          有角色正在执行：等这一轮结束再换 agent，模型仍可随时更换。
         </p>
         <p v-else class="agents-unlock">
           agent 可以随时换：换 PM 会重开会话，下一轮把完整聊天记录交给新 agent；
@@ -387,7 +403,7 @@ onBeforeUnmount(() => {
 
         <section class="agent-block">
           <div class="agent-head">
-            <span class="role-dot dev">开发</span>
+            <span class="role-dot dev">DEV</span>
             <span class="agent-role">开发（在项目目录里写代码）</span>
             <button
               type="button"
@@ -421,6 +437,34 @@ onBeforeUnmount(() => {
             placeholder="留空使用 CLI 默认模型"
             @refresh="refreshModels(devCli)"
           />
+        </section>
+
+        <section class="agent-block">
+          <div class="agent-head">
+            <span class="role-dot test">TEST</span>
+            <span class="agent-role">测试（按用例独立验收，与开发会话分开）</span>
+          </div>
+          <div class="cli-switch" :class="{ locked }">
+            <button
+              v-for="option in CLIS"
+              :key="option.value"
+              type="button"
+              class="cli-opt"
+              :class="{ on: testCli === option.value }"
+              :disabled="locked || saving"
+              @click="testCli = option.value"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <ModelCombobox
+            v-model="testModel"
+            :options="modelLists[testCli]"
+            :loading="refreshing[testCli]"
+            placeholder="留空使用 CLI 默认模型"
+            @refresh="refreshModels(testCli)"
+          />
+          <p class="agent-hint">换测试 agent/模型从下一次测试生效；测试会话上下文坏了会换新会话重跑。</p>
         </section>
 
         <p v-if="error" class="agents-error">{{ error }}</p>
@@ -493,6 +537,18 @@ onBeforeUnmount(() => {
 .role-dot.dev {
   background: #dcfce7;
   color: #15803d;
+}
+
+.role-dot.test {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.agent-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+  line-height: 1.5;
 }
 
 .agents-rows {

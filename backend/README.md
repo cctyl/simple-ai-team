@@ -40,14 +40,15 @@ cd backend
 
 cargo run -- doctor                 # 环境自检，不消耗模型额度
 cargo run -- doctor --dir D:\项目    # 顺带检查目录可写
-cargo run -- serve --port 8787      # 启动 Web（只绑 127.0.0.1）
+cargo run -- serve --port 8787      # 启动 Web（默认监听 0.0.0.0，手机端可连）
 ```
 
-打开 `http://127.0.0.1:8787`。前端开发模式：
+打开 `http://127.0.0.1:8787`。同局域网的安卓端填 `http://<电脑IP>:8787`（服务启动时会打印局域网地址）；
+只希望本机访问时加 `--host 127.0.0.1`。前端开发模式：
 
 ```powershell
 cd web
-npm run dev        # 8788，/api 代理到 8787
+npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 ```
 
 另有只读命令：`cargo run -- list`、`cargo run -- show <任务ID>`。
@@ -63,8 +64,9 @@ npm run dev        # 8788，/api 代理到 8787
    - 文档/README/CHANGELOG/文案类 → 自己动手；
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
 4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 退出再后台执行「开发 → 检查」。
-   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。
-5. 检查 PASS 自动交付；FAIL 打回开发，超过 5 次进 `Paused`。
+   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发提示词（`{{HARD_RULES}}`），不只依赖开发去读文件。
+5. 检查 PASS 后，若会话里有 `TESTS.md`，先由独立测试角色执行测试（`report/TEST-<n>.md`）；测试 PASS 才自动交付。测试 FAIL 不交付，回到 PM 规划：改代码 / 改用例 / 接受风险。检查 FAIL 时框架不立刻打回，先让 PM 在检查报告里写《本轮开发指令》（目标 / 上轮问题 / 本轮动作 / 验收 / 剩余）和 `## 决策依据（审计）`，再写「下一步：打回开发 / 结束任务」；普通模式打回超 5 次停止回讨论态，目标模式不设上限。
+   检查报告是 PM 的审计/裁定记录，还包含「PM 对开发提出问题的裁定（审计记录）」「本轮进展判定」「测试用例执行」；框架把《本轮开发指令》原文注入 `dev_fix.md` 的 `{{DEV_INSTRUCTION}}`，开发不需要通读检查报告。指令只写在本轮 `REVIEW-<n>.md` 里，不新增文件。PM 可以在规划环节更新 `HANDOFF.md` / `ASSIGN.md` / `TESTS.md`，但不能改需求、验收标准或源码。
 
 ## 5. 控制接口（PM 用 curl 调用）
 
@@ -73,9 +75,12 @@ npm run dev        # 8788，/api 代理到 8787
 | 方法 | 路径 | 行为 |
 |---|---|---|
 | GET | `/status` | 查询运行态（idle/running/paused/delivered） |
-| POST | `/dev` | 派发开发，`goal` 是任务书正文；运行中 409，`goal` 不足 20 字 400 |
-| POST | `/plan` | 只写三份文档，写完停下等审核；`goal` 作为本次范围写进提示词 |
+| POST | `/dev` | 派发开发，`goal` 是任务书正文；有执行清单时带 `step`（省略自动绑当前步，编号不符 409）；运行中 409，`goal` 不足 20 字 400 |
+| POST | `/plan` | 只写三份文档（复杂任务另出一份 `TESTS.md` 测试用例），写完停下等审核；`goal` 作为本次范围写进提示词 |
 | POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
+| POST | `/steps` | 提交 / 替换执行清单（只提交未完成的部分，已完成的自动保留）；1–20 步 |
+| GET | `/steps/current` | 查当前该做哪一步（第几步 / 共几步 / 标题 / 验收 / 前几步证据）；停止后、换会话后用它接上下文 |
+| POST | `/steps/{n}` | 只接受 `blocked`（写清卡在哪）；`done` 返回 400——完成由框架按检查结论自动标记 |
 | POST | `/pause` | 停掉当前任务；任务已暂停时返回 409（不会「反向解锁」） |
 | POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
 | POST | `/commit` | 受控 git 提交；body 必填 `comment`（一句话说明改了什么，原样作为 commit message） |
@@ -86,6 +91,34 @@ npm run dev        # 8788，/api 代理到 8787
 接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev`、`/plan`、`/prototype`
 的 **202 只代表“已受理/已排队”**，真正执行在本轮聊天结束、PM 退出之后；PM 收到 202
 只能说“已开始/已排队”，不能宣布“已生成/已完成”，完成以框架事件或文件为准。
+
+### 执行清单（与目标模式相互独立）
+
+清单是 PM 自己的分步安排，不交给用户审。任务复杂时 PM 在第一次派开发之前调 `/control/steps`
+提交 3–10 步，每步写「做完是什么样」和验收；框架只记条数与原文，不做语义校验。
+
+- **一步 = 一次能独立验收的派单**：`/dev` 带 `step`（省略自动绑当前步，编号不符 409），
+  任务书头部由框架写「第 n 步 / 共 m 步 + 验收」，**开发只拿到这一步**——需求文档路径与后续
+  步骤都不给它；
+- **完成由框架标记**：检查（+测试）通过后自动把当前步标 `done`（证据 = `REVIEW-n.md`），
+  `/steps/{n}` 只接受 `blocked`；清单没走完不交付，最后一步完成才写 `DELIVERY.md`；
+- 清单和目标模式可以同时用：`pm_goal_check.md` 注入同一份清单，**清单没做完时 `GOAL: DONE` 会被驳回**；
+- 停止开发只暂停清单（当前步退回待做），PM 的聊天提示词里带当前步与上一步证据；
+  用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。
+- **追问不会无声断掉**：每轮清单追问结束后，PM 既没派活也没推进步骤时框架再催一次
+  （最多 2 次，计数在 `state.json.chaseMisses`，真派活 / 标完成一步 / 提交新清单都清零）；
+  连催两次还不派活就写 `last_error` 停下、留一条聊天事件并发 `takeover` 手机通知，等用户发话。
+  判断「已经有活在跑」按任务句柄而不是台账状态：开发从 `/control/dev` 受理到真正落地要等
+  PM 串行门与压缩，这段窗口里状态还是讨论态，再催就会催出一次重复派单（实测把刚压缩好的
+  开发会话顶掉）。
+
+### 测试用例（提示词层，无状态机校验）
+
+复杂任务由 PM 在第一次 `/dev` 前写 `docs/TESTS.md`（`TC-n：` + `对应：AC-n` + 前置/步骤/预期/证据），走文档流程时随三份文档一起产出；提示词里给的是**绝对路径**（`{{TESTS_FILE}}`），因为只给相对路径时 PM 会写到项目目录。检查阶段 `pm_review.md` 要求逐条执行，并在 `REVIEW-n.md` 写「测试用例执行」表。**框架会硬校验**：`TESTS.md` 格式/覆盖不合格按 `artifactRetry` 重试，检查报告漏表或漏判 TC 会补发 `pm_review_tests_remind.md`，仍缺则停止。用例写错或过时只能由规划回合（`pm_replan.md`）修订并留痕，不许为了让用例通过而放宽 AC。
+
+### 独立测试阶段（Testing）
+
+检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，独立会话 `{task}-test`，CLI/模型默认跟随开发、设置面板可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；用例正文直接注入提示词，测试的输入里不出现开发报告/检查报告。`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。测试进程启动失败先自动重试一次，仍失败即停止，不会被当成「测试未通过」触发打回。没有 `TESTS.md` 的简单任务跳过该阶段。
 
 ### 长跑进程（`/exec`）
 
@@ -158,6 +191,17 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
   在后台一直持着任务锁，抢它必然失败）；
 - `target=dev`：要求整条任务空闲，并独占任务锁 + 聊天锁——压开发上下文会打断正在跑的开发。
 
+### 只重跑测试（检查已 PASS）
+
+`POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS、
+只有测试阶段崩了或没写出 `TEST-<n>.md` 时用，不重做开发与检查。校验最近一份 `REVIEW-<n>.md`
+必须是 `CHECK: PASS` 且 `docs/TESTS.md` 存在；受理即 202。测试 PASS 后由框架标完成清单步并交付，
+FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**（测试的输入只有用例、任务书和项目，
+不需要跨轮记忆），旧测试会话上下文坏掉时不会再把坏上下文拖进来。
+
+测试角色也支持**会话级** CLI 与模型：`PUT /api/tasks/{id}/agents` 的 `test` 字段与 pm/dev 同构，
+写入 `state.json` 的 `testCli`/`testModel`；换测试 CLI 会立即换新测试会话，改模型从下一次测试生效。
+
 ## 6. 目录
 
 ```
@@ -169,7 +213,7 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、prompts.jsonl、scheduler.log
 ├── chat.jsonl                user / pm / event / report
 ├── control.token
-└── state.json                状态台账（原子写）
+└── state.json                状态台账（原子写；若只剩 state.json.tmp，加载时按中断恢复并关闭目标模式）
 ```
 
 旧会话的 `docs/iterations/REQ-xxx/` 会自动读取最新的那一份，不需要搬迁。
@@ -193,8 +237,40 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 ## 7. 配置
 
 - `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`extraArgs`，
-  `maxRejectCount`（默认 5）、`artifactRetry`（默认 2）、`settingsDb`。
+  `maxRejectCount`（默认 3）、`maxCapReflections`（默认 2）、`artifactRetry`（默认 2）、`settingsDb`、
+  `compactTokens`（默认 150000）、`compactLogBytes`（默认 4 MiB）。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
+
+### 开发会话自动压缩
+
+框架在**每次派发开发之前**（首次实现与打回修复）按需压缩开发会话：`state.json` 的
+`devContextTokens` 是 CLI 自报的上下文大小（pi 取 `message_update.usage` 的
+`input + cacheRead`，codebuddy 取 `system/usage_update` 的
+`input_tokens + cache_read_input_tokens`）；超过 `compactTokens`，或上一轮开发日志超过
+`compactLogBytes`，就先调一次压缩。压缩失败只记警告、不阻断派单；成功后清空
+`devContextTokens` 并在聊天里留一行（例如「开发上下文已压缩：压缩前约 257216 tokens」）。
+`/control/dev` 遇到 `length`、或开发没写出报告时，会弃用当前开发会话（`start_new_dev_session()`），
+下次派单从新会话开始。
+
+codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + **空 result**，
+判定必须按「有分界即成功」，用 `compact_metadata.pre_tokens` 展示；拿最终文本当判据会误报失败。
+
+### 打回上限后的反思重试
+
+普通模式下打满 `maxRejectCount`（默认 3，即第 3 次打回后不再发起第 4 轮）时，只要
+`capReflections` 还没到 `maxCapReflections`（默认 2），框架会：停回讨论态、清零打回计数、
+换一个全新开发会话，然后压缩一次 PM 会话，再以**用户口吻**发一条追问
+（`prompts/user_cap_reflect.md`，`chat.jsonl` 里 `role=user` + `injected:true`），
+要求 PM 复盘方向、重写方案、重新派单。两次反思后用满仍打回，则停下并提示用户接管。
+反思标记落在 `state.json` 的 `capReflectionPending`，进程重启会补跑。
+
+### 任务通知
+
+`GET /api/notifications?since=<seq>` 返回任务终态通知（`done` / `stopped` / `error` /
+`takeover`），字段 `seq`、`at`、`taskId`、`title`、`kind`、`text`、`statusLabel`，
+按 `seq` 升序；不带 `since` 只返回 `lastSeq`（客户端初始化水位，不回放历史）。
+事件存在 `<配置目录>/data/notifications.jsonl`，保留最近 500 条，供手机端离线补发。
+
 
 **agent 执行没有任何超时。** 一轮 PM 聊天、一轮开发跑多久都由它自己决定，框架不按
 时间自动杀。真卡住了只有两条出路：用户在界面上点暂停，或 PM 调 `/control/stop`。
@@ -240,7 +316,7 @@ opencode 适配的几条硬约束，改动这块代码前先看一眼：
 ## 9. 失败处理
 
 找不到 CLI、启动失败、超时、退出码非 0、文档重试后仍不合格、开发没有报告、
-检查没有 `CHECK` 结论、打回超限 → 进入 `Paused` 并记录原因。
+检查没有 `CHECK` 结论、普通模式打回超限 → 停止并回到讨论态，同时记录原因。
 
 暂停后可聊天、看日志、手动继续；右侧面板有唯一的「暂停 / 继续」按钮。
 

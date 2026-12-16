@@ -1420,8 +1420,13 @@ async function generateContext() {
  *   或 PM 侧长任务（写文档/画原型/检查/说明书）；后端按实际在跑的路由；
  * - `stopDev`：遥测面板开发者卡片上的停止键 → 停开发长任务。
  */
-async function stopTask(target: 'pm' | 'dev') {
+async function stopTask(target: 'pm' | 'dev' | 'test') {
   if (!currentId.value) return
+  // 测试阶段跑在开发整链的句柄里，停止入口只有 PM / 开发两处；这里兜底避免误发请求。
+  if (target === 'test') {
+    notify('测试阶段随开发整链执行，请用 PM 或开发一侧的停止键')
+    return
+  }
   try {
     await api.stopTask(currentId.value, target)
     notify(
@@ -1429,6 +1434,18 @@ async function stopTask(target: 'pm' | 'dev') {
         ? '已请求停止开发，进程会安全终止'
         : '已请求停止 PM，当前这一轮会安全终止',
     )
+    await loadTask(currentId.value)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+/** 用户手动结束执行清单：清单作废，已完成的步骤记录保留。 */
+async function stopPlan() {
+  if (!currentId.value) return
+  try {
+    await api.stopPlan(currentId.value)
+    notify('执行清单已结束')
     await loadTask(currentId.value)
   } catch (error) {
     notifyError(error)
@@ -1664,6 +1681,7 @@ onUnmounted(() => {
       @open-diff="openDiff"
       @open-dir="openArtifactDir"
       @stop-agent="stopTask($event)"
+      @stop-plan="stopPlan"
       @open-settings="openSettings('skills')"
     />
 

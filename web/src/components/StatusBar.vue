@@ -30,6 +30,7 @@ const text = computed(() => {
   // 先看在不在干活：交付过的会话照样能再聊一轮、再派一次开发。
   const job = task.job
   if (job) {
+    if (job.agent === 'test') return `测试执行中 · 已 ${humanDuration(job.elapsedSec)}`
     return `${job.label} · 已 ${humanDuration(job.elapsedSec)}`
   }
   // 聊天回复不登记 job、也不改状态，只看 status 会得出「空闲」，PM 明明在干活。

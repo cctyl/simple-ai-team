@@ -179,14 +179,39 @@ async fn codebuddy_compact(
     if let Some(err) = result.error {
         bail!("{err}");
     }
-
-    let summary_chars = result.final_text.chars().count();
-    if summary_chars == 0 {
-        bail!("codebuddy 没有返回摘要（{}）", result.describe_failure());
-    }
     Ok(CompactReport {
-        detail: format!("摘要 {summary_chars} 字"),
+        detail: codebuddy_compact_detail(
+            result.usage.compacted,
+            result.usage.compact_pre_tokens,
+            &result.final_text,
+        )?,
     })
+}
+
+/// 判定 codebuddy `/compact` 的结果。
+///
+/// 新版（2.x，changelog #167501）成功时只发 `system/compact_boundary` + 空 `result`，
+/// 再拿最终文本当成功判据会误报失败；老版本则把摘要放在最终文本里。
+/// 有分界 = 一定成功；没分界但有文本 = 老版本摘要（或阻断原因）；都没有才算失败。
+fn codebuddy_compact_detail(
+    compacted: bool,
+    pre_tokens: Option<u64>,
+    final_text: &str,
+) -> Result<String> {
+    if compacted {
+        return Ok(match pre_tokens {
+            Some(tokens) => format!("压缩前约 {tokens} tokens"),
+            None => "上下文已压缩".to_string(),
+        });
+    }
+    let text = final_text.trim();
+    if text.is_empty() {
+        bail!("codebuddy 没有返回压缩结果（未见压缩分界）");
+    }
+    if text.contains("阻断") || text.to_ascii_lowercase().contains("blocked") {
+        bail!("codebuddy 未压缩：{}", one_line(text, 200));
+    }
+    Ok(format!("摘要 {} 字", text.chars().count()))
 }
 
 /// OpenCode 的压缩请求只是「受理」：接口立刻返回一条 `type=compaction` 的消息，
@@ -309,4 +334,30 @@ fn compact_detail(message: &Value) -> String {
         return format!("摘要 {summary_chars} 字");
     }
     "上下文已压缩".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 新版 codebuddy 成功时只发压缩分界、result 为空：必须判成功，并用 pre_tokens 展示。
+    #[test]
+    fn codebuddy_compact_accepts_boundary_with_empty_result() {
+        let detail = codebuddy_compact_detail(true, Some(257_216), "").unwrap();
+        assert!(detail.contains("257216"), "{detail}");
+        assert_eq!(
+            codebuddy_compact_detail(true, None, "").unwrap(),
+            "上下文已压缩"
+        );
+    }
+
+    /// 没有分界又没有文本才是失败；阻断原因要原样报出来；老版本的摘要仍算成功。
+    #[test]
+    fn codebuddy_compact_reports_blocked_or_empty() {
+        assert!(codebuddy_compact_detail(false, None, "  ").is_err());
+        let err = codebuddy_compact_detail(false, None, "压缩被 PreCompact Hook 阻断").unwrap_err();
+        assert!(err.to_string().contains("未压缩"), "{err}");
+        let detail = codebuddy_compact_detail(false, None, "这是一段压缩摘要").unwrap();
+        assert!(detail.contains("摘要"), "{detail}");
+    }
 }

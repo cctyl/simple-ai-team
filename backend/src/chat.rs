@@ -23,6 +23,14 @@ pub struct ChatMessage {
     /// 聊天记录与消息长度都不会被 base64 撑爆。老记录同样默认空数组。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// 框架代用户发的追问（打回到上限后的「停下来反思」）：`role` 仍是 user，
+    /// 界面照用户消息显示，但台账里留痕——它不进需求归档，也方便排查是谁说的。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ChatMessage {
@@ -33,6 +41,7 @@ impl ChatMessage {
             at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             files: Vec::new(),
             images: Vec::new(),
+            injected: false,
         }
     }
 
@@ -198,7 +207,7 @@ pub fn transcript(messages: &[ChatMessage], limit: usize) -> String {
 pub fn requirement_dump(messages: &[ChatMessage]) -> String {
     messages
         .iter()
-        .filter(|msg| msg.role == "user")
+        .filter(|msg| msg.role == "user" && !msg.injected)
         .map(|msg| {
             let text = msg.text.trim();
             if msg.images.is_empty() {
@@ -251,6 +260,23 @@ mod tests {
                 .unwrap();
         assert!(old.files.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("files"));
+    }
+
+    /// 框架代用户发的反思追问：不进需求归档，也没有图片。
+    #[test]
+    fn injected_messages_stay_out_of_requirement_dump() {
+        let mut injected = ChatMessage::new("user", "试了 3 次都不行，反思一下");
+        injected.injected = true;
+        let normal = ChatMessage::new("user", "做一个记账页面");
+        let dump = requirement_dump(&[normal, injected.clone()]);
+        assert!(dump.contains("做一个记账页面"));
+        assert!(!dump.contains("反思一下"));
+
+        // 标记只在真的为 true 时才写进 chat.jsonl，旧记录/普通消息不受影响。
+        let line = serde_json::to_string(&injected).unwrap();
+        assert!(line.contains("\"injected\":true"));
+        let plain = ChatMessage::new("user", "普通消息");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("injected"));
     }
 
     /// 回归：首条用户消息超过旧实现 16KB 的缓冲区时会被截成半行解析失败，

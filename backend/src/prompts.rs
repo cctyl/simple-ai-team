@@ -6,13 +6,33 @@ pub const PM_PROTOTYPE: &str = include_str!("../prompts/pm_prototype.md");
 /// 项目说明书（`AGENTS.md`）：PM 通读项目后产出给 AI 的上下文文件。
 pub const PM_CONTEXT: &str = include_str!("../prompts/pm_context.md");
 pub const PM_REVIEW: &str = include_str!("../prompts/pm_review.md");
+/// 检查不通过后的规划环节：PM 在检查报告里写《本轮开发指令》与“下一步”。
+pub const PM_REPLAN: &str = include_str!("../prompts/pm_replan.md");
 pub const PM_RECHECK: &str = include_str!("../prompts/pm_recheck.md");
 pub const PM_REVIEW_REMIND: &str = include_str!("../prompts/pm_review_remind.md");
+/// 检查报告缺「测试用例执行」表时要求 PM 补写（TESTS.md 存在才触发）。
+pub const PM_REVIEW_TESTS_REMIND: &str = include_str!("../prompts/pm_review_tests_remind.md");
+/// TESTS.md 校验不合格时注入检查提示词：本轮按 AC 自查并记录「用例需修订」。
+pub const PM_TESTS_INVALID: &str = include_str!("../prompts/pm_tests_invalid.md");
+/// 测试报告缺失/缺结论时要求测试补写（只发一次）。
+pub const TEST_REMIND: &str = include_str!("../prompts/test_remind.md");
+/// 测试未通过时的规划补充说明：检查已 PASS，只针对测试失败做决定。
+pub const PM_TEST_FAIL_NOTE: &str = include_str!("../prompts/pm_test_fail_note.md");
 pub const PM_DELIVER: &str = include_str!("../prompts/pm_deliver.md");
 /// 目标模式：长任务结束后追问 PM「目标达成了吗」，它据此决定派活还是宣告达成。
 pub const PM_GOAL_CHECK: &str = include_str!("../prompts/pm_goal_check.md");
+/// 执行清单：没有目标模式时，长任务结束后按清单提醒 PM 推进当前步。
+pub const PM_PLAN_CHECK: &str = include_str!("../prompts/pm_plan_check.md");
+/// 执行清单片段：清单表 + 当前步 + 标卡住/改清单的调用方式。
+pub const PLAN_BLOCK: &str = include_str!("../prompts/plan_block.md");
+/// 本轮范围片段：第几步 / 共几步、标题、验收、「只做这一步」。
+pub const STEP_BRIEF: &str = include_str!("../prompts/step_brief.md");
+/// 检查范围片段：有清单时本轮只判当前步，后续步没做不算不通过。
+pub const REVIEW_STEP_SCOPE: &str = include_str!("../prompts/review_step_scope.md");
 pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
+/// 独立测试阶段：按 `TESTS.md` 逐条执行并写 `report/TEST-<n>.md`。
+pub const TEST_EXEC: &str = include_str!("../prompts/test_exec.md");
 
 /// 片段模板：由 orchestrator 按运行时状态选择或追加。正文同样只存在于 md，
 /// 代码只负责判断「发不发、发哪份」并填占位符；索引见 backend/prompts/index.md。
@@ -21,6 +41,8 @@ pub const CHAT_ACTION_RULE_READONLY: &str = include_str!("../prompts/chat_action
 pub const CHAT_DOC_RULE_WRITABLE: &str = include_str!("../prompts/chat_doc_rule_writable.md");
 /// 目标模式进行中的聊天提醒：PM 在聊天里不许宣布「已完成」，进度以目标追问为准。
 pub const CHAT_GOAL_NOTE: &str = include_str!("../prompts/chat_goal_note.md");
+/// 执行清单进行中的聊天提醒：清单没做完时不许在聊天里宣布全部完成。
+pub const CHAT_PLAN_NOTE: &str = include_str!("../prompts/chat_plan_note.md");
 pub const CHAT_RETRY_NOTE: &str = include_str!("../prompts/chat_retry_note.md");
 pub const BACKGROUND_RULE: &str = include_str!("../prompts/background_rule.md");
 pub const CONTROL_RULE: &str = include_str!("../prompts/control_rule.md");
@@ -38,6 +60,11 @@ pub const SKILL_BRIEF: &str = include_str!("../prompts/skill_brief.md");
 /// 空清单时的技能段：明确告诉 agent「本项目没启用技能」，
 /// 否则被问「你有什么技能」时它会拿自己的内置能力瞎答。
 pub const SKILL_NONE: &str = include_str!("../prompts/skill_brief_none.md");
+/// 打回到上限后，框架「以用户口吻」发进聊天的那句追问。
+///
+/// 它不是系统提示词：PM 看到的就是一条普通用户消息（`chat_injected` 只多写
+/// 一个 `injected` 标记，不进需求归档），所以措辞必须是用户会说的话。
+pub const USER_CAP_REFLECT: &str = include_str!("../prompts/user_cap_reflect.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
@@ -54,6 +81,7 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
 /// 每个占位符注入了什么。`text` 是真正发给 agent 的正文；调用方往正文
 /// 追加片段模板（如重试原因、交付边界）时直接改 `text`，记录里以
 /// 主模板名为准，追加部分在全文里本来就能看到。
+#[derive(Clone)]
 pub struct RenderedPrompt {
     pub template: &'static str,
     pub vars: Vec<(String, String)>,
@@ -91,6 +119,7 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("TESTS_FILE", "D:/proj/.ai-team/task-1/docs/TESTS.md"),
                 ("PROTOTYPE_DIR", "D:/proj/docs/prototype"),
                 ("STATUS", "需求讨论中"),
                 ("TASK_ID", "task-1"),
@@ -99,6 +128,7 @@ mod tests {
                 ("DOC_EDIT_RULE", "RULE-DOC"),
                 ("ACTION_RULE", "RULE-ACTION"),
                 ("GOAL_NOTE", "GOAL-NOTE"),
+                ("PLAN_NOTE", "PLAN-NOTE"),
                 ("SKILL_BRIEF", "SKILL-BRIEF"),
                 ("RECENT", "RECENT"),
                 ("HISTORY", "HISTORY"),
@@ -120,11 +150,222 @@ mod tests {
                 ("TASK_DIR", "D:/proj/.ai-team/task-1"),
                 ("WORK_DIR", "D:/proj"),
                 ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
+                ("TESTS_FILE", "D:/proj/.ai-team/task-1/docs/TESTS.md"),
                 ("GOAL", "G"),
             ],
         );
         assert!(rendered.contains("D:/proj/.ai-team/task-1/docs/ACCEPTANCE.md"));
         assert!(!rendered.contains("{{"));
+    }
+
+    #[test]
+    fn replan_prompt_carries_next_step_and_boundaries() {
+        let rendered = render(
+            PM_REPLAN,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "D/TESTS.md"),
+                ("TEST_FILE", "R/TEST-1.md"),
+                ("ASSIGN_FILE", "AF"),
+                ("REVIEW_FILE", "RF"),
+                ("REPORT_FILE", "RP"),
+                ("PREV_REVIEW_FILE", "PRF"),
+                ("PREV_REPORT_FILE", "PRP"),
+                ("GOAL", "G"),
+            ],
+        );
+        assert!(rendered.contains("## 本轮开发指令"));
+        assert!(rendered.contains("## 决策依据（审计）"));
+        assert!(rendered.contains("### 本轮只做"));
+        assert!(rendered.contains("### 怎么做"));
+        assert!(rendered.contains("### 验收"));
+        assert!(rendered.contains("### 不要做"));
+        assert!(rendered.contains("1,200 字"));
+        assert!(rendered.contains("下一步：打回开发"));
+        assert!(rendered.contains("下一步：结束任务"));
+        assert!(rendered.contains("不要改源码、需求文档、验收标准"));
+        assert!(!rendered.contains("{{"));
+    }
+
+    /// 开发提示词走一页 + 四段报告；报告不再要求八段大表。
+    #[test]
+    fn dev_prompts_use_four_section_report() {
+        let fix = render(
+            DEV_FIX,
+            &[
+                ("REJECT_COUNT", "2"),
+                ("DEV_INSTRUCTION", "DI"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REVIEW_FILE", "RF"),
+                ("REPORT_FILE", "R"),
+                ("PREV_REPORT_FILE", "PR"),
+                ("HARD_RULES", "禁止自建工具链"),
+                ("BACKGROUND_RULE", "B"),
+            ],
+        );
+        assert!(fix.contains("## 本轮做了什么"));
+        assert!(fix.contains("## 证据"));
+        assert!(fix.contains("## 没做完 / 卡住"));
+        assert!(fix.contains("## 需要 PM 决定"));
+        assert!(!fix.contains("## 对开发指令的落实"));
+        assert!(!fix.contains("## 下一轮建议"));
+
+        let implement = render(
+            DEV_IMPLEMENT,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("ASSIGN_FILE", "AF"),
+                ("REPORT_FILE", "R"),
+                ("HARD_RULES", "禁止自建工具链"),
+                ("BACKGROUND_RULE", "B"),
+            ],
+        );
+        assert!(implement.contains("## 做了什么"));
+        assert!(implement.contains("## AC 完成情况"));
+        assert!(implement.contains("## 证据 / 运行方式"));
+        assert!(implement.contains("## 没做完 / 需要 PM 决定"));
+        assert!(!implement.contains("## 下一轮建议"));
+        assert!(!implement.contains("## 完成清单"));
+    }
+
+    /// 截图类 AC 必须检查界面元素，不能只凭数值放行。
+    #[test]
+    fn review_prompt_requires_visual_completeness() {
+        let rendered = render(
+            PM_REVIEW,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "D/TESTS.md"),
+                ("ASSIGN_FILE", "AF"),
+                ("REPORT_FILE", "R"),
+                ("PREV_REPORT_FILE", "PR"),
+                ("PREV_REVIEW_FILE", "PV"),
+                ("REVIEW_DIR", "RD"),
+                ("REVIEW_NO", "1"),
+                ("VERDICT", "PASS"),
+                ("STEP_SCOPE", "SCOPE"),
+            ],
+        );
+        assert!(rendered.contains("截图类 AC"));
+        assert!(rendered.contains("软键"));
+        assert!(rendered.contains("状态栏"));
+        assert!(rendered.contains("数值达标但界面不完整"));
+        assert!(!rendered.contains("{{"));
+    }
+
+    /// 执行清单：完成由框架按检查结论标记，PM 不再打勾；一次只推进当前步。
+    #[test]
+    fn plan_prompts_forbid_manual_done_and_split_steps() {
+        let block = render(
+            PLAN_BLOCK,
+            &[
+                ("BASE", "http://b/control"),
+                ("TOKEN", "tk"),
+                ("PLAN_TABLE", "| 1 | 步骤 | AC-1 | 待做 |"),
+                ("PLAN_DONE", "1"),
+                ("PLAN_TOTAL", "3"),
+                ("STEP_ID", "2"),
+                ("STEP_TITLE", "实现登录"),
+                ("STEP_AC", "AC-2"),
+                ("STEP_EVIDENCE", "report/REVIEW-1.md"),
+            ],
+        );
+        assert!(block.contains("http://b/control/steps/2"));
+        assert!(block.contains("完成由框架按检查结论自动标记"));
+        assert!(block.contains(r#""status":"blocked""#));
+        assert!(block.contains("未完成的部分"));
+        assert!(
+            !block.contains("evidence"),
+            "清单片段不该再教 PM 手工打勾带证据"
+        );
+        assert!(!block.contains("{{"));
+
+        let plan = render(
+            PM_PLAN_CHECK,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("PLAN_BLOCK", &block),
+                ("RECENT", "E"),
+                ("HISTORY", "H"),
+            ],
+        );
+        assert!(plan.contains("一次只派一步"));
+        assert!(plan.contains("不要自己调"));
+        assert!(!plan.contains("{{"));
+    }
+
+    /// 复杂任务必须先拆执行清单，简单任务才直接派单；这条判据写死在聊天主提示词里。
+    #[test]
+    fn chat_prompt_gates_complex_tasks_behind_plan() {
+        assert!(PM_CHAT.contains("会不会跑第二轮"));
+        assert!(PM_CHAT.contains("根因不明要先复现/定位"));
+        assert!(PM_CHAT.contains("拿不准时按复杂处理"));
+        assert!(PM_CHAT.contains("已知道改哪里"));
+        assert!(CONTROL_RULE.contains("根因不明要先复现/定位"));
+    }
+
+    /// 复杂任务必须随需求一起写测试用例，检查阶段必须逐条执行。
+    #[test]
+    fn complex_tasks_require_written_test_cases() {
+        for template in [PM_CHAT, PM_DOCS, PM_REVIEW, PM_REPLAN, CONTROL_RULE] {
+            assert!(
+                template.contains("TESTS_FILE"),
+                "模板没有给测试用例的绝对路径占位符：{:?}",
+                &template[..template.len().min(40)]
+            );
+        }
+        assert!(PM_DOCS.contains("TC-1"));
+        assert!(PM_REVIEW.contains("测试用例执行"));
+        assert!(CONTROL_RULE.contains("TC-<n>"));
+        assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
+    }
+
+    /// 开发提示词直接注入任务书「硬约束」，不再只丢一条任务书路径。
+    #[test]
+    fn dev_prompts_inject_hard_rules() {
+        assert!(DEV_IMPLEMENT.contains("{{HARD_RULES}}"));
+        assert!(DEV_FIX.contains("{{HARD_RULES}}"));
+        assert!(CONTROL_RULE.contains("硬约束"));
+        assert!(CONTROL_RULE.contains("new_session: true"));
+    }
+
+    /// 报告必须在「没做完」时也落盘：这条规则在精简提示词时被删过，
+    /// 结果是长任务开发跑到底也不写报告，框架永远进不了检查/测试。
+    #[test]
+    fn dev_prompts_require_report_even_when_unfinished() {
+        assert!(DEV_IMPLEMENT.contains("无论有没有做完"));
+        assert!(DEV_IMPLEMENT.contains("没写报告就等于本轮没发生"));
+        assert!(DEV_FIX.contains("无论有没有修完"));
+        assert!(DEV_FIX.contains("没写报告就等于本轮没发生"));
+    }
+
+    /// 测试阶段提示词：用例正文直接注入、逐条执行、只写测试报告、结论行固定。
+    #[test]
+    fn test_stage_prompt_executes_each_case() {
+        assert!(TEST_EXEC.contains("逐条"));
+        assert!(TEST_EXEC.contains("{{TESTS_CONTENT}}"));
+        assert!(TEST_EXEC.contains("CHECK: {{VERDICT}}"));
+        assert!(TEST_REMIND.contains("{{TEST_FILE}}"));
+        assert!(PM_TEST_FAIL_NOTE.contains("不要改它"));
+    }
+
+    /// 测试用例硬校验用的两个补写/注入模板必须存在且占位符正确。
+    #[test]
+    fn tests_enforcement_prompts_are_present() {
+        assert!(PM_REVIEW_TESTS_REMIND.contains("{{MISSING}}"));
+        assert!(PM_REVIEW_TESTS_REMIND.contains("测试用例执行"));
+        assert!(PM_TESTS_INVALID.contains("{{REASONS}}"));
+        assert!(PM_TESTS_INVALID.contains("用例需修订"));
     }
 
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
@@ -134,8 +375,13 @@ mod tests {
             ("TASK_DIR", "T"),
             ("WORK_DIR", "W"),
             ("DOCS_DIR", "D"),
+            ("TESTS_FILE", "D/TESTS.md"),
+            ("TESTS_CONTENT", "# 测试用例\n- TC-1：登录后能进列表"),
             ("REVIEW_DIR", "R"),
             ("REVIEW_FILE", "F"),
+            ("DEV_INSTRUCTION", "DI"),
+            ("PREV_REVIEW_FILE", "PF"),
+            ("PREV_REPORT_FILE", "PR"),
             ("ASSIGN_FILE", "AF"),
             ("TITLE", "I"),
             ("REASON", "N"),
@@ -149,6 +395,7 @@ mod tests {
             ("DOC_EDIT_RULE", "1"),
             ("ACTION_RULE", "2"),
             ("GOAL_NOTE", "G"),
+            ("PLAN_NOTE", "P"),
             ("SKILL_BRIEF", "3"),
             ("REJECT_COUNT", "4"),
             ("REVIEW_NO", "5"),
@@ -161,6 +408,7 @@ mod tests {
             ("EXISTING_RULE", "X"),
             ("BACKGROUND_RULE", "B"),
             ("REPORT_FILE", "report/REPORT-1.md"),
+            ("HARD_RULES", "禁止自建工具链"),
             ("PREV_REPORT_FILE", "report/REPORT-1.md"),
             ("FIRST_REPORT_FILE", "report/REPORT-1.md"),
             ("BASE", "http://base"),
@@ -169,11 +417,29 @@ mod tests {
             ("BYTES", "123"),
             ("INDEX", "1"),
             ("PATH", "p.png"),
+            ("MISSING", "TC-2"),
+            ("REASONS", "TESTS.md 不合格"),
+            ("TEST_FILE", "T/TEST-1.md"),
+            ("TEST_NO", "1"),
             ("IMAGE_ENTRIES", "1. p.png\n"),
             (
                 "SKILL_LIST",
                 "- tdd — 先写测试（D:/p/.ai-team/skills/tdd/SKILL.md）",
             ),
+            ("PLAN_BLOCK", "PLAN-BLOCK"),
+            ("STEP_BRIEF", "STEP-BRIEF"),
+            ("STEP_SCOPE", "STEP-SCOPE"),
+            ("PLAN_TABLE", "| 1 | 步骤 | AC-1 | 待做 |"),
+            ("PLAN_DONE", "1"),
+            ("PLAN_TOTAL", "3"),
+            ("STEP_ID", "2"),
+            ("STEP_TOTAL", "3"),
+            ("STEP_TITLE", "实现登录"),
+            ("STEP_AC", "AC-2"),
+            ("STEP_EVIDENCE", "report/REVIEW-1.md"),
+            ("DONE", "1"),
+            ("TOTAL", "3"),
+            ("REJECTS", "3"),
         ];
         for template in [
             PM_CHAT,
@@ -181,16 +447,27 @@ mod tests {
             PM_PROTOTYPE,
             PM_CONTEXT,
             PM_REVIEW,
+            PM_REPLAN,
             PM_RECHECK,
             PM_REVIEW_REMIND,
+            PM_REVIEW_TESTS_REMIND,
+            PM_TESTS_INVALID,
+            TEST_EXEC,
+            TEST_REMIND,
+            PM_TEST_FAIL_NOTE,
             PM_DELIVER,
             PM_GOAL_CHECK,
+            PM_PLAN_CHECK,
+            PLAN_BLOCK,
+            STEP_BRIEF,
+            REVIEW_STEP_SCOPE,
             DEV_IMPLEMENT,
             DEV_FIX,
             CHAT_DOC_RULE_READONLY,
             CHAT_ACTION_RULE_READONLY,
             CHAT_DOC_RULE_WRITABLE,
             CHAT_GOAL_NOTE,
+            CHAT_PLAN_NOTE,
             CHAT_RETRY_NOTE,
             BACKGROUND_RULE,
             CONTROL_RULE,
@@ -205,6 +482,7 @@ mod tests {
             CONTEXT_EXISTING_CREATE,
             SKILL_BRIEF,
             SKILL_NONE,
+            USER_CAP_REFLECT,
         ] {
             let rendered = render(template, &vars);
             assert!(
@@ -236,6 +514,7 @@ mod tests {
                 ("TOKEN", "tk"),
                 ("DOCS_DIR", "D"),
                 ("TASK_DIR", "T"),
+                ("TESTS_FILE", "T/D/TESTS.md"),
                 ("BACKGROUND_RULE", &bg),
             ],
         );
@@ -251,5 +530,100 @@ mod tests {
         assert!(boundary.contains("`W` 里的源码"));
         assert!(boundary.contains("`T/docs`"));
         assert!(boundary.contains("`R`"));
+    }
+
+    /// 开发只看任务书：需求文档、用户原话、用例都不进开发提示词。
+    #[test]
+    fn dev_prompts_do_not_reference_requirement_docs() {
+        for template in [DEV_IMPLEMENT, DEV_FIX] {
+            for forbidden in [
+                "REQUIREMENT",
+                "ACCEPTANCE",
+                "HANDOFF",
+                "DOCS_DIR",
+                "用户原话",
+            ] {
+                assert!(
+                    !template.contains(forbidden),
+                    "开发提示词不该出现 {forbidden}（实测会诱导它去读文档）"
+                );
+            }
+            assert!(template.contains("{{STEP_BRIEF}}"));
+        }
+    }
+
+    /// 本轮范围片段：条数与验收直接可读，且要求只做这一步。
+    #[test]
+    fn step_brief_names_the_current_step() {
+        let brief = render(
+            STEP_BRIEF,
+            &[
+                ("STEP_ID", "2"),
+                ("STEP_TOTAL", "5"),
+                ("STEP_TITLE", "删除班级带二次确认"),
+                ("STEP_AC", "AC-3"),
+            ],
+        );
+        assert!(brief.contains("第 2 步 / 共 5 步"));
+        assert!(brief.contains("删除班级带二次确认"));
+        assert!(brief.contains("AC-3"));
+        assert!(brief.contains("只做这一步"));
+        assert!(!brief.contains("{{"));
+
+        let scope = render(
+            REVIEW_STEP_SCOPE,
+            &[
+                ("STEP_ID", "2"),
+                ("STEP_TOTAL", "5"),
+                ("STEP_TITLE", "删除班级带二次确认"),
+                ("STEP_AC", "AC-3"),
+            ],
+        );
+        assert!(scope.contains("只判定这一步"));
+        assert!(scope.contains("不能因为整个功能没做完就判不通过"));
+        assert!(!scope.contains("{{"));
+    }
+
+    /// 测试只吃用例：开发报告、检查报告不许进入测试的输入。
+    ///
+    /// 实测把报告路径递给测试，它就会去读（`[test] read REPORT-2.md`），
+    /// 于是「独立验收」被开发的自述污染。
+    #[test]
+    fn test_prompt_never_mentions_dev_or_review_reports() {
+        let content = "# 测试用例\n- TC-1：登录后能进列表";
+        let exec = render(
+            TEST_EXEC,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TESTS_CONTENT", content),
+                ("ASSIGN_FILE", "T/A.md"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("TEST_NO", "1"),
+                ("SKILL_BRIEF", "S"),
+            ],
+        );
+        assert!(exec.contains(content), "测试用例正文必须直接注入提示词");
+        for forbidden in ["REPORT", "REVIEW", "检查报告", "开发报告"] {
+            assert!(
+                !exec.contains(forbidden),
+                "测试提示词不该出现 {forbidden}，实测会诱导测试去读报告"
+            );
+        }
+
+        let remind = render(
+            TEST_REMIND,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("TEST_NO", "1"),
+            ],
+        );
+        assert!(!remind.contains("REVIEW"));
+        assert!(!remind.contains("REPORT"));
     }
 }
