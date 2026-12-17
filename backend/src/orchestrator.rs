@@ -7,7 +7,8 @@
 //! PM 侧长任务仍等 PM 聊天轮次收尾后执行。本模块只负责"执行"，
 //! 不关心谁触发。
 
-use crate::agent::{self, AgentCommandPlan, AgentInvocation, AgentKind, AgentRunResult, Session};
+use crate::acp::{SendTurnRequest, SessionManager};
+use crate::agent::{AgentKind, AgentRunResult};
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
@@ -39,9 +40,15 @@ pub fn session_agent_cfg(
     let mut cfg = base.clone();
     let fallback = role.default_cli();
     let cli = cli.unwrap_or_else(|| base.cli_kind(fallback));
-    // 绑定的 CLI 与配置里的命令不是同一个程序时丢掉命令，让自动探测接管，
-    // 否则会把 pi 的参数喂给 codebuddy（反之亦然）。
-    if cfg.cli_kind(fallback) != cli {
+    // 只有能明确认出命令属于另一个 CLI 时才丢掉命令，让自动探测接管；
+    // `["node", "d:/.../pi-acp/dist/index.js"]` 这类自定义命令认不出 CLI，必须原样保留。
+    let command_cli = cfg
+        .command
+        .as_ref()
+        .and_then(|spec| spec.parts().into_iter().next())
+        .and_then(|head| CliKind::from_program(head.trim()));
+    let configured_cli = cfg.cli.or(command_cli).unwrap_or(fallback);
+    if configured_cli != cli {
         cfg.command = None;
     }
     cfg.cli = Some(cli);
@@ -64,8 +71,10 @@ pub fn session_agent_cfg(
 fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
+    next.test_cli = disk.test_cli;
     next.pm_model = disk.pm_model.clone();
     next.dev_model = disk.dev_model.clone();
+    next.test_model = disk.test_model.clone();
     next.goal = disk.goal.clone();
     let disk_plan_newer = match (&next.plan, &disk.plan) {
         (Some(mine), Some(theirs)) => theirs.updated_at > mine.updated_at,
@@ -94,6 +103,8 @@ pub struct Runner {
     control_url: String,
     /// 同一会话的 PM 串行锁：避免「只读聊天」和「后台复审」同时调用同一个 PM 会话。
     pm_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// ACP 会话管理器（常驻会话、transcript、SSE）。由 server 注入；测试可不接。
+    sessions: Option<Arc<SessionManager>>,
 }
 
 /// 测试阶段结果：只有 `Failed` 才允许进入 PM 裁决。
@@ -205,7 +216,77 @@ impl Runner {
             chat_mode: false,
             control_url,
             pm_gate: None,
+            sessions: None,
         }
+    }
+
+    pub fn set_sessions(&mut self, sessions: Arc<SessionManager>) {
+        self.sessions = Some(sessions);
+    }
+
+    /// 从角色会话窗口直接发一条用户消息到对应 ACP 会话（原样发送，不包固定提示词）。
+    /// 队列由 SessionManager 按会话 FIFO 串行，不会与框架阶段 turn 并发。
+    pub async fn send_role_prompt(
+        &mut self,
+        kind: AgentKind,
+        message: &str,
+    ) -> Result<AgentRunResult> {
+        let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
+        let brief = match kind {
+            AgentKind::Pm => self.pm_brief()?,
+            AgentKind::Dev => self.dev_brief()?,
+            AgentKind::Test => self.test_brief()?,
+        };
+        let result = sessions
+            .send_turn(
+                &self.cfg,
+                &self.ws,
+                &self.state,
+                kind,
+                SendTurnRequest {
+                    prompt: message.to_string(),
+                    source: "user".to_string(),
+                    stage: "manual".to_string(),
+                    template: "USER_MESSAGE".to_string(),
+                    vars: Vec::new(),
+                    brief,
+                    reporter: self.reporter.clone(),
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await?;
+        if let Some(id) = result.session_id.clone() {
+            let changed = match kind {
+                AgentKind::Pm => {
+                    if self.state.pm_session_id != id {
+                        self.state.pm_session_id = id.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                AgentKind::Dev => {
+                    if self.state.dev_session_id.as_deref() != Some(id.as_str()) {
+                        self.state.set_dev_session(Some(id.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                AgentKind::Test => {
+                    if self.state.test_session_id.as_deref() != Some(id.as_str()) {
+                        self.state.set_test_session(Some(id.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed {
+                self.save()?;
+            }
+        }
+        Ok(result)
     }
 
     pub fn set_cancel(&mut self, cancel: watch::Receiver<Option<String>>) {
@@ -469,14 +550,15 @@ impl Runner {
     /// 只是保养，不阻断派单：压缩失败记一条警告继续；压缩成功在聊天里留一行。
     /// 会话没建立、或两个指标都没超阈值时直接跳过。
     async fn compact_dev_if_needed(&mut self, stage: &str) {
-        let Some(session_id) = self
+        let has_session = self
             .state
             .dev_session_id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-        else {
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty());
+        if !has_session {
             return;
-        };
+        }
         let token_threshold = self.cfg.config.compact_tokens;
         if token_threshold == 0 {
             return;
@@ -497,31 +579,35 @@ impl Runner {
                 self.cfg.config.compact_log_bytes / 1024 / 1024
             )
         };
-        let cfg = self.agent_cfg(Role::Dev);
-        let cli = cfg.cli_kind(CliKind::Codebuddy);
         self.reporter.info(&format!("派发前压缩开发会话：{reason}"));
-        match crate::agent::compact::run(
-            cli,
-            AgentKind::Dev,
-            &cfg,
-            &self.ws.code_dir(),
-            &session_id,
-            None,
-            std::time::Duration::from_secs(600),
-            &self.ws.logs_dir(),
-            &self.reporter,
-            stage,
-        )
-        .await
+        // 用 agent 原生命令 `/compact` 在同一个 ACP 会话里压缩，不再另起无头进程。
+        let rendered = prompts::RenderedPrompt {
+            template: "NATIVE_COMMAND",
+            vars: Vec::new(),
+            text: "/compact".to_string(),
+        };
+        match self
+            .run_dev(&format!("compact-dev-{stage}"), rendered)
+            .await
         {
-            Ok(report) => {
-                let text = format!("开发上下文已压缩：{}（{reason}）", report.detail);
+            Ok(result) if !result.cancelled && result.error.is_none() => {
+                let detail = if result.final_text.trim().is_empty() {
+                    "完成".to_string()
+                } else {
+                    protocol::one_line(result.final_text.trim(), 120)
+                };
+                let text = format!("开发上下文已压缩：{detail}（{reason}）");
                 self.reporter.info(&text);
                 self.append_event(&text);
                 // 压缩后的真实大小要等下一轮 CLI 上报，这里先清掉旧值。
                 self.state.dev_context_tokens = None;
                 self.state.dev_compacted_at = Some(timestamp());
                 let _ = self.save();
+            }
+            Ok(result) => {
+                let why = result.error.unwrap_or_else(|| "已取消".to_string());
+                self.reporter
+                    .warn(&format!("开发上下文压缩失败，继续派单：{why}"));
             }
             Err(err) => {
                 self.reporter
@@ -530,38 +616,8 @@ impl Runner {
         }
     }
 
-    fn pm_cli(&self) -> CliKind {
-        self.agent_cfg(Role::Pm).cli_kind(CliKind::Pi)
-    }
-
-    fn dev_cli(&self) -> CliKind {
-        self.agent_cfg(Role::Dev).cli_kind(CliKind::Codebuddy)
-    }
-
     fn test_cli(&self) -> CliKind {
         self.agent_cfg(Role::Test).cli_kind(CliKind::Codebuddy)
-    }
-
-    fn pm_plan(&self, cli: CliKind) -> Result<AgentCommandPlan> {
-        let cfg = self.agent_cfg(Role::Pm);
-        // pi 的 `--session-id` 有则开、无则建，ID 可以预生成；另外两家只能续真实存在的
-        // 会话（codebuddy 的 `--resume`、opencode 的 `--session` 都要求 ID 已存在），
-        // 首次必须先 New，等事件流把会话 ID 带回来。
-        let session = match cli {
-            CliKind::Pi => Session::Resume(self.state.pm_session_id.as_str()),
-            CliKind::Codebuddy | CliKind::Opencode => {
-                if self.state.pm_session_established() {
-                    Session::Resume(self.state.pm_session_id.as_str())
-                } else {
-                    Session::New
-                }
-            }
-        };
-        match cli {
-            CliKind::Pi => agent::pi::plan(&cfg, &session),
-            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
-            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
-        }
     }
 
     async fn run_pm(
@@ -569,120 +625,129 @@ impl Runner {
         stage: &str,
         rendered: prompts::RenderedPrompt,
     ) -> Result<AgentRunResult> {
-        // 同一任务的 PM 会话一次只能有一个进程：只读聊天与后台复审不会互相踩上下文。
-        let gate = self.pm_gate.clone();
-        let _gate = match gate.as_ref() {
-            Some(gate) => Some(gate.lock().await),
-            None => None,
-        };
-        let cli = self.pm_cli();
-        let plan = self.pm_plan(cli)?;
-        let invocation = AgentInvocation {
-            kind: AgentKind::Pm,
-            cli,
-            stage: stage.to_string(),
-            template: rendered.template,
-            vars: rendered.vars,
-            prompt: rendered.text,
-            cwd: self.ws.root.clone(),
-            log_dir: self.ws.logs_dir(),
-        };
-        let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
-        // codebuddy / opencode 的会话 ID 由 CLI 生成，只能从这里回写；pi 是自己预生成的。
-        if matches!(cli, CliKind::Codebuddy | CliKind::Opencode) {
-            if let Some(id) = result.session_id.clone() {
-                if self.state.pm_session_id != id {
-                    self.state.pm_session_id = id.clone();
-                    self.save()?;
-                    self.reporter.info(&format!("PM 会话 ID 已记录：{id}"));
-                }
-            }
+        let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
+        let brief = self.pm_brief()?;
+        let source = if stage == "chat" { "user" } else { "framework" };
+        let result = sessions
+            .send_turn(
+                &self.cfg,
+                &self.ws,
+                &self.state,
+                AgentKind::Pm,
+                SendTurnRequest {
+                    prompt: rendered.text,
+                    source: source.to_string(),
+                    stage: stage.to_string(),
+                    template: rendered.template.to_string(),
+                    vars: rendered.vars,
+                    brief,
+                    reporter: self.reporter.clone(),
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await?;
+        if let Some(id) = result.session_id.clone()
+            && self.state.pm_session_id != id
+        {
+            self.state.pm_session_id = id.clone();
+            self.save()?;
+            self.reporter.info(&format!("PM 会话 ID 已记录：{id}"));
         }
         Ok(result)
     }
 
-    fn dev_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
-        let cli = self.dev_cli();
-        let cfg = self.agent_cfg(Role::Dev);
-        match cli {
-            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
-            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
-            CliKind::Pi => {
-                let id = match &session {
-                    Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
-                    _ => match self.state.dev_session_id.clone() {
-                        Some(id) if !id.trim().is_empty() => id,
-                        // 兜底 ID 随会话代数变化：PM 切过新会话后不会生成旧 ID。
-                        _ => {
-                            let id = self.state.fallback_dev_session_id();
-                            self.state.set_dev_session(Some(id.clone()));
-                            self.reporter.info(&format!("开发 pi 会话 ID：{id}"));
-                            id
-                        }
-                    },
-                };
-                agent::pi::plan(&cfg, &Session::Resume(&id))
-            }
-        }
+    fn pm_brief(&mut self) -> Result<String> {
+        let token = self.ensure_control_token()?;
+        let base = self.control_base();
+        let docs_dir = self.ws.docs_display();
+        let control = control_rule(&base, &token, &docs_dir, &self.ws.display_root());
+        let skill_brief = self.skill_brief_section(Role::Pm);
+        let tests_file = self.ws.tests_display();
+        let prototype_dir = self.ws.prototype_display();
+        Ok(prompts::render(
+            prompts::BRIEF_PM,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &docs_dir),
+                ("PROTOTYPE_DIR", &prototype_dir),
+                ("TESTS_FILE", &tests_file),
+                ("TASK_ID", &self.state.task_id),
+                ("CONTROL_URL", &self.control_url),
+                ("CONTROL_TOKEN", &token),
+                ("CONTROL_RULE", &control),
+                ("SKILL_BRIEF", &skill_brief),
+            ],
+        ))
+    }
+
+    fn dev_brief(&mut self) -> Result<String> {
+        let token = self.ensure_control_token()?;
+        let base = self.control_base();
+        let background = background_rule(&format!("{base}/exec"), &token);
+        let skill = self.skill_brief_section(Role::Dev);
+        Ok(prompts::render(
+            prompts::BRIEF_DEV,
+            &[
+                ("WORK_DIR", &self.ws.code_display()),
+                ("TASK_DIR", &self.ws.display_root()),
+                ("BACKGROUND_RULE", &background),
+                ("SKILL_BRIEF", &skill),
+            ],
+        ))
+    }
+
+    fn test_brief(&mut self) -> Result<String> {
+        let token = self.ensure_control_token()?;
+        let base = self.control_base();
+        let background = background_rule(&format!("{base}/exec"), &token);
+        let skill = self.skill_brief_section(Role::Test);
+        let assign = self.ws.assign_display();
+        Ok(prompts::render(
+            prompts::BRIEF_TEST,
+            &[
+                ("WORK_DIR", &self.ws.code_display()),
+                ("TASK_DIR", &self.ws.display_root()),
+                ("ASSIGN_FILE", &assign),
+                ("BACKGROUND_RULE", &background),
+                ("SKILL_BRIEF", &skill),
+            ],
+        ))
     }
 
     async fn run_dev(
         &mut self,
         stage: &str,
         rendered: prompts::RenderedPrompt,
-        session: Session<'_>,
     ) -> Result<AgentRunResult> {
-        let cli = self.dev_cli();
-        let plan = self.dev_plan(session)?;
-        let invocation = AgentInvocation {
-            kind: AgentKind::Dev,
-            cli,
-            stage: stage.to_string(),
-            template: rendered.template,
-            vars: rendered.vars,
-            prompt: rendered.text,
-            // 开发直接在用户的项目目录里写代码，不在调度器的元数据目录里。
-            cwd: self.ws.code_dir(),
-            log_dir: self.ws.logs_dir(),
-        };
-        agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await
-    }
-
-    /// 测试角色复用开发 CLI 与模型，但用独立会话（`{task}-test`），
-    /// 避免测试提示词污染开发上下文；以后要单独配测试模型，从这里换成 `Role::Test` 即可。
-    fn test_plan(&mut self, session: Session<'_>) -> Result<AgentCommandPlan> {
-        let cfg = self.agent_cfg(Role::Test);
-        let cli = self.test_cli();
-        if self.state.test_cli.is_none() {
-            // 首次进测试阶段时把 CLI 绑定下来：之后改设置不影响已在跑的会话。
-            self.state.test_cli = Some(cli);
+        let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
+        let brief = self.dev_brief()?;
+        let result = sessions
+            .send_turn(
+                &self.cfg,
+                &self.ws,
+                &self.state,
+                AgentKind::Dev,
+                SendTurnRequest {
+                    prompt: rendered.text,
+                    source: "framework".to_string(),
+                    stage: stage.to_string(),
+                    template: rendered.template.to_string(),
+                    vars: rendered.vars,
+                    brief,
+                    reporter: self.reporter.clone(),
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await?;
+        if let Some(id) = result.session_id.clone()
+            && self.state.dev_session_id.as_deref() != Some(id.as_str())
+        {
+            self.state.set_dev_session(Some(id.clone()));
+            self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
             self.save()?;
         }
-        match cli {
-            CliKind::Codebuddy => agent::codebuddy::plan(&cfg, &session),
-            CliKind::Opencode => agent::opencode::plan(&cfg, &session),
-            CliKind::Pi => {
-                let id = match &session {
-                    Session::Resume(id) if !id.trim().is_empty() => (*id).to_string(),
-                    _ => match self
-                        .state
-                        .test_session_id
-                        .clone()
-                        .filter(|id| !id.trim().is_empty())
-                    {
-                        Some(id) => id,
-                        None => {
-                            let id = self.state.fallback_test_session_id();
-                            self.state.set_test_session(Some(id.clone()));
-                            self.save()?;
-                            self.reporter.info(&format!("测试 pi 会话 ID：{id}"));
-                            id
-                        }
-                    },
-                };
-                agent::pi::plan(&cfg, &Session::Resume(&id))
-            }
-        }
+        Ok(result)
     }
 
     async fn run_test(
@@ -691,27 +756,37 @@ impl Runner {
         rendered: prompts::RenderedPrompt,
     ) -> Result<AgentRunResult> {
         let cli = self.test_cli();
-        let plan = self.test_plan(Session::New)?;
-        let invocation = AgentInvocation {
-            kind: AgentKind::Test,
-            cli,
-            stage: stage.to_string(),
-            template: rendered.template,
-            vars: rendered.vars,
-            prompt: rendered.text,
-            // 测试要复跑真实命令、看截图，cwd 与开发一致（用户项目目录）。
-            cwd: self.ws.code_dir(),
-            log_dir: self.ws.logs_dir(),
-        };
-        let result = agent::run(invocation, plan, &self.reporter, self.cancel.as_mut()).await?;
-        if matches!(cli, CliKind::Codebuddy | CliKind::Opencode) {
-            if let Some(id) = result.session_id.clone() {
-                if self.state.test_session_id.as_deref() != Some(id.as_str()) {
-                    self.state.set_test_session(Some(id.clone()));
-                    self.reporter.info(&format!("测试会话 ID 已记录：{id}"));
-                    self.save()?;
-                }
-            }
+        if self.state.test_cli.is_none() {
+            // 首次进测试阶段时把 CLI 绑定下来：之后改设置不影响已在跑的会话。
+            self.state.test_cli = Some(cli);
+            self.save()?;
+        }
+        let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
+        let brief = self.test_brief()?;
+        let result = sessions
+            .send_turn(
+                &self.cfg,
+                &self.ws,
+                &self.state,
+                AgentKind::Test,
+                SendTurnRequest {
+                    prompt: rendered.text,
+                    source: "framework".to_string(),
+                    stage: stage.to_string(),
+                    template: rendered.template.to_string(),
+                    vars: rendered.vars,
+                    brief,
+                    reporter: self.reporter.clone(),
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await?;
+        if let Some(id) = result.session_id.clone()
+            && self.state.test_session_id.as_deref() != Some(id.as_str())
+        {
+            self.state.set_test_session(Some(id.clone()));
+            self.reporter.info(&format!("测试会话 ID 已记录：{id}"));
+            self.save()?;
         }
         Ok(result)
     }
@@ -764,7 +839,7 @@ impl Runner {
         images: &[String],
         readonly: bool,
         append_user: bool,
-        retried: bool,
+        _retried: bool,
         injected: bool,
     ) -> Result<String> {
         let message = message.trim();
@@ -816,59 +891,12 @@ impl Runner {
         let message_for_model = probe.render_for_model();
         let message_for_model = message_for_model.as_str();
 
-        let messages = chat::load(&path);
-        let docs_dir = self.ws.docs_relative();
-        let token = if self.state.control_token.trim().is_empty() {
-            self.state.control_token = self.ws.ensure_control_token()?;
-            self.state.control_token.clone()
-        } else {
-            self.state.control_token.clone()
-        };
-        let control_base = format!(
-            "{}/api/tasks/{}/control",
-            self.control_url.trim_end_matches('/'),
-            self.state.task_id
-        );
-
-        let (doc_edit_rule, action_rule) = if readonly {
-            (
-                prompts::render(
-                    prompts::CHAT_DOC_RULE_READONLY,
-                    &[("STATUS", self.state.status.label())],
-                ),
-                prompts::render(
-                    prompts::CHAT_ACTION_RULE_READONLY,
-                    &[("BASE", &control_base), ("TOKEN", &token)],
-                ),
-            )
-        } else {
-            (
-                prompts::render(
-                    prompts::CHAT_DOC_RULE_WRITABLE,
-                    &[("STATUS", self.state.status.label())],
-                ),
-                control_rule(&control_base, &token, &docs_dir, &self.ws.display_root()),
-            )
-        };
-
-        let recent = self.ws.recent_timeline(12);
-        let prototype_dir = self.ws.prototype_display();
-        // 技能简介段：工作区没有登记任何技能时为空，占位符替换成空串。
-        let skill_brief = self.skill_brief_section(Role::Pm);
-        // 目标进行中：聊天里不许宣布「已完成」，进度以目标追问那一轮为准。
-        let goal_note = match self.state.goal.as_ref().filter(|goal| goal.is_active()) {
-            Some(goal) => prompts::render(prompts::CHAT_GOAL_NOTE, &[("GOAL", goal.text.trim())]),
-            None => String::new(),
-        };
-        // 执行清单进行中：把当前第几步、验收、上一步证据带进聊天。用户暂停后
-        // 再开口时，PM 不用「想起来」也能接着派；清单没做完前不许宣布全部完成。
-        let plan_note = self.plan_fragment(prompts::CHAT_PLAN_NOTE);
-        // 刚换过 PM agent：这一轮把全部文字消息（而不是最近 24 条）塞进上下文，
-        // 让新 agent 接上完整来龙去脉；发完即清标记，之后恢复正常。
-        // 只读聊天不会落盘保存，但换 agent 被挡在「没人在跑」的时候，只读轮不可能带上标记。
-        let full_replay = self.state.pm_full_replay;
-        if full_replay {
+        // 用户消息原样发给 ACP 会话：不包裹任何固定提示词、不拼历史/状态块。
+        // 唯一例外是刚换过 PM agent（会话记忆丢失），那一次把旧聊天记录作为回放发一次。
+        let rendered = if self.state.pm_full_replay {
             self.state.pm_full_replay = false;
+            let messages = chat::load(&path);
+            let history = chat::transcript(&messages, usize::MAX);
             self.reporter.info(&format!(
                 "已切换 PM agent：本次回放全部聊天记录（{} 条消息）",
                 messages
@@ -876,33 +904,18 @@ impl Runner {
                     .filter(|msg| msg.role != "event" && msg.role != "report")
                     .count()
             ));
-        }
-        let history = chat::transcript(&messages, if full_replay { usize::MAX } else { 24 });
-        let mut rendered = prompts::render_meta(
-            prompts::PM_CHAT,
-            &[
-                ("TASK_DIR", &self.ws.display_root()),
-                ("WORK_DIR", &self.ws.code_display()),
-                ("DOCS_DIR", &docs_dir),
-                ("TESTS_FILE", &self.ws.tests_display()),
-                ("PROTOTYPE_DIR", &prototype_dir),
-                ("STATUS", self.state.status.label()),
-                ("TASK_ID", &self.state.task_id),
-                ("CONTROL_URL", &self.control_url),
-                ("CONTROL_TOKEN", &token),
-                ("DOC_EDIT_RULE", &doc_edit_rule),
-                ("ACTION_RULE", &action_rule),
-                ("GOAL_NOTE", &goal_note),
-                ("PLAN_NOTE", &plan_note),
-                ("SKILL_BRIEF", &skill_brief),
-                ("RECENT", &recent),
-                ("HISTORY", &history),
-                ("MESSAGE", message_for_model),
-            ],
-        );
-        if retried {
-            rendered.push_str(&format!("\n\n{}", prompts::CHAT_RETRY_NOTE));
-        }
+            prompts::render_meta(
+                "history_replay",
+                prompts::HISTORY_REPLAY,
+                &[("HISTORY", &history), ("MESSAGE", message_for_model)],
+            )
+        } else {
+            prompts::RenderedPrompt {
+                template: "USER_MESSAGE",
+                vars: Vec::new(),
+                text: message_for_model.to_string(),
+            }
+        };
 
         let result = match self.run_pm("chat", rendered).await {
             Ok(result) => result,
@@ -918,6 +931,14 @@ impl Runner {
             if !readonly {
                 // 聊天被停：按取消通道里的来源归因，并写清停的是 PM 这一轮。
                 self.manual_stop("PM 这一轮回复", "", result.cancelled_by.as_deref())?;
+            } else {
+                // 只读聊天不改任务状态，但也要把「谁停了 PM 这一轮」留进对话。
+                let who = if result.cancelled_by.as_deref() == Some("pm") {
+                    "PM 通过控制接口停止了"
+                } else {
+                    "用户停止了"
+                };
+                self.append_event(&format!("{who} PM 这一轮回复"));
             }
             bail!("PM 回复被停止");
         }
@@ -926,7 +947,15 @@ impl Runner {
         }
         let reply = result.final_text.trim().to_string();
         if reply.is_empty() {
-            bail!("PM 没有返回内容");
+            match result
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                Some(err) => bail!("PM 没有返回内容：{err}"),
+                None => bail!("PM 没有返回内容"),
+            }
         }
         chat::append(&path, &ChatMessage::new("pm", &reply))?;
         self.reporter.chat_changed();
@@ -1119,6 +1148,7 @@ impl Runner {
         // 目标 + 清单同时存在时，清单表与「只推进当前步」的规则一并注入。
         let plan_block = self.plan_block()?;
         let rendered = prompts::render_meta(
+            "pm_goal_check",
             prompts::PM_GOAL_CHECK,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1177,6 +1207,7 @@ impl Runner {
         let history = chat::transcript(&chat::load(&self.ws.chat_path()), 24);
         let recent = self.ws.recent_timeline(12);
         let rendered = prompts::render_meta(
+            "pm_plan_check",
             prompts::PM_PLAN_CHECK,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1231,6 +1262,7 @@ impl Runner {
         let mut last_reason = String::new();
         for attempt in 0..=retries {
             let mut rendered = prompts::render_meta(
+                "pm_docs",
                 prompts::PM_DOCS,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -1337,6 +1369,7 @@ impl Runner {
         let mut validated = false;
         for attempt in 0..=retries {
             let mut rendered = prompts::render_meta(
+                "pm_prototype",
                 prompts::PM_PROTOTYPE,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -1514,6 +1547,7 @@ impl Runner {
         let mut last_reason = String::new();
         for attempt in 0..=retries {
             let mut rendered = prompts::render_meta(
+                "pm_context",
                 prompts::PM_CONTEXT,
                 &[
                     ("WORK_DIR", &self.ws.code_display()),
@@ -1606,7 +1640,8 @@ impl Runner {
             }
             self.save()?;
         }
-        let mut rendered = prompts::render_meta(
+        let rendered = prompts::render_meta(
+            "dev_implement",
             prompts::DEV_IMPLEMENT,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1618,31 +1653,9 @@ impl Runner {
                 ("BACKGROUND_RULE", &background),
             ],
         );
-        rendered.push_str(&format!(
-            "\n\n{}",
-            prompts::render(
-                prompts::DEV_DELIVERY_BOUNDARY,
-                &[
-                    ("WORK_DIR", &self.ws.code_display()),
-                    ("TASK_DIR", &self.ws.display_root()),
-                    ("REPORT_FILE", &report_file),
-                ]
-            )
-        ));
-        rendered.push_str("\n\n");
-        rendered.push_str(&self.skill_brief_section(Role::Dev));
-
-        let session_id = self.state.dev_session_id.clone();
-        let session = match session_id.as_deref() {
-            Some(id) if !id.trim().is_empty() => Session::Resume(id),
-            _ => Session::New,
-        };
         // 派过几次活就用第几份日志，别让第二轮的提示词覆盖第一轮。
         let round = self.ws.assign_round().max(1);
-        let result = match self
-            .run_dev(&format!("dev-{round}"), rendered, session)
-            .await
-        {
+        let result = match self.run_dev(&format!("dev-{round}"), rendered).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -1878,6 +1891,7 @@ impl Runner {
         let skill_brief = self.skill_brief_section(Role::Test);
         let test_file = display_forward(&test_path);
         let rendered = prompts::render_meta(
+            "test_exec",
             prompts::TEST_EXEC,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -1929,6 +1943,7 @@ impl Runner {
             self.reporter
                 .warn("测试报告缺失或没有 CHECK 结论，补发一次格式指令");
             let remind = prompts::render_meta(
+                "test_remind",
                 prompts::TEST_REMIND,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -2233,6 +2248,7 @@ impl Runner {
         };
 
         let mut rendered = prompts::render_meta(
+            "pm_review",
             prompts::PM_REVIEW,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -2296,6 +2312,7 @@ impl Runner {
             self.reporter
                 .warn("未解析到 CHECK 结论行，向 PM 补发一次结论格式指令");
             let recheck = prompts::render_meta(
+                "pm_recheck",
                 prompts::PM_RECHECK,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -2339,6 +2356,7 @@ impl Runner {
             self.reporter
                 .warn("PM 没有写检查报告文件，调度器要求 PM 补写");
             let remind = prompts::render_meta(
+                "pm_review_remind",
                 prompts::PM_REVIEW_REMIND,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -2377,6 +2395,7 @@ impl Runner {
                 "检查报告没有逐条覆盖测试用例（{missing}），要求 PM 补写"
             ));
             let remind = prompts::render_meta(
+                "pm_review_tests_remind",
                 prompts::PM_REVIEW_TESTS_REMIND,
                 &[
                     ("TASK_DIR", &self.ws.display_root()),
@@ -2495,6 +2514,7 @@ impl Runner {
         };
 
         let mut rendered = prompts::render_meta(
+            "pm_replan",
             prompts::PM_REPLAN,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -2668,7 +2688,8 @@ impl Runner {
             .ws
             .assign_hard_rules()
             .unwrap_or_else(|| "（任务书未写硬约束）".to_string());
-        let mut rendered = prompts::render_meta(
+        let rendered = prompts::render_meta(
+            "dev_fix",
             prompts::DEV_FIX,
             &[
                 ("TASK_DIR", &self.ws.display_root()),
@@ -2684,18 +2705,7 @@ impl Runner {
                 ("BACKGROUND_RULE", &background),
             ],
         );
-        rendered.push_str("\n\n");
-        rendered.push_str(&self.skill_brief_section(Role::Dev));
-
-        let dev_session = self.state.dev_session_id.clone();
-        let session = match dev_session.as_deref() {
-            Some(id) if !id.trim().is_empty() => Session::Resume(id),
-            _ => Session::ContinueLatest,
-        };
-        let fix_result = match self
-            .run_dev(&format!("fix-{reject_no}"), rendered, session)
-            .await
-        {
+        let fix_result = match self.run_dev(&format!("fix-{reject_no}"), rendered).await {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
@@ -2989,6 +2999,7 @@ impl Runner {
         let report_file = self.ws.latest_dev_report().display().to_string();
         let first_report = self.ws.dev_report_with_run_guide().display().to_string();
         let rendered = prompts::render_meta(
+            "pm_deliver",
             prompts::PM_DELIVER,
             &[
                 ("TASK_DIR", &self.ws.display_root()),

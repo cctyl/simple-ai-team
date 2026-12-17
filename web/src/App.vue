@@ -7,6 +7,9 @@ import {
   type ChatMessage,
   type FileEntry,
   type PromptRecord,
+  type RoleKey,
+  type RoleSessionSnapshot,
+  type SessionEvent,
   type Task,
   type Workspace,
 } from './api'
@@ -49,6 +52,241 @@ const promptRecords = ref<PromptRecord[]>([])
 const promptLoading = ref(false)
 const files = ref<FileEntry[]>([])
 const tab = ref<'tele' | 'files' | 'code' | 'diff' | 'skills'>('tele')
+
+/* ---------- 三角色 ACP 会话窗口（PM / 开发 / 测试） ---------- */
+const activeRole = ref<RoleKey>('pm')
+const ROLE_ORDER: RoleKey[] = ['pm', 'dev', 'test']
+const ROLE_LABELS: Record<RoleKey, string> = { pm: 'PM', dev: '开发', test: '测试' }
+const roleSessions = ref<Record<RoleKey, RoleSessionSnapshot | null>>({
+  pm: null,
+  dev: null,
+  test: null,
+})
+const roleLoading = ref<Record<RoleKey, boolean>>({ pm: false, dev: false, test: false })
+const roleLive = ref<Record<RoleKey, { text: string; thought: string }>>({
+  pm: { text: '', thought: '' },
+  dev: { text: '', thought: '' },
+  test: { text: '', thought: '' },
+})
+let sessionSource: EventSource | null = null
+let sessionRetryTimer: number | undefined
+let roleRefreshTimer: number | undefined
+const activeSnapshot = computed(() => roleSessions.value[activeRole.value])
+const activeCommands = computed(() => activeSnapshot.value?.commands ?? [])
+
+/** 角色标签上的紧凑上下文用量（如 `20k/256k`）；没有 usage 时返回空串。 */
+function roleUsageText(role: RoleKey): string {
+  const usage = roleSessions.value[role]?.usage
+  if (!usage || typeof usage.used !== 'number') return ''
+  const used = Math.round(usage.used / 1000)
+  const size =
+    typeof usage.size === 'number' && usage.size > 0
+      ? `/${Math.round(usage.size / 1000)}k`
+      : ''
+  return `${used}k${size}`
+}
+
+async function loadRoleSession(role: RoleKey, id = currentId.value ?? '') {
+  if (!id || currentId.value !== id) return
+  roleLoading.value = { ...roleLoading.value, [role]: true }
+  try {
+    const snapshot = await api.getRoleSession(id, role)
+    if (currentId.value !== id) return
+    roleSessions.value = { ...roleSessions.value, [role]: snapshot }
+  } catch {
+    /* 会话尚未建立时保持空态，等后续事件触发重试 */
+  } finally {
+    if (currentId.value === id) {
+      roleLoading.value = { ...roleLoading.value, [role]: false }
+    }
+  }
+}
+
+function resetRoleSessions() {
+  roleSessions.value = { pm: null, dev: null, test: null }
+  roleLoading.value = { pm: false, dev: false, test: false }
+  roleLive.value = {
+    pm: { text: '', thought: '' },
+    dev: { text: '', thought: '' },
+    test: { text: '', thought: '' },
+  }
+  if (roleRefreshTimer) {
+    window.clearTimeout(roleRefreshTimer)
+    roleRefreshTimer = undefined
+  }
+}
+
+function closeSessionStream() {
+  sessionSource?.close()
+  sessionSource = null
+  window.clearTimeout(sessionRetryTimer)
+  sessionRetryTimer = undefined
+}
+
+function openSessionStream(id: string) {
+  closeSessionStream()
+  const stream = new EventSource(`/api/tasks/${id}/session-events`)
+  sessionSource = stream
+  stream.onmessage = (message) => {
+    if (sessionSource !== stream) return
+    if (currentId.value !== id) return
+    let event: SessionEvent
+    try {
+      event = JSON.parse(message.data) as SessionEvent
+    } catch {
+      return
+    }
+    if (!event || event.taskId !== id) return
+    if (!ROLE_ORDER.includes(event.role)) return
+    const role = event.role
+    const payload = event.payload ?? {}
+    if (event.kind === 'delta') {
+      const text = typeof payload.text === 'string' ? payload.text : ''
+      if (!text) return
+      const live = roleLive.value[role]
+      roleLive.value = {
+        ...roleLive.value,
+        [role]:
+          payload.channel === 'thought'
+            ? { ...live, thought: live.thought + text }
+            : { ...live, text: live.text + text },
+      }
+      return
+    }
+    if (event.kind === 'entry') {
+      const type = typeof payload.type === 'string' ? payload.type : ''
+      if (type === 'agent') {
+        roleLive.value = { ...roleLive.value, [role]: { ...roleLive.value[role], text: '' } }
+      } else if (type === 'thought') {
+        roleLive.value = { ...roleLive.value, [role]: { ...roleLive.value[role], thought: '' } }
+      }
+      const snapshot = roleSessions.value[role]
+      if (snapshot) {
+        roleSessions.value = {
+          ...roleSessions.value,
+          [role]: { ...snapshot, transcript: [...snapshot.transcript, payload] },
+        }
+      } else {
+        void loadRoleSession(role, id)
+      }
+      return
+    }
+    if (event.kind === 'status') {
+      const status = typeof payload.status === 'string' ? payload.status : 'idle'
+      if (status === 'idle' || status === 'error') {
+        roleLive.value = { ...roleLive.value, [role]: { text: '', thought: '' } }
+      }
+      const snapshot = roleSessions.value[role]
+      if (snapshot) {
+        const nextQueued =
+          status === 'running'
+            ? Math.max(0, (snapshot.queued ?? 0) - 1)
+            : snapshot.queued
+        roleSessions.value = {
+          ...roleSessions.value,
+          [role]: {
+            ...snapshot,
+            status,
+            connected: Boolean(payload.connected),
+            sessionId:
+              typeof payload.sessionId === 'string' ? payload.sessionId : snapshot.sessionId,
+            error: typeof payload.error === 'string' ? payload.error : null,
+            queued: nextQueued,
+          },
+        }
+      } else if (status !== 'idle' || payload.connected) {
+        void loadRoleSession(role, id)
+      }
+      return
+    }
+    if (event.kind === 'commands' || event.kind === 'config' || event.kind === 'usage') {
+      if (roleRefreshTimer) window.clearTimeout(roleRefreshTimer)
+      roleRefreshTimer = window.setTimeout(() => {
+        roleRefreshTimer = undefined
+        if (currentId.value === id) void loadRoleSession(role, id)
+      }, 150)
+    }
+  }
+  stream.onerror = () => {
+    if (sessionSource !== stream) return
+    stream.close()
+    sessionSource = null
+    window.clearTimeout(sessionRetryTimer)
+    sessionRetryTimer = window.setTimeout(() => {
+      if (currentId.value === id) openSessionStream(id)
+    }, 2000)
+  }
+}
+
+function openRole(role: RoleKey) {
+  activeRole.value = role
+  if (currentId.value) void loadRoleSession(role)
+}
+
+async function sendRoleMessage(role: RoleKey, text: string) {
+  if (!currentId.value) return
+  const id = currentId.value
+  try {
+    await api.sendRolePrompt(id, role, text)
+    // 事件流会在真正入队执行时补上用户消息；这里先拉一次快照把 queued 显示出来。
+    void loadRoleSession(role, id)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function cancelRole(role: RoleKey) {
+  if (!currentId.value) return
+  const id = currentId.value
+  try {
+    await api.cancelRole(id, role)
+    notify(`${ROLE_LABELS[role]}停止请求已受理，当前这一轮会安全终止`)
+    await loadTask(id)
+    await loadRoleSession(role, id)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function newRoleSession(role: RoleKey) {
+  if (!currentId.value) return
+  const ok = window.confirm(
+    `为「${ROLE_LABELS[role]}」开启全新会话？\n\n旧会话的历史记录仍保留在界面里，但角色记忆会清空，下一次新会话会重新下发角色规则。`,
+  )
+  if (!ok) return
+  const id = currentId.value
+  try {
+    await api.newRoleSession(id, role)
+    roleLive.value = { ...roleLive.value, [role]: { text: '', thought: '' } }
+    await loadRoleSession(role, id)
+    notify(`${ROLE_LABELS[role]}会话已重置`)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+async function setRoleConfig(role: RoleKey, patch: { configId?: string; value?: unknown; modeId?: string }) {
+  if (!currentId.value) return
+  const id = currentId.value
+  try {
+    await api.setRoleConfig(id, role, patch)
+    await loadRoleSession(role, id)
+  } catch (error) {
+    notifyError(error)
+  }
+}
+
+/** 统一会话窗口的发送出口：PM 仍走 /chat（落 chat.jsonl），开发/测试走角色会话原样消息。 */
+function onPanelSend(text: string, images: string[]) {
+  if (activeRole.value === 'pm') void sendMessage(text, images)
+  else void sendRoleMessage(activeRole.value, text)
+}
+
+/** 统一会话窗口的停止出口：PM 停 PM 名下的一切，开发/测试取消各自当前轮。 */
+function onPanelStop() {
+  if (activeRole.value === 'pm') void stopTask('pm')
+  else void cancelRole(activeRole.value)
+}
 const selectedPath = ref<string | null>(null)
 /** 正在预览的项目目录文件，与会话数据文件分开记，避免高亮串台。 */
 const codePath = ref<string | null>(null)
@@ -363,13 +601,13 @@ function notifyError(error: unknown) {
 /* ---------- 手动压缩会话上下文 ---------- */
 
 /**
- * 压缩状态按会话记：`taskId → { pm, dev }`。
+ * 压缩状态按会话记：`taskId → { pm, dev, test }`。
  *
  * 之前用两个全局布尔，切走会话就清空，回来时后台还在压却显示空闲（点了会撞 409），
  * 完成提示也收不到。现在本地只做「乐观登记」的兜底，真正的状态由后端快照
- * （`task.compactingPm / compactingDev`）决定，刷新页面也能恢复。
+ * （`task.compactingPm / compactingDev / compactingTest`）决定，刷新页面也能恢复。
  */
-type CompactTarget = 'pm' | 'dev'
+type CompactTarget = 'pm' | 'dev' | 'test'
 
 const pendingCompact = ref<Record<string, Partial<Record<CompactTarget, boolean>>>>({})
 /** 每个 task+角色一个兜底定时器：SSE 与快照都失效时别让按钮永远转圈。 */
@@ -379,6 +617,7 @@ const compactTimers = new Map<string, number>()
 const COMPACT_PREFIX: Record<CompactTarget, string> = {
   pm: 'PM 上下文',
   dev: '开发上下文',
+  test: '测试上下文',
 }
 
 function timerKey(id: string, target: CompactTarget): string {
@@ -409,10 +648,12 @@ const compactFlags = computed(() => {
   return {
     pm: Boolean(local?.pm) || Boolean(current.value?.compactingPm),
     dev: Boolean(local?.dev) || Boolean(current.value?.compactingDev),
+    test: Boolean(local?.test) || Boolean(current.value?.compactingTest),
   }
 })
 const compactingPm = computed(() => compactFlags.value.pm)
 const compactingDev = computed(() => compactFlags.value.dev)
+const compactingTest = computed(() => compactFlags.value.test)
 
 /**
  * 侧栏用的会话列表：把本地乐观态叠到后端快照上。
@@ -432,12 +673,14 @@ const sidebarTasks = computed<Task[]>(() => {
     const compact = hasPending ? pending[task.id] : undefined
     const pmCompacting = Boolean(compact?.pm)
     const devCompacting = Boolean(compact?.dev)
-    if (!chatting && !pmCompacting && !devCompacting) return task
+    const testCompacting = Boolean(compact?.test)
+    if (!chatting && !pmCompacting && !devCompacting && !testCompacting) return task
     return {
       ...task,
       chatRunning: Boolean(task.chatRunning) || chatting,
       compactingPm: Boolean(task.compactingPm) || pmCompacting,
       compactingDev: Boolean(task.compactingDev) || devCompacting,
+      compactingTest: Boolean(task.compactingTest) || testCompacting,
     }
   })
 })
@@ -445,14 +688,16 @@ const sidebarTasks = computed<Task[]>(() => {
 async function compactSession(target: CompactTarget) {
   const id = currentId.value
   if (!id) return
-  if (target === 'pm' ? compactingPm.value : compactingDev.value) return
+  if (compactFlags.value[target]) return
   setPendingCompact(id, target, true)
   try {
     await api.compactTask(id, target)
     notify(
       target === 'pm'
         ? '已开始压缩 PM 上下文，完成后提示结果'
-        : '已开始压缩开发上下文，完成后提示结果',
+        : target === 'dev'
+          ? '已开始压缩开发上下文，完成后提示结果'
+          : '已开始压缩测试上下文，完成后提示结果',
     )
   } catch (error) {
     setPendingCompact(id, target, false)
@@ -464,11 +709,12 @@ async function compactSession(target: CompactTarget) {
 function syncCompactState(task: Task) {
   if (task.compactingPm === false) setPendingCompact(task.id, 'pm', false)
   if (task.compactingDev === false) setPendingCompact(task.id, 'dev', false)
+  if (task.compactingTest === false) setPendingCompact(task.id, 'test', false)
 }
 
 /** 压缩结束的 info 事件收尾：只清对应会话的转圈，并原样提示结果。 */
 function finishCompactIfDone(text: string, taskId: string): boolean {
-  for (const target of ['pm', 'dev'] as const) {
+  for (const target of ['pm', 'dev', 'test'] as const) {
     if (!text.startsWith(COMPACT_PREFIX[target])) continue
     setPendingCompact(taskId, target, false)
     notify(text)
@@ -508,6 +754,7 @@ function closeStream() {
   clearStreamTimers()
   source?.close()
   source = null
+  closeSessionStream()
   // 主动关闭（切会话、删会话）不保留重连意图；后续需要时再 openStream。
   streamRetries = 0
   linkRetries.value = 0
@@ -601,7 +848,13 @@ async function recoverAfterReconnect() {
     await loadTasks()
     await loadWorkspaces()
     if (id) {
-      await Promise.all([loadTask(id), loadChat(id), loadActivity(id), loadFiles(id)])
+      await Promise.all([
+        loadTask(id),
+        loadChat(id),
+        loadActivity(id),
+        loadFiles(id),
+        ...ROLE_ORDER.map((role) => loadRoleSession(role, id)),
+      ])
     }
     notify('已重新连接后端，数据已刷新')
   } catch (error) {
@@ -1105,6 +1358,8 @@ async function selectTask(id: string) {
   current.value = null
   messages.value = []
   resetTrace()
+  resetRoleSessions()
+  closeSessionStream()
   files.value = []
   selectedPath.value = null
   fileContent.value = ''
@@ -1115,8 +1370,15 @@ async function selectTask(id: string) {
   codePath.value = null
   previewScope.value = 'task'
   previewImage.value = null
-  await Promise.all([loadTask(id), loadChat(id), loadFiles(id), loadActivity(id)])
+  await Promise.all([
+    loadTask(id),
+    loadChat(id),
+    loadFiles(id),
+    loadActivity(id),
+    ...ROLE_ORDER.map((role) => loadRoleSession(role, id)),
+  ])
   openStream(id)
+  openSessionStream(id)
   startPolling()
   // 刷新页面后恢复：PM 还在后台回复这条聊天，继续显示「PM 正在思考」。
   // 只恢复这一个会话——别的会话有没有在等回复，等切过去时按各自的 chatRunning 判断。
@@ -1422,19 +1684,18 @@ async function generateContext() {
  */
 async function stopTask(target: 'pm' | 'dev' | 'test') {
   if (!currentId.value) return
-  // 测试阶段跑在开发整链的句柄里，停止入口只有 PM / 开发两处；这里兜底避免误发请求。
-  if (target === 'test') {
-    notify('测试阶段随开发整链执行，请用 PM 或开发一侧的停止键')
-    return
-  }
   try {
     await api.stopTask(currentId.value, target)
     notify(
       target === 'dev'
         ? '已请求停止开发，进程会安全终止'
-        : '已请求停止 PM，当前这一轮会安全终止',
+        : target === 'test'
+          ? '已请求停止测试，进程会安全终止'
+          : '已请求停止 PM，当前这一轮会安全终止',
     )
     await loadTask(currentId.value)
+    const role = target === 'pm' ? 'pm' : target === 'dev' ? 'dev' : 'test'
+    await loadRoleSession(role, currentId.value)
   } catch (error) {
     notifyError(error)
   }
@@ -1617,8 +1878,42 @@ onUnmounted(() => {
 
       <StatusBar v-if="current" :task="current" />
 
+      <div v-if="current" class="role-tabs" role="tablist" aria-label="角色会话">
+        <button
+          v-for="role in ROLE_ORDER"
+          :key="role"
+          type="button"
+          class="role-tab"
+          :class="[role, { active: activeRole === role }]"
+          role="tab"
+          :aria-selected="activeRole === role"
+          @click="openRole(role)"
+        >
+          <span class="role-dot" :class="role"></span>
+          <span>{{ ROLE_LABELS[role] }}</span>
+          <span
+            v-if="roleSessions[role]?.status === 'running' || roleSessions[role]?.status === 'connecting'"
+            class="role-tab-busy"
+            title="正在执行"
+          ></span>
+          <em v-if="roleSessions[role]?.queued" class="role-tab-queue">
+            {{ roleSessions[role]?.queued }}
+          </em>
+          <span
+            v-if="roleUsageText(role)"
+            class="role-tab-usage"
+            title="当前上下文用量"
+          >{{ roleUsageText(role) }}</span>
+        </button>
+      </div>
+
       <ChatPanel
+        :role="activeRole"
         :task="current"
+        :snapshot="activeSnapshot"
+        :role-loading="roleLoading[activeRole]"
+        :live-text="roleLive[activeRole].text"
+        :live-thought="roleLive[activeRole].thought"
         :messages="messages"
         :events="events"
         :trace-total="traceTotal"
@@ -1626,19 +1921,25 @@ onUnmounted(() => {
         :trace-loading="traceLoading"
         :prompt-records="promptRecords"
         :prompt-loading="promptLoading"
-        :pending-message="pendingForCurrent"
-        :sending="sendingHere"
-        :queued="queuedForCurrent"
+        :pending-message="activeRole === 'pm' ? pendingForCurrent : null"
+        :sending="activeRole === 'pm' ? sendingHere : false"
+        :queued="activeRole === 'pm' ? queuedForCurrent : undefined"
         :project-root="currentWorkspacePath"
         :compacting-pm="compactingPm"
         :compacting-dev="compactingDev"
-        @send="sendMessage"
+        :compacting-test="compactingTest"
+        :slash-commands="activeCommands"
+        :context-usage="activeSnapshot?.usage"
+        @send="onPanelSend"
         @notice="notify"
         @open-file="openFile"
         @open-image="openChatImage"
         @retry="retryLastChat"
-        @stop="stopTask('pm')"
+        @stop="onPanelStop"
         @compact="compactSession"
+        @new-session="newRoleSession(activeRole)"
+        @refresh="loadRoleSession(activeRole)"
+        @config="setRoleConfig(activeRole, $event)"
         @trace-older="loadOlderTrace"
         @trace-newer="loadNewerTrace"
         @trace-latest="loadTraceTail"
@@ -1683,6 +1984,7 @@ onUnmounted(() => {
       @stop-agent="stopTask($event)"
       @stop-plan="stopPlan"
       @open-settings="openSettings('skills')"
+      @open-role="openRole($event)"
     />
 
     <FilePreviewModal

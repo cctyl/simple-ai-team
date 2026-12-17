@@ -1,7 +1,7 @@
 # ai-team：AI 团队调度器（纯聊天版）
 
 Pi 当项目经理，CodeBuddy 当开发。**只有网页一个入口**：你在聊天里说需求，
-PM 判断自己做还是交给开发，框架负责启动进程、校验文件、推进状态。
+PM 判断自己做还是交给开发，框架通过 ACP（Agent Client Protocol）驱动三个角色（PM / 开发 / 测试）的常驻会话、校验文件、推进状态。
 
 ## 1. 三个铁律
 
@@ -9,17 +9,18 @@ PM 判断自己做还是交给开发，框架负责启动进程、校验文件�
 2. **文件才是事实**：文档、`REPORT-<n>.md`、`REVIEW-<n>.md` 的 `CHECK:` 行是唯一完成证据，
    模型说“我做完了”不算。每轮开发（实现与打回修复）各写一份新的 `REPORT-<n>.md`，
    框架只认本轮那份；旧报告不会充数，不写就判本轮未完成。
-3. **记忆靠会话 ID**：角色（PM/开发）与 CLI 类型（pi / codebuddy / opencode）是两个独立维度，
-   六种组合都支持。pi 用固定 `--session-id`；codebuddy 首次抓 ID 后 `--resume`；
-   opencode 首次抓 ID 后 `--session`。
+3. **记忆靠 ACP 会话 ID**：角色（PM/开发/测试）与 CLI/agent 类型（pi / codebuddy / opencode）是两个独立维度。
+   后端是 ACP 客户端，每个任务每个角色一个常驻 ACP agent 进程与会话；用户消息原样发送，
+   角色规则只在会话建立（及压缩/换 agent/换会话）时下发一次。
 
 ```
-你 ──聊天──> 框架 ai-team ──spawn──> PM（pi）：写文档、判断派发、检查
+你 ──聊天──> 框架 ai-team（ACP client）──> PM 会话：写文档、判断派发、检查
                     │
-                    └──spawn──> 开发（codebuddy）：在项目目录改代码
+                    ├──> 开发会话：在项目目录改代码
+                    └──> 测试会话：按用例独立验收
 ```
 
-代码不在调度器仓库里跑：打开哪个目录，开发就在哪个目录改。
+代码不在调度器仓库里跑：打开哪个目录，开发/测试会话的 cwd 就在哪个目录。
 
 ## 2. 环境要求
 
@@ -27,11 +28,11 @@ PM 判断自己做还是交给开发，框架负责启动进程、校验文件�
 |---|---|
 | Rust | 1.85+（edition 2024） |
 | Node.js | 18.20+（pi / codebuddy 靠它跑，opencode 有独立二进制） |
-| `pi` | PM CLI，`pi --version` 能输出版本 |
-| `codebuddy` | 开发 CLI，`codebuddy --version` 能输出版本 |
-| `opencode` | 可选的第三家 CLI，`opencode --version` 能输出版本 |
+| `pi` | PM CLI；通过 ACP 适配器（如 `pi-acp`）接入 |
+| `codebuddy` | 开发 CLI，原生 `codebuddy --acp` |
+| `opencode` | 可选的第三家 CLI，原生 `opencode acp` |
 
-三个 CLI 装哪个用哪个：`cargo run -- doctor` 只检查当前配置里实际用到的那些。
+三个 CLI 装哪个用哪个：`cargo run -- doctor` 只检查当前配置里实际用到的那些（对 ACP 启动命令做 `initialize` 握手）。
 
 ## 3. 启动
 
@@ -63,8 +64,8 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 3. PM 判断：
    - 文档/README/CHANGELOG/文案类 → 自己动手；
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
-4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 退出再后台执行「开发 → 检查」。
-   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发提示词（`{{HARD_RULES}}`），不只依赖开发去读文件。
+4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 本轮 turn 结束再后台执行「开发 → 检查」。
+   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发本轮指令（`{{HARD_RULES}}`），不只依赖开发去读文件；固定开发规则在 `brief_dev.md` 中会话建立时下发一次。
 5. 检查 PASS 后，若会话里有 `TESTS.md`，先由独立测试角色执行测试（`report/TEST-<n>.md`）；测试 PASS 才自动交付。测试 FAIL 不交付，回到 PM 规划：改代码 / 改用例 / 接受风险。检查 FAIL 时框架不立刻打回，先让 PM 在检查报告里写《本轮开发指令》（目标 / 上轮问题 / 本轮动作 / 验收 / 剩余）和 `## 决策依据（审计）`，再写「下一步：打回开发 / 结束任务」；普通模式打回超 5 次停止回讨论态，目标模式不设上限。
    检查报告是 PM 的审计/裁定记录，还包含「PM 对开发提出问题的裁定（审计记录）」「本轮进展判定」「测试用例执行」；框架把《本轮开发指令》原文注入 `dev_fix.md` 的 `{{DEV_INSTRUCTION}}`，开发不需要通读检查报告。指令只写在本轮 `REVIEW-<n>.md` 里，不新增文件。PM 可以在规划环节更新 `HANDOFF.md` / `ASSIGN.md` / `TESTS.md`，但不能改需求、验收标准或源码。
 
@@ -118,13 +119,13 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 
 ### 独立测试阶段（Testing）
 
-检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，独立会话 `{task}-test`，CLI/模型默认跟随开发、设置面板可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；用例正文直接注入提示词，测试的输入里不出现开发报告/检查报告。`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。测试进程启动失败先自动重试一次，仍失败即停止，不会被当成「测试未通过」触发打回。没有 `TESTS.md` 的简单任务跳过该阶段。
+检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，独立 ACP 会话，会话 ID 由 agent 生成；CLI/模型/ACP 启动命令在未单独配置时完整跟随开发，设置面板或任务级接口可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；提示词只给用例文件路径与任务书，由测试自己读取，测试的输入里不出现开发报告/检查报告。`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。测试进程启动失败先自动重试一次，仍失败即停止，不会被当成「测试未通过」触发打回。没有 `TESTS.md` 的简单任务跳过该阶段。
 
 ### 长跑进程（`/exec`）
 
-agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束、CLI 退出时被回收；CLI 的沙箱
-还会拦下 `start` / `Start-Process` / WMI 这类“创建分离进程”的动作。所以会持续占用端口、
-不返回的进程（dev server、预览服务、数据库）必须交给框架托管：
+ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管（会话轮换/退出时随进程树回收，
+也不出现在遥测台账里）；agent 的沙箱还可能拦下 `start` / `Start-Process` / WMI 这类“创建分离进程”
+的动作。所以会持续占用端口、不返回的进程（dev server、预览服务、数据库）必须交给框架托管：
 
 - 框架直接 spawn（Windows 带 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`），不在 agent 的进程树里，agent 退出不影响；
 - 输出追加到 `<项目>/.ai-team/runtime/<name>.log`，不占用任何管道；进程退出时日志末尾追加 `进程退出（PID x，退出码 y）`；
@@ -167,29 +168,31 @@ agent 是短命子进程：它自己用 shell 起的服务，会在本轮结束�
 `model` 省略 = 不改、空串 = 交回 CLI 自选；`cli` 省略 = 不改。
 
 - 模型随时可改，**下一轮执行生效**：模型在进程启动时就被取走，所以在开发跑着的时候
-  改模型也不会影响正在跑的那一轮，只影响下一次启动的开发 / PM 进程。落盘时
+  改模型也不会影响正在跑的那一轮，只影响后续轮次（ACP 会话会按最新设置重新下发模型配置）。落盘时
   `Runner::save()` 会保留磁盘上的 `pmModel`/`devModel`/`pmCli`/`devCli`，避免跑完一轮
   把用户刚改的模型写回旧值；接口自身也只改这几个字段（`TaskState::patch_agents`），
   不会冲掉后台任务同时写入的阶段字段；
 - 改 `cli` 只有在**会话确实还没动过**时才允许，否则返回 409——pi 与 codebuddy 的会话记录
   各自独立存放，换 CLI 后原来的会话 ID 就失效了。有进程正在跑时同样拒绝换 CLI；
 - 该角色正在手动压缩时改它的模型返回 409（压缩进程已经把模型读走了）。
-  「动过」的判据是 CLI 侧可能有会话：`chat.jsonl` 里已有任意一条记录（user / pm /
-  event / report 都算，`/plan`、`/prototype` 只写 event），或者 `logs/` 下存在
-  `<stage>.prompt.md`（`agent::run` 一进来就写）。**不看有没有用户发言**——
+  「动过」的判据是 agent 侧可能有会话：`chat.jsonl` 里已有任意一条记录（user / pm /
+  event / report 都算，`/plan`、`/prototype` 只写 event），或者 `sessions/<role>.jsonl`、
+  `logs/prompts.jsonl`、`logs/acp-*.jsonl` 已落盘（以及旧布局的 `.prompt.md`）。**不看有没有用户发言**——
   没说过话不代表没建立过会话；
 - 会话建立时（`Runner::start_session`）会把当时的 CLI 类型写进 `state.json`
   的 `pmCli`/`devCli`，此后设置面板改默认值不再影响已有会话，只影响新建会话；
 - 换 CLI 会同时重置该角色的会话 ID 与模型覆盖（`pmModel`/`devModel`）。
 
-`POST /api/tasks/{id}/compact` 手动压缩会话上下文，body `{"target":"pm"|"dev","instructions":"…"}`
-（`target` 缺省 pm），受理即 202，结果经 SSE 的 `info` 事件回到界面。两个角色按**各自的忙闲**
-判定，不是看整条任务：
+| 角色会话窗口 API | 说明 |
+|---|---|
+| `GET /api/tasks/{id}/sessions/{role}` | 角色 ACP 会话快照（状态、sessionId、可用原生命令 `availableCommands`、`configOptions`/`modes`、`usage`、最近 `transcript`） |
+| `POST /api/tasks/{id}/sessions/{role}/prompt` | 向角色会话原样发送用户消息或原生命令（`{"message":"/compact"}` 等），入队串行 |
+| `POST /api/tasks/{id}/sessions/{role}/cancel` | 取消该角色当前 turn（`session/cancel`） |
+| `POST /api/tasks/{id}/sessions/{role}/new` | 轮换到全新 ACP 会话（清会话 ID，重建后重新下发角色规则） |
+| `POST /api/tasks/{id}/sessions/{role}/config` | 切换会话级 config option（如 `model`）或 `modeId` |
+| `GET /api/tasks/{id}/session-events` | 角色会话 SSE：`delta`（文本/思考流）、`entry`（完整记录）、`status`、`commands`、`config`、`usage`、`compaction` |
 
-- `target=pm`：只要求 PM 侧空闲（无聊天回复、无 PM 长任务、未在压缩）。**开发长任务在跑时也能压**
-  ——压的是 PM 的会话，碰不到开发进程。此时只占「PM 串行锁」+ 聊天锁，不占任务锁（开发整链
-  在后台一直持着任务锁，抢它必然失败）；
-- `target=dev`：要求整条任务空闲，并独占任务锁 + 聊天锁——压开发上下文会打断正在跑的开发。
+`role` 为 `pm` / `dev` / `test`。PM 的日常聊天仍走 `POST /api/tasks/{id}/chat`（原样入队 PM 会话，回复落 `chat.jsonl` 并广播 `chat` 事件）。
 
 ### 只重跑测试（检查已 PASS）
 
@@ -210,7 +213,8 @@ FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**�
 ├── input/REQUIREMENT.md      框架从聊天汇总（背景与追溯）
 ├── docs/                     REQUIREMENT / ACCEPTANCE / HANDOFF / CHANGELOG / archive
 ├── report/                   REPORT-<n>（每轮开发一份）/ REVIEW-<n> / DELIVERY
-├── logs/                     timeline.md、<阶段>.jsonl、<阶段>.prompt.md、prompts.jsonl、scheduler.log
+├── logs/                     timeline.md、acp-<role>.jsonl、acp-<role>.stderr.log、prompts.jsonl、scheduler.log
+├── sessions/                 pm.jsonl / dev.jsonl / test.jsonl（ACP transcript）
 ├── chat.jsonl                user / pm / event / report
 ├── control.token
 └── state.json                状态台账（原子写；若只剩 state.json.tmp，加载时按中断恢复并关闭目标模式）
@@ -236,24 +240,20 @@ FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**�
 
 ## 7. 配置
 
-- `config.json`（静态）：`pm`/`dev` 各自的 `cli`、`command`、`extraArgs`，
+- `config.json`（静态）：`pm`/`dev`/`test` 各自的 `cli`、`command`（ACP 启动命令，显式覆盖自动预设；pi 可配 `["node","d:/project/pi-acp/dist/index.js"]`）、`extraArgs`，
   `maxRejectCount`（默认 3）、`maxCapReflections`（默认 2）、`artifactRetry`（默认 2）、`settingsDb`、
   `compactTokens`（默认 150000）、`compactLogBytes`（默认 4 MiB）。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
 
-### 开发会话自动压缩
+### 会话压缩
 
-框架在**每次派发开发之前**（首次实现与打回修复）按需压缩开发会话：`state.json` 的
-`devContextTokens` 是 CLI 自报的上下文大小（pi 取 `message_update.usage` 的
-`input + cacheRead`，codebuddy 取 `system/usage_update` 的
-`input_tokens + cache_read_input_tokens`）；超过 `compactTokens`，或上一轮开发日志超过
-`compactLogBytes`，就先调一次压缩。压缩失败只记警告、不阻断派单；成功后清空
-`devContextTokens` 并在聊天里留一行（例如「开发上下文已压缩：压缩前约 257216 tokens」）。
-`/control/dev` 遇到 `length`、或开发没写出报告时，会弃用当前开发会话（`start_new_dev_session()`），
-下次派单从新会话开始。
-
-codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + **空 result**，
-判定必须按「有分界即成功」，用 `compact_metadata.pre_tokens` 展示；拿最终文本当判据会误报失败。
+框架不再拉起无头压缩进程，压缩全部通过 ACP 会话完成：`usage_update` 自报的 `used` 写入
+`state.devContextTokens`；超过 `compactTokens` 或上一轮开发日志超过 `compactLogBytes` 时，
+向该角色 ACP 会话发送原生命令 `/compact`（FIFO 队列），失败只记警告、不阻断派单。
+agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 会话会自动补发一次角色规则。
+手动压缩接口 `POST /api/tasks/{id}/compact` 的 `target` 支持 `pm` / `dev` / `test`，三个角色共用同一入口。
+`/control/dev` 遇到 `length`、或开发没写出报告时弃用当前开发会话（清空 `devSessionId`），
+下一次进入全新 ACP 会话并重新下发 `brief_dev.md`。
 
 ### 打回上限后的反思重试
 
@@ -272,38 +272,32 @@ codebuddy 2.x 的 `/compact` 成功时只发 `system/compact_boundary` + **空 r
 事件存在 `<配置目录>/data/notifications.jsonl`，保留最近 500 条，供手机端离线补发。
 
 
-**agent 执行没有任何超时。** 一轮 PM 聊天、一轮开发跑多久都由它自己决定，框架不按
-时间自动杀。真卡住了只有两条出路：用户在界面上点暂停，或 PM 调 `/control/stop`。
-唯一保留的强制终止是「stdout 已关闭但进程 30 秒还没退出」——那是残留子进程把调度器
-卡死的收尾兜底，与任务时长无关。
+**ACP agent 会话没有超时。** 一轮 PM 聊天、一轮开发跑多久都由 agent 自己决定，框架不按
+时间自动杀。真卡住了只有两条出路：用户在界面上点停止（向会话发 `session/cancel`），
+或 PM 调 `/control/stop`。ACP 子进程 `kill_on_drop`，会话轮换时先 `session/close`（能力允许时）或杀进程树。
 
 网页「⚙ 设置」读写 `/api/config`；保存不改写 `config.json`。设置里的是**默认值**：
 新建会话时写进 `state.json` 的 `pmCli`/`devCli`（模型同理，但只有会话里显式改过才落
 `pmModel`/`devModel`），之后在聊天输入框右侧改的是**该会话自己**的配置。
 
-### 三种 CLI 的差异
+### ACP 接入方式
 
 | | pi | codebuddy | opencode |
 |---|---|---|---|
-| 无头入口 | `pi --mode json` | `codebuddy -p --output-format stream-json` | `opencode run --format json --auto` |
-| 会话续接 | `--session-id <id>`，有则开、无则建 | 首轮新建，抓 `session_id` 后 `--resume` | 首轮新建，抓 `sessionID` 后 `--session <ses_…>` |
-| 列出模型 | `pi --list-models`（对齐表格） | `codebuddy --help` 里的 `Currently supported:` | `opencode models`（一行一个 `provider/model`） |
-| 压缩会话 | `--mode rpc` 发 `{"type":"compact"}` | 无头模式发 `/compact` | `POST /api/session/{id}/compact` 后轮询结果 |
+| ACP 启动 | 适配器命令（如 `["node","d:/project/pi-acp/dist/index.js"]`，写进 `config.json` 的 `command`） | 默认 `codebuddy --acp` | 默认 `opencode acp` |
+| 能力 | 适配器支持 `loadSession`/`resume`/slash 命令/usage；不支持 `systemPrompt`，角色规则走新会话首条消息 | 原生 ACP；支持 `loadSession`/slash 命令等（能力按 `initialize` 返回协商） | 原生 ACP |
+| 压缩 | 原生命令 `/compact` | 原生命令 `/compact` | 原生命令 `/compact` |
 
-opencode 适配的几条硬约束，改动这块代码前先看一眼：
+会话能力全部按 `initialize` / `session/new` 返回值协商：`session/resume` 优先（不重放历史），
+没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；
+`available_commands_update` 驱动前端的 `/` 命令面板；`session/request_permission` 自动批准并记入 transcript。
+`codebuddy`/`opencode` 的 `command` 显式配置时原样使用（需要自行带上 `--acp`/`acp` 等参数），
+缺省时由后端按 CLI 预设补齐。
 
-- `--session` 只接受已存在、且以 `ses` 开头的 ID，所以它和 codebuddy 一样是「首轮抓 ID」，
-  不能像 pi 那样预生成 `<任务ID>-pm`。会话 ID 从事件流顶层 `sessionID` 抓取并回写 `state.json`。
-- 失败信息只在事件流里：模型、额度、鉴权出错时事件是 `{"type":"error",...}`，
-  而进程仍以 0 退出。失败判定必须读事件流，不能只看退出码。
-- `--auto` 是必需参数：无头模式无法向人询问权限，不加它工具调用会被直接拒绝。
-- 压缩没有命令行入口（`run` 里发 `/compact` 只会被当成用户原话交给模型），只能调后台
-  服务接口，因此依赖 OpenCode 的常驻后台服务（默认行为，不需要 `--standalone`）。
-  压缩请求只是「受理」，返回一条 `type=compaction` 的消息，结果要按消息 ID 轮询
-  `GET /api/session/{id}/message/{id}` 才能确认，失败原因也挂在这条消息上。
-- 压缩接口没有「自定义指令」入参：压缩时填的指令对 opencode 会被忽略并记一行提示。
-- OpenCode 自带的 `question` 工具在无头模式下会被自动取消，问题只能写在聊天回复里，
-  和提示词里的约定一致。
+模型列表（`GET /api/models`）同样通过 ACP 探测：`initialize` + `session/new` 后读取
+`configOptions` 中 `category=model` 的选项（pi-acp、opencode）或 `models.availableModels`
+（codebuddy），不调用模型；codebuddy 的 `models` 会合成为 `configOptions.model`，切换模型走
+`session/set_model`。仅当 ACP 探测失败时回退旧 CLI 列表命令（pi 用 PATH 中的 `pi --list-models`）。
 
 ## 8. 端口
 

@@ -1,7 +1,7 @@
 //! 可执行文件解析：PATH 扫描、npm 全局 shim 的 node 直连、.cmd 包装兜底。
 
 use crate::config::{AgentConfig, CliKind, CommandSpec};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -393,29 +393,4 @@ pub fn describe(resolved: &ResolvedCommand, args: &[String]) -> String {
     let mut parts = vec![resolved.display()];
     parts.extend(args.iter().cloned());
     parts.join(" ")
-}
-
-/// 供 doctor 使用：执行一次 `--version` 验证命令真的能起来。
-pub async fn probe_version(resolved: &ResolvedCommand, extra: &[String]) -> Result<String> {
-    let mut args = vec!["--version".to_string()];
-    args.extend_from_slice(extra);
-    let mut cmd = build_command(resolved, &args);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
-        .await
-        .context("执行 --version 超时（30 秒）")?
-        .with_context(|| format!("启动命令失败：{}", resolved.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let summary = if !stdout.is_empty() { stdout } else { stderr };
-    if !output.status.success() {
-        bail!(
-            "退出码 {:?}：{}",
-            output.status.code(),
-            crate::protocol::one_line(&summary, 200)
-        );
-    }
-    Ok(crate::protocol::one_line(&summary, 120))
 }

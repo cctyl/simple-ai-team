@@ -370,22 +370,19 @@ pub struct TaskState {
     pub pm_session_id: String,
     #[serde(default)]
     pub dev_session_id: Option<String>,
-    /// 开发会话的代数：PM 切新会话时递增，使 pi 生成全新的确定性会话 ID。
-    ///
-    /// pi 的兜底 ID 是按任务 ID 确定性生成的；只清空 `dev_session_id` 会让 pi
-    /// 重新生成同一个 ID、resume 回旧对话。旧 state.json 没有这个字段，默认 0。
+    /// 开发会话的代数：每次要求切新会话时递增，记录轮换次数（会话 ID 由 ACP agent 生成）。
+    /// 旧 state.json 没有这个字段，默认 0。
     #[serde(default)]
     pub dev_session_seq: u32,
     /// 测试角色的独立会话 ID（与开发分开，避免测试提示词污染开发上下文）。
     #[serde(default)]
     pub test_session_id: Option<String>,
-    /// 测试会话的代数：一直续用会让上下文越滚越大（实测 1.5 小时 / 223k tokens 后
-    /// 模型输出退化成乱码），换新会话时递增，使 pi 生成全新的确定性会话 ID。
+    /// 测试会话的代数：一直续用会让上下文越滚越大，换新会话时递增并清空会话 ID。
     #[serde(default)]
     pub test_session_seq: u32,
-    /// 换 PM agent 后的一次性标记：下一轮聊天把全部文字消息（而不是最近 24 条）
-    /// 塞进 HISTORY，让新 agent 接上完整来龙去脉；发完那一轮就清除。
-    /// 旧 state.json 没有这个字段，默认 false。
+    /// 换 PM agent / 轮换 PM 会话后的一次性标记：下一轮聊天把全部文字消息
+    /// 作为历史回放（`history_replay` 模板）发一次，让新会话接上完整来龙去脉；
+    /// 发完那一轮就清除。旧 state.json 没有这个字段，默认 false。
     #[serde(default)]
     pub pm_full_replay: bool,
     /// 会话建立时绑定的 PM / 开发 CLI 类型。
@@ -930,41 +927,17 @@ impl TaskState {
     }
 
     /// PM 要求切换新开发会话：清空当前会话 ID 并递增代数。
-    ///
-    /// codebuddy 清空后自然走 `Session::New`；pi 则由 `fallback_dev_session_id()`
-    /// 用新代数生成一个从未用过的 ID，保证不会 resume 回旧对话。
+    /// 下一次执行时 ACP 运行时因为 ID 为空会新建会话并重新下发角色规则。
     pub fn start_new_dev_session(&mut self) {
         self.dev_session_id = None;
         self.dev_context_tokens = None;
-        self.test_session_id = None;
         self.dev_session_seq = self.dev_session_seq.saturating_add(1);
         self.updated_at = timestamp();
-    }
-
-    /// pi 的兜底开发会话 ID：首代 `{task_id}-dev`，之后 `{task_id}-dev-{seq}`。
-    pub fn fallback_dev_session_id(&self) -> String {
-        if self.dev_session_seq == 0 {
-            format!("{}-dev", self.task_id)
-        } else {
-            format!("{}-dev-{}", self.task_id, self.dev_session_seq)
-        }
     }
 
     pub fn set_test_session(&mut self, session_id: Option<String>) {
         self.test_session_id = session_id;
         self.updated_at = timestamp();
-    }
-
-    /// 测试角色的确定性会话 ID：`{task_id}-test`，换过会话后带代数后缀。
-    ///
-    /// pi 的 `--session-id` 有则续、无则建；只清空 `test_session_id` 会重新生成
-    /// 同一个 ID、续回那个已经被长上下文拖垮的会话，所以必须靠代数换一个新 ID。
-    pub fn fallback_test_session_id(&self) -> String {
-        if self.test_session_seq == 0 {
-            format!("{}-test", self.task_id)
-        } else {
-            format!("{}-test-{}", self.task_id, self.test_session_seq)
-        }
     }
 
     /// 换一个全新的测试会话：清空 ID 并递增代数（下一轮用新上下文，不续旧对话）。
@@ -981,14 +954,6 @@ impl TaskState {
         self.test_session_seq = self.test_session_seq.saturating_add(1);
         self.test_model = None;
         self.updated_at = timestamp();
-    }
-
-    /// PM 会话是否已真实建立。
-    ///
-    /// pi 固定 ID 模式下 `pm_session_id` 始终是 `<task-id>-pm`，`--session-id`
-    /// 既建立也续聊；codebuddy / opencode 模式下首次调用前是占位 ID，不能拿去续聊。
-    pub fn pm_session_established(&self) -> bool {
-        self.pm_session_id != format!("{}-pm", self.task_id)
     }
 
     /// 标记某一个长任务开始。
@@ -1167,19 +1132,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_session_rotation_changes_the_deterministic_id() {
+    fn test_session_rotation_clears_id_and_bumps_sequence() {
         let mut state = TaskState::new("task-test", "测试会话", 3);
-        assert_eq!(state.fallback_test_session_id(), "task-test-test");
+        assert_eq!(state.test_session_seq, 0);
         state.set_test_session(Some("old".to_string()));
         state.start_new_test_session();
         assert!(state.test_session_id.is_none());
-        assert_eq!(state.fallback_test_session_id(), "task-test-test-1");
+        assert_eq!(state.test_session_seq, 1);
         // 换 CLI 也要换新会话：旧 CLI 的会话 ID 在新 CLI 里根本不存在。
         state.set_test_session(Some("old-again".to_string()));
         state.reset_test_session(CliKind::Codebuddy);
         assert_eq!(state.test_cli, Some(CliKind::Codebuddy));
         assert!(state.test_session_id.is_none());
-        assert_eq!(state.fallback_test_session_id(), "task-test-test-2");
+        assert_eq!(state.test_session_seq, 2);
         assert!(
             state.test_model.is_none(),
             "换 CLI 不能沿用旧 CLI 的模型覆盖"
@@ -1241,9 +1206,8 @@ mod tests {
         let state = TaskState::load(&path).unwrap();
         assert_eq!(state.status, StageStatus::Delivered);
         assert_eq!(state.dev_session_id.as_deref(), Some("task-old-dev"));
-        // 旧文件没有 devSessionSeq 字段，默认 0，兜底 ID 与历史行为一致。
+        // 旧文件没有 devSessionSeq 字段，默认 0。
         assert_eq!(state.dev_session_seq, 0);
-        assert_eq!(state.fallback_dev_session_id(), "task-old-dev");
         assert!(state.job.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1482,22 +1446,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 切新会话：清空会话 ID、代数递增；pi 兜底 ID 随代数变化，不与旧会话撞 ID。
+    /// 切新会话：清空会话 ID、代数递增，旧会话不再被续用。
     #[test]
-    fn start_new_dev_session_advances_seq_and_fallback_id() {
+    fn start_new_dev_session_clears_id_and_advances_seq() {
         let mut state = TaskState::new("task-seq", "切换", 5);
-        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev");
+        assert_eq!(state.dev_session_seq, 0);
 
-        state.set_dev_session(Some("task-seq-dev".to_string()));
+        state.set_dev_session(Some("dev-session-abc".to_string()));
+        state.dev_context_tokens = Some(1234);
         state.start_new_dev_session();
         assert!(state.dev_session_id.is_none(), "切换后旧会话 ID 应被清空");
+        assert!(state.dev_context_tokens.is_none());
         assert_eq!(state.dev_session_seq, 1);
-        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev-1");
 
         // 再切一次继续递增，历史代数不复用。
         state.start_new_dev_session();
         assert_eq!(state.dev_session_seq, 2);
-        assert_eq!(state.fallback_dev_session_id(), "task-seq-dev-2");
     }
 
     /// 中断残留：state.json 缺失但 .json.tmp 完整时，按中断恢复并关闭目标模式。
@@ -1547,7 +1511,6 @@ mod tests {
         let loaded = TaskState::load(&path).unwrap();
         assert_eq!(loaded.dev_session_seq, 1);
         assert!(loaded.dev_session_id.is_none());
-        assert_eq!(loaded.fallback_dev_session_id(), "task-seq-save-dev-1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -368,10 +368,16 @@ impl LoadedConfig {
             _ => PathBuf::from("."),
         };
 
+        // 配置文件里是否显式写了 `test` 角色（用于「没单独配时跟随开发」的判定）。
+        let mut test_in_file = false;
         let mut config = if existed {
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
             let trimmed = raw.trim_start_matches('\u{feff}');
+            test_in_file = serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .and_then(|value| value.get("test").cloned())
+                .is_some();
             serde_json::from_str::<Config>(trimmed)
                 .with_context(|| format!("解析配置文件失败（JSON 格式有误）：{}", path.display()))?
         } else {
@@ -385,15 +391,23 @@ impl LoadedConfig {
         let store = SettingsStore::new(settings_db_path(&config, &base_dir));
         // 库里的行覆盖文件里的同名项；库不可用（首次运行、权限不足）就退回文件配置，
         // 不能让设置面板的问题挡住整个调度器。
+        let mut test_explicit = test_in_file;
         match store.load_all() {
             Ok(items) => {
                 for (role, settings) in items {
+                    if role == Role::Test {
+                        test_explicit = true;
+                    }
                     config.agent_mut(role).apply_settings(&settings);
                 }
             }
             Err(err) => {
                 eprintln!("[配置] 读取设置库失败，暂时沿用 config.json：{err:#}");
             }
+        }
+        // 测试角色没有在配置文件或设置库里单独配置时，完整跟随开发（含 ACP 启动命令）。
+        if !test_explicit {
+            config.test = config.dev.clone();
         }
 
         Ok(Self {
@@ -478,6 +492,26 @@ pub fn normalize(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_role_inherits_dev_command_when_not_configured() {
+        let dir = std::env::temp_dir().join(format!("ai-team-cfg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "workspaceRoot": "../workspace",
+                "pm": {"cli": "pi", "command": ["node", "d:/project/pi-acp/dist/index.js"]},
+                "dev": {"cli": "pi", "command": ["node", "d:/project/pi-acp/dist/index.js"]}
+            }"#,
+        )
+        .unwrap();
+        let loaded = LoadedConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.config.test.cli, Some(CliKind::Pi));
+        assert_eq!(loaded.config.test.command, loaded.config.dev.command);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_role_round_trips() {

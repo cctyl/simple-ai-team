@@ -27,7 +27,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 环境自检：探测 pi / codebuddy、模型配置、目录可写（不消耗模型额度）
+    /// 环境自检：探测各角色 ACP agent 握手、模型配置、目录可写（不消耗模型额度）
     Doctor(DoctorArgs),
     /// 列出历史任务（按工作区分组）
     List,

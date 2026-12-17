@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { api, type ActivityEvent, type ChatDraftImage, type ChatMessage, type PromptRecord, type Task } from '../api'
+import {
+  api,
+  type ActivityEvent,
+  type ChatDraftImage,
+  type ChatMessage,
+  type PromptRecord,
+  type RoleKey,
+  type RoleSessionSnapshot,
+  type SlashCommand,
+  type Task,
+} from '../api'
 import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
@@ -8,6 +18,15 @@ import SessionAgents from './SessionAgents.vue'
 
 const props = defineProps<{
   task: Task | null
+  /** 当前窗口对应的角色：PM / 开发 / 测试共用这一套界面，只是数据源不同。 */
+  role?: RoleKey
+  /** 当前角色的 ACP 会话快照（状态、命令、配置、模式、用量、transcript）。 */
+  snapshot?: RoleSessionSnapshot | null
+  /** 角色会话快照拉取中。 */
+  roleLoading?: boolean
+  /** 角色会话的流式回复 / 思考增量（来自 /session-events）。 */
+  liveText?: string
+  liveThought?: string
   messages: ChatMessage[]
   /** 动作流水的当前窗口（后端按绝对序号分段取回，不是整条时间线）。 */
   events: ActivityEvent[]
@@ -33,6 +52,11 @@ const props = defineProps<{
   /** 正在压缩哪个角色的会话（PM / 开发各自独立，压缩期间禁用入口）。 */
   compactingPm?: boolean
   compactingDev?: boolean
+  compactingTest?: boolean
+  /** PM 会话的原生 slash 命令（来自 ACP available_commands_update）。 */
+  slashCommands?: SlashCommand[]
+  /** PM 会话当前上下文用量（来自 ACP usage_update）。 */
+  contextUsage?: { used?: number; size?: number } | null
 }>()
 
 const emit = defineEmits<{
@@ -50,8 +74,14 @@ const emit = defineEmits<{
   agentsSaved: [task: Task]
   /** 面板打开时取到的最新快照（静默刷新，不提示）。 */
   taskRefreshed: [task: Task]
-  /** 手动压缩某个角色的会话上下文；工具行只发 pm，dev 由模型弹层发起。 */
-  compact: [target: 'pm' | 'dev']
+  /** 手动压缩某个角色的会话上下文；三个角色共用同一个入口。 */
+  compact: [target: 'pm' | 'dev' | 'test']
+  /** 角色会话级配置/模式变更（与 /sessions/{role}/config 对应）。 */
+  config: [patch: { configId?: string; value?: unknown; modeId?: string }]
+  /** 重新拉取当前角色的会话快照。 */
+  refresh: []
+  /** 放弃当前角色会话记忆，下一次新建全新 ACP 会话。 */
+  newSession: []
   /** 目标模式已开启：交给上层刷新会话快照。 */
   goalStarted: []
   /** 轨迹向上 / 向下滚动换页：交给上层按绝对序号补一页。 */
@@ -62,7 +92,14 @@ const emit = defineEmits<{
   /** 切到「提示词」页签：交给上层重拉注入记录整表（记录只增不减）。 */
   loadPrompts: []
 }>()
+const ROLE_LABEL: Record<RoleKey, string> = { pm: 'PM', dev: '开发', test: '测试' }
+const roleKey = computed<RoleKey>(() => props.role ?? 'pm')
+const isPm = computed(() => roleKey.value === 'pm')
+const roleLabel = computed(() => ROLE_LABEL[roleKey.value])
+const snapshot = computed(() => props.snapshot ?? null)
+
 const draft = ref('')
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
 
 /**
  * 待发送的图片：`url` 用于缩略图，`path` 随消息发给后端。
@@ -97,16 +134,21 @@ function removeDraftImage(key: string) {
  * 切走前把当前内容冲给对方，切进来再按会话读回来。
  */
 let draftTaskId: string | null = null
+let draftRole: RoleKey = 'pm'
 let draftTimer: number | null = null
 /** 本地编辑次数：读草稿返回时用它判断「这期间用户是不是又打了字」。 */
 let draftEdits = 0
 /** 已落库的内容基线：内容没变就不重复写库（切会话、发送后清空都会走到）。 */
-let savedTaskId: string | null = null
+let savedKey: string | null = null
 let savedText = ''
 let savedImages = ''
 
 /** 切回某个会话先填这份缓存，等后端内容回来再覆盖，输入框不会闪一下空。 */
 const draftCache = new Map<string, { text: string; images: DraftImage[] }>()
+
+function draftKeyOf(role: RoleKey, taskId: string): string {
+  return `${role}:${taskId}`
+}
 
 function imagesKeyOf(images: DraftImage[]): string {
   return images.map((item) => item.path).join('\n')
@@ -127,11 +169,12 @@ function setDraftContent(text: string, images: DraftImage[]) {
 }
 
 /**
- * 把当前输入框内容落库；`taskId` 是这份内容的主人（切会话时必须先给旧会话）。
+ * 把当前输入框内容落库；`taskId` / `role` 是这份内容的主人（切走时必须先给旧会话）。
  *
+ * 只有 PM 的草稿落后端；开发 / 测试窗口的草稿留在本地缓存里。
  * 失败不影响使用：`saveChatDraft` 自己静默，下次输入还会再存。
  */
-function flushDraft(taskId: string | null, keepalive = false) {
+function flushDraft(taskId: string | null, role: RoleKey, keepalive = false) {
   if (!taskId) return
   if (draftTimer) {
     window.clearTimeout(draftTimer)
@@ -139,12 +182,14 @@ function flushDraft(taskId: string | null, keepalive = false) {
   }
   const text = draft.value
   const images = draftImages.value.map((item) => ({ ...item }))
-  draftCache.set(taskId, { text, images })
-  const key = imagesKeyOf(images)
-  if (savedTaskId === taskId && savedText === text && savedImages === key) return
-  savedTaskId = taskId
+  const key = draftKeyOf(role, taskId)
+  draftCache.set(key, { text, images })
+  const imagesKey = imagesKeyOf(images)
+  if (savedKey === key && savedText === text && savedImages === imagesKey) return
+  savedKey = key
   savedText = text
-  savedImages = key
+  savedImages = imagesKey
+  if (role !== 'pm') return
   void api.saveChatDraft(
     taskId,
     text,
@@ -158,12 +203,14 @@ function scheduleDraftSave() {
   draftEdits += 1
   const id = draftTaskId
   if (!id) return
+  const role = draftRole
+  const key = draftKeyOf(role, id)
   if (draftTimer) window.clearTimeout(draftTimer)
   draftTimer = window.setTimeout(() => {
     draftTimer = null
-    // 防抖期间切了会话：这份内容已经不归当前输入框了，交给切走时那次冲保存。
-    if (draftTaskId !== id) return
-    flushDraft(id)
+    // 防抖期间切了会话/角色：这份内容已经不归当前输入框了，交给切走时那次冲保存。
+    if (!draftTaskId || draftKeyOf(draftRole, draftTaskId) !== key) return
+    flushDraft(id, role)
   }, 500)
 }
 
@@ -175,24 +222,34 @@ watch([draft, draftImages], scheduleDraftSave, { flush: 'sync' })
  * 缓存先顶上，后端返回时再比一次：期间切了会话、或者用户已经接着打字，
  * 都不能拿旧数据把输入框冲掉。
  */
-async function loadDraft(taskId: string | null) {
+async function loadDraft(role: RoleKey, taskId: string | null) {
   if (!taskId) {
     setDraftContent('', [])
-    savedTaskId = null
+    savedKey = null
     savedText = ''
     savedImages = ''
     return
   }
-  const cached = draftCache.get(taskId)
+  const key = draftKeyOf(role, taskId)
+  const cached = draftCache.get(key)
   setDraftContent(cached?.text ?? '', cached?.images ?? [])
-  savedTaskId = taskId
+  savedKey = key
   savedText = cached?.text ?? ''
   savedImages = imagesKeyOf(cached?.images ?? [])
+  if (role !== 'pm') return
 
   const editsAtStart = draftEdits
   const remote = await api.getChatDraft(taskId).catch(() => null)
   if (!remote) return
-  if (draftTaskId !== taskId || props.task?.id !== taskId) return
+  if (
+    !draftTaskId ||
+    draftRole !== role ||
+    draftTaskId !== taskId ||
+    props.task?.id !== taskId ||
+    roleKey.value !== role
+  ) {
+    return
+  }
   if (draftEdits !== editsAtStart) return
   const images: DraftImage[] = remote.images.map((image: ChatDraftImage) => ({
     key: image.path,
@@ -200,10 +257,10 @@ async function loadDraft(taskId: string | null) {
     name: image.name,
     url: image.url || draftImageUrl(taskId, image.path),
   }))
-  savedTaskId = taskId
+  savedKey = key
   savedText = remote.text
   savedImages = imagesKeyOf(images)
-  draftCache.set(taskId, { text: remote.text, images })
+  draftCache.set(key, { text: remote.text, images })
   // 内容没变就别赋值，免得把光标顶到末尾。
   if (remote.text !== draft.value || imagesKeyOf(images) !== imagesKeyOf(draftImages.value)) {
     setDraftContent(remote.text, images)
@@ -212,7 +269,7 @@ async function loadDraft(taskId: string | null) {
 
 /** 刷新/关页：防抖窗口里的输入还在内存里，必须趁卸载前发出去。 */
 function onPageHide() {
-  flushDraft(draftTaskId, true)
+  flushDraft(draftTaskId, draftRole, true)
 }
 
 /**
@@ -292,6 +349,10 @@ function onDrop(event: DragEvent) {
 
 /** 统一入口：数量与体积先在本地拦一道，剩下的交给上传。 */
 function handoffImages(files: File[]) {
+  if (!isPm.value) {
+    emit('notice', '开发 / 测试会话窗口暂不支持粘贴图片，图片请发给 PM')
+    return
+  }
   const room = MAX_IMAGES - draftImages.value.length
   if (room <= 0) {
     emit('notice', `一条消息最多带 ${MAX_IMAGES} 张图片`)
@@ -330,16 +391,39 @@ const pmRunning = computed(
     Boolean(props.task?.chatRunning) ||
     (busy.value && jobAgent.value !== 'dev' && jobAgent.value !== 'test'),
 )
-// 聊天框旁的停止键 = 「停 PM 名下的一切」：PM 正在回复聊天，或 PM 侧长任务
-// （写文档 / 画原型 / 检查 / 说明书）在跑时都出现。开发在遥测面板有自己的停止键。
-// 以前 PM 长任务没有停止入口，用户只能干等（问题 2 的真空地带）。
+/** 角色 ACP 会话自己上报的状态（手动在角色窗口发消息也靠它判断忙闲）。 */
+const sessionRunning = computed(
+  () => snapshot.value?.status === 'running' || snapshot.value?.status === 'connecting',
+)
+/** 当前标签页对应角色是否在跑：PM 看聊天/PM 长任务，开发/测试看任务阶段或会话状态。 */
+const roleRunning = computed(() => {
+  if (roleKey.value === 'pm') {
+    return pmRunning.value || Boolean(props.sending) || sessionRunning.value
+  }
+  if (roleKey.value === 'dev') return devRunning.value || sessionRunning.value
+  return testRunning.value || sessionRunning.value
+})
 const pmLongTaskRunning = computed(
   () => Boolean(props.task?.busy) && props.task?.job?.agent === 'pm',
 )
-const canStop = computed(
-  () => Boolean(props.task?.chatRunning) || props.sending || pmLongTaskRunning.value,
-)
+// 当前窗口的停止键：PM 停 PM 名下的一切；开发/测试停各自正在跑的这一轮。
+const canStop = computed(() => {
+  if (!isPm.value) return roleRunning.value
+  return Boolean(props.task?.chatRunning) || props.sending || pmLongTaskRunning.value
+})
+const pendingStopped = computed(() => {
+  let last = -1
+  props.messages.forEach((message, index) => {
+    if (message.role === 'user' || message.role === 'pm') last = index
+  })
+  if (last < 0) return false
+  return props.messages
+    .slice(last + 1)
+    .some((message) => message.role === 'event' && /停止|中断/.test(message.text))
+})
+
 const canRetry = computed(() => {
+  if (!isPm.value) return false
   const lastConversation = [...props.messages]
     .reverse()
     .find((message) => message.role === 'user' || message.role === 'pm')
@@ -365,22 +449,39 @@ const pmReady = computed(
     !props.task?.pmFullReplay &&
     props.messages.some((message) => message.role === 'user' || message.role === 'pm'),
 )
-const canCompactPm = computed(() => pmReady.value)
-const compactPmBusy = computed(() => Boolean(props.compactingPm))
-// 压的是 PM 的会话，所以只看 PM 闲不闲：开发在跑时照样能压，碰不到开发进程。
-const compactPmDisabled = computed(
-  () =>
-    !props.task ||
-    !canCompactPm.value ||
-    pmRunning.value ||
-    compactPmBusy.value,
-)
-const compactPmTitle = computed(() => {
+
+/** 压缩目标就是当前标签页的角色：PM / 开发 / 测试各压自己的会话。 */
+const compactTarget = computed<RoleKey>(() => roleKey.value)
+const compactBusy = computed(() => {
+  if (roleKey.value === 'pm') return Boolean(props.compactingPm)
+  if (roleKey.value === 'dev') return Boolean(props.compactingDev)
+  return Boolean(props.compactingTest)
+})
+const compactDisabled = computed(() => {
+  if (!props.task || compactBusy.value || roleRunning.value) return true
+  if (roleKey.value === 'pm') return !pmReady.value
+  if (roleKey.value === 'dev') {
+    return !(
+      props.task.devSessionId ||
+      snapshot.value?.connected ||
+      (snapshot.value?.transcript?.length ?? 0) > 0
+    )
+  }
+  return !(
+    props.task.testSessionId ||
+    snapshot.value?.connected ||
+    (snapshot.value?.transcript?.length ?? 0) > 0
+  )
+})
+const compactTitle = computed(() => {
   if (!props.task) return '先选择或新建会话'
-  if (!canCompactPm.value) return '还没和 PM 聊过，没有可压缩的上下文'
-  if (compactPmBusy.value) return '正在压缩 PM 会话，等它完成'
-  if (pmRunning.value) return 'PM 正在回复或执行，等这一轮结束再压缩'
-  return '压缩与 PM 的对话上下文（开发在跑时也能压，不影响开发；开发会话在左侧「模型」弹层里压缩）'
+  if (compactBusy.value) return `正在压缩${roleLabel.value}会话，等它完成`
+  if (roleRunning.value) return `${roleLabel.value}正在执行，等这一轮结束再压缩`
+  if (compactDisabled.value) return `${roleLabel.value}会话还没有上下文可压缩`
+  if (roleKey.value === 'pm') {
+    return '压缩与 PM 的对话上下文（开发/测试在跑时也能压，不影响其它角色）'
+  }
+  return `压缩${roleLabel.value}会话的上下文`
 })
 
 /* ---------- 目标模式 ---------- */
@@ -439,10 +540,38 @@ async function submitGoal() {
   }
 }
 
+const queuedCount = computed(() => props.queued ?? snapshot.value?.queued ?? 0)
+const stopTitle = computed(() => {
+  if (!isPm.value) return `停止${roleLabel.value}当前正在执行的一轮`
+  return pmLongTaskRunning.value
+    ? '停止 PM 正在执行的长任务（开发的停止键在遥测面板）'
+    : '停止 PM 正在回复的这一轮（开发的停止键在遥测面板）'
+})
+const composerPlaceholder = computed(() => {
+  if (!props.task) return '先选择或新建会话'
+  if (isPm.value) {
+    if (props.sending || props.task.chatRunning) {
+      return 'PM 正在回复，再发会排队，等这条说完自动发'
+    }
+    if (testRunning.value) return '测试正在按用例验收；可以直接问 PM，但 PM 只回答、不改任务'
+    if (busy.value) return '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
+    return '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
+  }
+  if (roleRunning.value) {
+    return `${roleLabel.value} 正在执行，消息会排队等当前这轮结束；输入 / 使用原生命令`
+  }
+  return `给${roleLabel.value}发消息，输入 / 使用原生命令，Enter 发送，Shift+Enter 换行`
+})
 const queueHint = computed(() => {
-  const queued = props.queued ?? 0
+  const queued = queuedCount.value
   if (queued > 0) return `已排队 ${queued} 条，当前回复结束后自动发送`
-  if (busy.value) return 'PM 只回答，不改文件、不派单；说「停下」可以停止开发'
+  if (isPm.value) {
+    if (busy.value) return 'PM 只回答，不改文件、不派单；说「停下」可以停止开发'
+    return ''
+  }
+  if (roleRunning.value) {
+    return `${roleLabel.value}正在执行，消息会排队等当前这轮结束；输入 / 使用原生命令`
+  }
   return ''
 })
 
@@ -453,30 +582,40 @@ function fmtTime(at: string): string {
   return part.slice(0, 5) || at
 }
 
-/** 对话：chat.jsonl 的消息与事件，按文件顺序（本身就是时间序）。 */
+/** 对话：chat.jsonl 的消息与事件，或角色 ACP transcript 里的消息，按发生顺序展示。 */
+type ChatRowRole = 'user' | 'pm' | 'dev' | 'test' | 'report' | 'sys'
+
 interface ChatRow {
   key: string
-  role: 'user' | 'pm' | 'report' | 'sys'
+  role: ChatRowRole
   time: string
+  /** 原始时间戳（`2026-12-17 08:48:21`），合并轨迹时按它排序。 */
+  stamp: string
   text: string
   /** 消息附带的可点击文件（相对会话目录）。 */
   files: string[]
   /** 随消息粘贴的图片（相对会话目录，落在 input/images/ 下）。 */
   images: string[]
+  /** 角色会话里的阶段标签（如 dev_implement / test_exec）。 */
+  stage?: string
 }
 
-const chatRows = computed<ChatRow[]>(() =>
-  props.messages
-    .filter((message) => message.text.trim() || (message.images?.length ?? 0) > 0)
-    .map((message, index) => ({
-      key: `m${index}-${message.at}`,
-      role: message.role === 'event' ? 'sys' : message.role,
-      time: fmtTime(message.at),
-      text: message.text,
-      files: message.files ?? [],
-      images: message.images ?? [],
-    })),
-)
+function isAgentRole(role: string): boolean {
+  return role === 'pm' || role === 'dev' || role === 'test'
+}
+
+function chatRowLabel(role: ChatRowRole): string {
+  if (role === 'user') return '你'
+  if (role === 'pm') return 'PM'
+  if (role === 'dev') return '开发'
+  if (role === 'test') return '测试'
+  if (role === 'report') return 'PM · 审查报告'
+  return '系统'
+}
+
+function clockOf(at: string): string {
+  return at.match(/\d{2}:\d{2}:\d{2}/)?.[0] ?? '00:00:00'
+}
 
 /** 会话内图片地址：缩略图与大图预览都走这个接口。 */
 function imageUrl(path: string): string {
@@ -508,12 +647,16 @@ function previewUrl(file: string): string {
 interface TraceRow {
   key: string
   time: string
+  /** 用于和聊天消息一起排序的时刻（HH:MM:SS）。 */
+  stamp: string
   /** 行内那一句话：工具调用有描述时就是描述。 */
   text: string
   /** 弹窗里才看的完整命令，没有就是 null。 */
   detail: string | null
   agent: 'pm' | 'dev' | 'test' | 'frame'
   kind: string
+  /** 详情弹窗里第二段的标题：命令 / 思考内容 / 完整指令…… */
+  detailLabel?: string
 }
 
 /** 轨迹行只占一行，完整内容在弹窗里看（命令、文件路径常常很长）。 */
@@ -528,6 +671,11 @@ const KIND_LABEL: Record<string, string> = {
   warn: '警告',
   error: '错误',
   chat: '对话',
+  command: '框架指令',
+  brief: '角色规则',
+  thought: '思考',
+  tool: '工具',
+  plan: '计划',
 }
 
 function kindLabel(kind: string): string {
@@ -576,26 +724,359 @@ function agentLabel(agent: TraceRow['agent']): string {
   return agent === 'dev' ? 'DEV' : agent === 'test' ? 'TEST' : agent === 'pm' ? 'PM' : 'SYS'
 }
 
-const traceRows = computed<TraceRow[]>(() =>
-  props.events.map((event, index) => ({
-    // 绝对序号做 key：向上翻页后旧行的下标会整体后移，按 index 建 key 会让
-    // 整段重新渲染，滚动位置也就跟着丢了。
-    key: `s${props.traceStart + index}`,
-    time: fmtTime(event.at),
-    text: event.text,
-    detail: event.detail ?? null,
-    agent: eventRole(event),
-    kind: event.kind,
-  })),
-)
+const traceRows = computed<TraceRow[]>(() => {
+  // 阶段大标题在 timeline.md 里没有时刻（at 为「—」）；沿用上一条事件的时刻，
+  // 让它在合并后的对话流里仍停在正确的位置。
+  let lastClock = '00:00:00'
+  return props.events.map((event, index) => {
+    const clock = clockOf(event.at)
+    if (/\d{2}:\d{2}:\d{2}/.test(event.at)) lastClock = clock
+    return {
+      // 绝对序号做 key：向上翻页后旧行的下标会整体后移，按 index 建 key 会让
+      // 整段重新渲染，滚动位置也就跟着丢了。
+      key: `s${props.traceStart + index}`,
+      time: fmtTime(event.at),
+      stamp: /\d{2}:\d{2}:\d{2}/.test(event.at) ? clock : lastClock,
+      text: event.text,
+      detail: event.detail ?? null,
+      agent: eventRole(event),
+      kind: event.kind,
+    }
+  })
+})
 
-const tab = ref<'chat' | 'trace' | 'prompt'>('chat')
-/** 轨迹条数用整条时间线的总数，而不是当前窗口里的行数——它只增不减。 */
+type FeedItem =
+  | { key: string; kind: 'chat'; row: ChatRow }
+  | { key: string; kind: 'trace'; row: TraceRow }
+
+function entryTextOf(entry: Record<string, unknown>): string {
+  return typeof entry.text === 'string' ? entry.text : ''
+}
+
+function planEntriesOf(entry: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw = entry.entries
+  return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : []
+}
+
+function toolContentTextOf(entry: Record<string, unknown>): string {
+  const content = entry.content
+  if (!content) return ''
+  const collect = (value: unknown): string => {
+    if (typeof value === 'string') return value
+    if (Array.isArray(value)) return value.map(collect).join('\n')
+    if (value && typeof value === 'object') {
+      const obj = value as Record<string, unknown>
+      if (typeof obj.text === 'string') return obj.text
+      if (obj.content !== undefined) return collect(obj.content)
+      return JSON.stringify(obj)
+    }
+    return ''
+  }
+  return collect(content).trim()
+}
+
+function toolStatusLabel(status: string): string {
+  switch (status) {
+    case 'completed':
+      return '已完成'
+    case 'failed':
+      return '失败'
+    case 'in_progress':
+      return '执行中'
+    case 'pending':
+      return '等待中'
+    default:
+      return status || '更新'
+  }
+}
+
+function briefLine(text: string, max = 90): string {
+  const line =
+    text
+      .split('\n')
+      .map((item) => item.trim())
+      .find(Boolean) ?? ''
+  return line.length > max ? `${line.slice(0, max)}…` : line
+}
+
+interface RoleFeedData {
+  feed: FeedItem[]
+  chat: ChatRow[]
+}
+
+/**
+ * 角色窗口的数据源：把 ACP transcript 映射成和 PM 对话框完全相同的行模型。
+ *
+ * - 人发的消息 / agent 回复 → 聊天气泡（用户右侧、角色左侧）；
+ * - 框架指令、角色规则、思考、工具调用、计划 → 与 PM 轨迹行同款的单行轨迹，
+ *   点开详情弹窗看完整内容；
+ * - 通知、压缩、轮次异常 → 与 PM 系统事件同款的事件行。
+ */
+const roleFeed = computed<RoleFeedData>(() => {
+  const feed: FeedItem[] = []
+  const chat: ChatRow[] = []
+  const entries = (snapshot.value?.transcript ?? []) as Array<Record<string, unknown>>
+  entries.forEach((entry, index) => {
+    const at = typeof entry.at === 'string' ? entry.at : ''
+    const time = fmtTime(at)
+    const stamp = clockOf(at)
+    const key = `r${index}-${at}`
+    const type = typeof entry.type === 'string' ? entry.type : ''
+    const text = entryTextOf(entry)
+    const agent = roleKey.value
+    const pushChat = (row: ChatRow) => {
+      chat.push(row)
+      feed.push({ key: `c:${row.key}`, kind: 'chat', row })
+    }
+    const pushTrace = (row: TraceRow) => {
+      feed.push({ key: `t:${row.key}`, kind: 'trace', row })
+    }
+    const pushSys = (value: string) => {
+      const trimmed = value.trim()
+      if (!trimmed) return
+      pushChat({
+        key,
+        role: 'sys',
+        time,
+        stamp,
+        text: trimmed,
+        files: [],
+        images: [],
+      })
+    }
+    switch (type) {
+      case 'session_start':
+        pushSys(
+          `会话已建立${
+            typeof entry.cli === 'string' && entry.cli ? `（${entry.cli}）` : ''
+          }`,
+        )
+        return
+      case 'session_resumed':
+        pushSys('会话已恢复')
+        return
+      case 'brief':
+        pushTrace({
+          key,
+          time,
+          stamp,
+          text: `角色规则（会话开始时下发一次）${briefLine(text) ? ` · ${briefLine(text)}` : ''}`,
+          detail: text,
+          detailLabel: '角色规则正文',
+          agent: 'frame',
+          kind: 'brief',
+        })
+        return
+      case 'user': {
+        const source = typeof entry.source === 'string' ? entry.source : ''
+        const stage = typeof entry.stage === 'string' ? entry.stage : ''
+        if (source === 'framework' || source === 'system') {
+          pushTrace({
+            key,
+            time,
+            stamp,
+            text: `框架指令${stage ? ` · ${stage}` : ''}`,
+            detail: text,
+            detailLabel: '完整指令',
+            agent: 'frame',
+            kind: 'command',
+          })
+          return
+        }
+        pushChat({
+          key,
+          role: 'user',
+          time,
+          stamp,
+          text,
+          files: [],
+          images: [],
+          stage: stage && stage !== 'manual' ? stage : undefined,
+        })
+        return
+      }
+      case 'agent':
+        pushChat({
+          key,
+          role: agent,
+          time,
+          stamp,
+          text,
+          files: [],
+          images: [],
+          stage: typeof entry.stage === 'string' ? entry.stage : undefined,
+        })
+        return
+      case 'thought':
+        pushTrace({
+          key,
+          time,
+          stamp,
+          text: `思考过程 · ${text.length} 字${briefLine(text) ? `：${briefLine(text)}` : ''}`,
+          detail: text,
+          detailLabel: '思考内容',
+          agent,
+          kind: 'thought',
+        })
+        return
+      case 'tool_call': {
+        const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+        const kindName = typeof entry.kind === 'string' ? entry.kind : ''
+        const status = typeof entry.status === 'string' ? entry.status : ''
+        const detail = toolContentTextOf(entry)
+        pushTrace({
+          key,
+          time,
+          stamp,
+          text: `${title ? `调用工具：${title}` : '调用工具'}${
+            kindName ? `（${kindName}）` : ''
+          }${status && status !== 'pending' ? ` · ${toolStatusLabel(status)}` : ''}`,
+          detail: detail || null,
+          detailLabel: '工具详情',
+          agent,
+          kind: 'tool',
+        })
+        return
+      }
+      case 'tool_call_update': {
+        const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+        const status = typeof entry.status === 'string' ? entry.status : ''
+        const detail = toolContentTextOf(entry)
+        if (!title && !detail) return
+        pushTrace({
+          key,
+          time,
+          stamp,
+          text: `${toolStatusLabel(status)}${title ? `：${title}` : ''}`,
+          detail: detail || null,
+          detailLabel: '工具详情',
+          agent,
+          kind: 'tool',
+        })
+        return
+      }
+      case 'plan':
+      case 'plan_update':
+      case 'plan_removed': {
+        const items = planEntriesOf(entry)
+        const done = items.filter((item) => item.status === 'completed').length
+        const detail = items
+          .map((item) => `[${String(item.status ?? 'pending')}] ${String(item.content ?? item.title ?? '')}`)
+          .join('\n')
+        pushTrace({
+          key,
+          time,
+          stamp,
+          text:
+            type === 'plan_removed'
+              ? '执行计划已移除'
+              : `执行计划 · ${done}/${items.length} 完成`,
+          detail: detail || null,
+          detailLabel: '计划条目',
+          agent,
+          kind: 'plan',
+        })
+        return
+      }
+      case 'notice':
+        pushSys(text)
+        return
+      case 'turn_end': {
+        const error = typeof entry.error === 'string' ? entry.error : ''
+        if (error) pushSys(`本轮失败：${error}`)
+        else if (entry.cancelled) pushSys('本轮已取消')
+        else if (
+          typeof entry.stopReason === 'string' &&
+          entry.stopReason &&
+          entry.stopReason !== 'end_turn'
+        ) {
+          pushSys(`本轮结束（${entry.stopReason}）`)
+        }
+        return
+      }
+      default: {
+        if (type.startsWith('compaction')) {
+          pushSys(text.trim() ? `上下文已压缩：${briefLine(text, 120)}` : '上下文已压缩')
+        }
+      }
+    }
+  })
+  return { feed, chat }
+})
+
+const chatRows = computed<ChatRow[]>(() => {
+  if (!isPm.value) return roleFeed.value.chat
+  return props.messages
+    .filter((message) => message.text.trim() || (message.images?.length ?? 0) > 0)
+    .map((message, index) => ({
+      key: `m${index}-${message.at}`,
+      role: (message.role === 'event' ? 'sys' : message.role) as ChatRowRole,
+      time: fmtTime(message.at),
+      stamp: message.at,
+      text: message.text,
+      files: message.files ?? [],
+      images: message.images ?? [],
+    }))
+})
+
+/**
+ * 对话与轨迹合并成一条流：同一个会话里用户消息、PM 回复、工具动作与系统事件
+ * 按发生时刻交错展示，不再单独开「轨迹」页签。开发 / 测试窗口直接使用
+ * transcript 映射出来的同款行模型，顺序就是文件里的发生顺序。
+ *
+ * - `sync` / `chat` 是纯信号，不进流；
+ * - 与对话事件（chat.jsonl 的 event 行）完全同文的系统事件只留对话里那条，避免重复。
+ */
+const feedRows = computed<FeedItem[]>(() => {
+  if (!isPm.value) return roleFeed.value.feed
+  const sysTexts = new Set(
+    chatRows.value
+      .filter((row) => row.role === 'sys')
+      .map((row) => row.text.trim())
+      .filter(Boolean),
+  )
+  const items: { feed: FeedItem; clock: string; order: number }[] = []
+  chatRows.value.forEach((row, index) => {
+    items.push({
+      feed: { key: `c:${row.key}`, kind: 'chat', row },
+      clock: clockOf(row.stamp),
+      order: index,
+    })
+  })
+  traceRows.value.forEach((row, index) => {
+    if (row.kind === 'sync' || row.kind === 'chat') return
+    const text = row.text.trim()
+    if (
+      sysTexts.has(text) &&
+      (row.kind === 'info' || row.kind === 'warn' || row.kind === 'error')
+    ) {
+      return
+    }
+    items.push({
+      feed: { key: `t:${row.key}`, kind: 'trace', row },
+      clock: row.stamp,
+      order: chatRows.value.length + index,
+    })
+  })
+  items.sort((a, b) => a.clock.localeCompare(b.clock) || a.order - b.order)
+  return items.map((item) => item.feed)
+})
+
+const tab = ref<'chat' | 'prompt'>('chat')
 const counts = computed(() => ({
   chat: chatRows.value.length,
-  trace: props.traceTotal,
   prompt: props.promptRecords.length,
 }))
+
+const usageText = computed(() => {
+  const usage = props.contextUsage ?? snapshot.value?.usage
+  if (!usage || typeof usage.used !== 'number') return ''
+  const size =
+    typeof usage.size === 'number' && usage.size > 0
+      ? ` / ${Math.round(usage.size / 1000)}k`
+      : ''
+  return `${Math.round(usage.used / 1000)}k${size}`
+})
 
 /**
  * 角色调用流程：把 PM / 开发 / 检查 / 测试 / 交付串成一条流水线，
@@ -640,10 +1121,12 @@ const flowCurrent = computed(() => {
   const job = props.task.job?.label ? ` · ${props.task.job.label}` : ''
   return `${props.task.statusLabel}${job}`
 })
-/** 上方还有更早的轨迹可翻。 */
-const traceHasOlder = computed(() => props.traceStart > 0)
+/** 上方还有更早的轨迹可翻（只有 PM 的 timeline 分页支持翻页）。 */
+const traceHasOlder = computed(() => isPm.value && props.traceStart > 0)
 /** 下方还有更新的轨迹可翻。 */
-const traceHasNewer = computed(() => props.traceStart + props.events.length < props.traceTotal)
+const traceHasNewer = computed(
+  () => isPm.value && props.traceStart + props.events.length < props.traceTotal,
+)
 
 /* ---------- 提示词页签：注入记录的本地筛选、展开与复制 ---------- */
 
@@ -718,22 +1201,7 @@ function copyPrompt(record: PromptRecord) {
   }, 1400)
 }
 
-/* ---------- 实时状态：单行原地刷新，不堆叠 ---------- */
-
-const now = ref(Date.now())
-const busySince = ref(Date.now())
-let ticker: number | undefined
-
-/** 本会话此刻有没有进程在跑：开发/测试长任务、PM 长任务、PM 回复聊天、刚发出的一条消息。 */
-const running = computed(() => pmRunning.value || devRunning.value || testRunning.value)
-
-/**
- * 本轮开始时的轨迹总数。
- *
- * 顶部那行显示的是「窗口里最后一条事件」，而新一轮刚开始时最后一条还属于上一轮
- * （甚至是开发那轮的动作）。记下基线，只有真来了新事件才把它当成「当前动作」。
- */
-const liveBaseline = ref(0)
+/* ---------- 实时状态 ---------- */
 
 function onKeydownEsc(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
@@ -745,48 +1213,29 @@ function onKeydownEsc(event: KeyboardEvent) {
 }
 
 onMounted(() => {
-  ticker = window.setInterval(() => {
-    now.value = Date.now()
-  }, 1000)
   window.addEventListener('keydown', onKeydownEsc)
   // 刷新/关页/切到后台：先把草稿冲一次，别让防抖窗口里的字白打了。
   window.addEventListener('pagehide', onPageHide)
   // 打开页面时如果已经有选中的会话，直接读它的草稿（watch 只在变化时才触发）。
   draftTaskId = props.task?.id ?? null
-  void loadDraft(draftTaskId)
-  // 坐标条的高亮要先对一次，刷新后不会一直空着。
+  draftRole = roleKey.value
+  void loadDraft(draftRole, draftTaskId)
+  // 坐标条的高亮要先对一次，刷新后不会一直空着；首次进入/切回 PM 标签时
+  // 面板是重新挂载的，不补这次滚动会停在最上面。
   syncActiveMark()
+  void nextTick(() => {
+    scrollToLatest('chat')
+    window.requestAnimationFrame(() => scrollToLatest('chat'))
+  })
 })
 
 onUnmounted(() => {
-  if (ticker) window.clearInterval(ticker)
   if (copyTimer) window.clearTimeout(copyTimer)
   if (promptCopyTimer) window.clearTimeout(promptCopyTimer)
   window.removeEventListener('keydown', onKeydownEsc)
   window.removeEventListener('pagehide', onPageHide)
   if (flashTimer !== null) window.clearTimeout(flashTimer)
-  flushDraft(draftTaskId, true)
-})
-
-watch(running, (on, was) => {
-  if (!on || was) return
-  // 计时从「这一轮真的开始」算起，并把轨迹总数记成基线。
-  busySince.value = Date.now()
-  liveBaseline.value = props.traceTotal
-})
-
-const liveRow = computed<TraceRow | null>(() => {
-  if (!running.value) return null
-  // 还没有第一条新事件：最后一行属于上一轮，不能冒充「当前动作」。
-  if (props.traceTotal <= liveBaseline.value) return null
-  return traceRows.value.length ? traceRows.value[traceRows.value.length - 1] : null
-})
-
-const liveElapsed = computed(() => {
-  if (!liveRow.value) return ''
-  const seconds = Math.max(0, Math.round((now.value - busySince.value) / 1000))
-  if (seconds < 60) return `用时 ${seconds} 秒`
-  return `用时 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+  flushDraft(draftTaskId, draftRole, true)
 })
 
 /**
@@ -794,6 +1243,7 @@ const liveElapsed = computed(() => {
  * 就不要再画一遍，否则界面上会出现两条一模一样的消息。
  */
 const showPending = computed(() => {
+  if (!isPm.value) return false
   const pending = (props.pendingMessage ?? '').trim()
   if (!props.sending || !pending) return false
   const lastUser = [...props.messages].reverse().find((message) => message.role === 'user')
@@ -813,8 +1263,10 @@ interface RailItem {
   time: string
   /** 这条消息的首行，悬浮卡的标题。 */
   title: string
-  /** 紧跟在后面的 PM 回复开头；没回复就空着。 */
+  /** 紧跟在后面的角色回复开头；没回复就空着。 */
   excerpt: string
+  /** 回复者的显示名（PM / 开发 / 测试），悬浮卡里做标签。 */
+  replyLabel: string
   /** 离轨道底边的距离（像素），越新的越靠下。 */
   bottom: number
 }
@@ -861,11 +1313,13 @@ const railItems = computed<RailItem[]>(() => {
     if (row.role !== 'user') return
     order += 1
     let reply = ''
+    let replyLabel = ROLE_LABEL[roleKey.value]
     for (let i = index + 1; i < rows.length; i += 1) {
       const next = rows[i]
       if (next.role === 'user') break
-      if (next.role === 'pm' && next.text.trim()) {
+      if (isAgentRole(next.role) && next.text.trim()) {
         reply = next.text
+        replyLabel = chatRowLabel(next.role)
         break
       }
     }
@@ -875,6 +1329,7 @@ const railItems = computed<RailItem[]>(() => {
       time: row.time,
       title: compactText(firstLineOf(row.text), RAIL_TITLE_CHARS) || '（图片消息）',
       excerpt: compactText(reply, RAIL_EXCERPT_CHARS),
+      replyLabel,
       bottom: 0,
     })
   })
@@ -980,7 +1435,7 @@ watch(
 
 /* ---------- 滚动跟随：只有你停在底部时才跟着新数据走 ---------- */
 
-type StreamTab = 'chat' | 'trace' | 'prompt'
+type StreamTab = 'chat' | 'prompt'
 
 /** 距底部多少像素内算「停在底部」，留点余量吸收亚像素误差。 */
 const BOTTOM_GAP = 24
@@ -989,11 +1444,11 @@ const BOTTOM_GAP = 24
  * 两个页签共用一个滚动容器，但各记各的状态：
  * 在轨迹里上翻、切去对话再切回来，两边的阅读位置都还在原处。
  */
-const pinned = reactive<Record<StreamTab, boolean>>({ chat: true, trace: true, prompt: true })
+const pinned = reactive<Record<StreamTab, boolean>>({ chat: true, prompt: true })
 /** 上翻期间新到达的条数，显示在「回到最新」按钮上。 */
-const unseen = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0, prompt: 0 })
+const unseen = reactive<Record<StreamTab, number>>({ chat: 0, prompt: 0 })
 /** 离开页签时记下的位置，切回来仍在原处。 */
-const savedTop = reactive<Record<StreamTab, number>>({ chat: 0, trace: 0, prompt: 0 })
+const savedTop = reactive<Record<StreamTab, number>>({ chat: 0, prompt: 0 })
 
 const currentPinned = computed(() => pinned[tab.value])
 const currentUnseen = computed(() => unseen[tab.value])
@@ -1053,7 +1508,7 @@ function captureTraceAnchor() {
   if (!el) return
   const top = el.getBoundingClientRect().top
   anchorKey = null
-  for (const row of Array.from(el.querySelectorAll<HTMLElement>('.trace-row[data-key]'))) {
+  for (const row of Array.from(el.querySelectorAll<HTMLElement>('[data-key]'))) {
     const box = row.getBoundingClientRect()
     if (box.bottom > top + 1) {
       anchorKey = row.dataset.key ?? null
@@ -1105,7 +1560,7 @@ function maybePageTrace(el: HTMLElement, atBottom: boolean) {
  * 只在本窗口里滚到底是不够的——最新的那些行根本还没加载进内存。
  */
 function jumpToLatest() {
-  if (tab.value === 'trace' && traceHasNewer.value) {
+  if (tab.value === 'chat' && traceHasNewer.value) {
     if (props.traceLoading) return
     pendingPage = 'latest'
     window.setTimeout(() => {
@@ -1125,14 +1580,37 @@ function onStreamScroll() {
   pinned[kind] = atBottom
   if (atBottom) unseen[kind] = 0
   else savedTop[kind] = el.scrollTop
-  if (kind === 'trace') maybePageTrace(el, atBottom)
-  else if (kind === 'chat') syncActiveMark()
+  if (kind === 'chat') {
+    syncActiveMark()
+    maybePageTrace(el, atBottom)
+  }
 }
 
-// 对话：新消息只在停在底部时跟随，上翻看历史时不打断。
+// 对话：新消息只在停在底部时跟随，上翻看历史时不打断（PM 的 chat.jsonl）。
 watch(
   () => props.messages.length,
-  (length, previous) => follow('chat', Math.max(0, length - (previous ?? 0))),
+  (length, previous) => {
+    if (!isPm.value) return
+    follow('chat', Math.max(0, length - (previous ?? 0)))
+  },
+)
+// 开发 / 测试：transcript 新增条目或流式增量到达时同样跟随末尾。
+watch(
+  () => [
+    snapshot.value?.transcript?.length ?? 0,
+    props.liveText ?? '',
+    props.liveThought ?? '',
+  ],
+  (next, previous) => {
+    if (isPm.value) return
+    const before = previous ?? []
+    const entriesAdded = Number(next[0] ?? 0) - Number(before[0] ?? 0)
+    const liveAdded =
+      String(next[1] ?? '').length > String(before[1] ?? '').length ||
+      String(next[2] ?? '').length > String(before[2] ?? '').length
+    const added = entriesAdded + (liveAdded ? 1 : 0)
+    if (added > 0) follow('chat', added)
+  },
 )
 /**
  * 轨迹窗口换了内容：实时追加要跟随；分页则不动阅读位置。
@@ -1143,17 +1621,18 @@ watch(
 watch(
   () => props.events,
   (next, previous) => {
+    if (!isPm.value) return
     const prevList = previous ?? []
     const added = next.length - prevList.length
     if (pendingPage) {
       const dir = pendingPage
       pendingPage = null
-      if (dir === 'latest') scrollToLatest('trace')
+      if (dir === 'latest') scrollToLatest('chat')
       else restoreTraceAnchor()
       return
     }
     if (added > 0) {
-      follow('trace', added)
+      follow('chat', added)
       return
     }
     // 满窗口时的实时追加：尾部多一条、头部少一条，长度不变但仍算新事件。
@@ -1161,7 +1640,7 @@ watch(
       const prevLast = prevList[prevList.length - 1]?.seq
       const last = next[next.length - 1]?.seq
       if (typeof prevLast === 'number' && typeof last === 'number' && last > prevLast) {
-        follow('trace', last - prevLast)
+        follow('chat', last - prevLast)
       }
     }
   },
@@ -1170,35 +1649,33 @@ watch(
 watch(
   () => props.pendingMessage,
   (value) => {
-    if (!value || tab.value !== 'chat') return
+    if (!isPm.value || !value || tab.value !== 'chat') return
     scrollToLatest('chat')
   },
 )
+const viewKey = computed(() => (props.task?.id ? `${roleKey.value}:${props.task.id}` : ''))
 watch(
-  () => props.task?.id,
-  (next) => {
-    // 切走先把旧会话没落库的内容冲掉（防抖窗口里可能还有字），再换成新会话的草稿。
-    flushDraft(draftTaskId)
-    draftTaskId = next ?? null
-    void loadDraft(draftTaskId)
+  viewKey,
+  () => {
+    // 切走先把旧会话/角色没落库的内容冲掉（防抖窗口里可能还有字），再换成新草稿。
+    flushDraft(draftTaskId, draftRole)
+    draftTaskId = props.task?.id ?? null
+    draftRole = roleKey.value
+    void loadDraft(draftRole, draftTaskId)
     tab.value = 'chat'
     traceDetail.value = null
     pendingPage = null
     anchorKey = null
-    // 换会话等于换了两条流：两边都重新从「停在底部」开始。
+    hoverKey.value = null
+    activeKey.value = null
+    // 换会话/角色等于换了信息流：重新从「停在底部」开始。
     pinned.chat = true
-    pinned.trace = true
     pinned.prompt = true
     unseen.chat = 0
-    unseen.trace = 0
     unseen.prompt = 0
     savedTop.chat = 0
-    savedTop.trace = 0
     savedTop.prompt = 0
     // 待发送的图片跟着各自会话的草稿走，由 `loadDraft` 还原，这里不再统一清空。
-    // 轨迹基线归零：切过来的会话如果本来就在跑，直接显示它最后一条动作。
-    liveBaseline.value = 0
-    busySince.value = Date.now()
     scrollToLatest('chat')
   },
 )
@@ -1220,29 +1697,96 @@ function send() {
   // 上传还没回来就发，消息会先跑、图后到，PM 收到的就是一条「没有图」的消息。
   if (uploading.value > 0) return
   const text = draft.value.trim()
-  const images = draftImages.value.map((item) => item.path)
-  // 纯图片消息是合法的：有图就允许发送。
+  const images = isPm.value ? draftImages.value.map((item) => item.path) : []
+  // 纯图片消息是合法的：有图就允许发送；开发/测试窗口只发文字。
   if ((!text && !images.length) || !props.task) return
   emit('send', text, images)
   // 发出去了：输入框与库里那份草稿同步清空，重开页面不该再冒出来。
   const id = draftTaskId
+  const role = draftRole
   draft.value = ''
   draftImages.value = []
   if (id) {
-    draftCache.delete(id)
+    const key = draftKeyOf(role, id)
+    draftCache.delete(key)
     if (draftTimer) {
       window.clearTimeout(draftTimer)
       draftTimer = null
     }
-    savedTaskId = id
+    savedKey = key
     savedText = ''
     savedImages = ''
-    void api.saveChatDraft(id, '', [])
+    if (role === 'pm') void api.saveChatDraft(id, '', [])
   }
 }
 
+const slashCommands = computed<SlashCommand[]>(() => {
+  const snap = snapshot.value
+  if (snap?.commands?.length) return snap.commands
+  if (snap?.availableCommands?.length) return snap.availableCommands
+  return props.slashCommands ?? []
+})
+const slashIndex = ref(0)
+const slashOpen = computed(() => {
+  const value = draft.value
+  return value.startsWith('/') && !value.includes(' ') && !value.includes('\n')
+})
+const slashMatches = computed(() => {
+  const query = draft.value.slice(1).toLowerCase()
+  return slashCommands.value
+    .filter((cmd) => cmd.name.toLowerCase().includes(query))
+    .slice(0, 8)
+})
+
+/* ---------- 角色会话级配置 / 模式 ---------- */
+
+function asConfigString(value: unknown): string {
+  return typeof value === 'string' ? value : String(value ?? '')
+}
+
+function onConfigChange(configId: string, event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  emit('config', { configId, value })
+}
+
+function onModeChange(event: Event) {
+  const modeId = (event.target as HTMLSelectElement).value
+  if (modeId) emit('config', { modeId })
+}
+
+function pickSlashCommand(cmd: SlashCommand) {
+  const hint = cmd.input?.hint
+  draft.value = hint ? `/${cmd.name} ` : `/${cmd.name}`
+  slashIndex.value = 0
+  const el = textareaRef.value
+  if (el) {
+    el.focus()
+    void nextTick(() => el.setSelectionRange(draft.value.length, draft.value.length))
+  }
+  if (!hint) send()
+}
+
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (slashOpen.value && slashMatches.value.length) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      slashIndex.value = (slashIndex.value + 1) % slashMatches.value.length
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      slashIndex.value =
+        (slashIndex.value - 1 + slashMatches.value.length) % slashMatches.value.length
+      return
+    }
+    if (event.key === 'Tab' || (event.key === 'Enter' && draft.value.length > 1)) {
+      event.preventDefault()
+      const picked = slashMatches.value[slashIndex.value] ?? slashMatches.value[0]
+      if (picked) pickSlashCommand(picked)
+      return
+    }
+  }
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     send()
   }
@@ -1272,15 +1816,6 @@ function onKeydown(event: KeyboardEvent) {
       <button
         type="button"
         class="ctab"
-        :class="{ on: tab === 'trace' }"
-        :title="`共 ${counts.trace} 条轨迹，当前加载 ${events.length} 条`"
-        @click="tab = 'trace'"
-      >
-        轨迹 <span class="n">{{ counts.trace }}</span>
-      </button>
-      <button
-        type="button"
-        class="ctab"
         :class="{ on: tab === 'prompt' }"
         title="框架注入给 agent 的提示词记录"
         @click="openPromptTab"
@@ -1288,66 +1823,68 @@ function onKeydown(event: KeyboardEvent) {
         提示词 <span class="n">{{ counts.prompt }}</span>
       </button>
       <span class="spacer"></span>
-      <span v-if="running" class="live-chip"><i></i>执行中</span>
+      <template v-if="snapshot?.modes?.length">
+        <select
+          class="role-select"
+          :value="snapshot.currentMode ?? ''"
+          title="会话模式"
+          @change="onModeChange"
+        >
+          <option v-for="mode in snapshot.modes" :key="mode.id" :value="mode.id">
+            {{ mode.name }}
+          </option>
+        </select>
+      </template>
+      <template v-for="opt in snapshot?.configOptions ?? []" :key="opt.id">
+        <select
+          v-if="opt.options?.length"
+          class="role-select"
+          :value="asConfigString(opt.currentValue)"
+          :title="opt.name"
+          @change="onConfigChange(opt.id, $event)"
+        >
+          <option v-for="choice in opt.options" :key="choice.value" :value="choice.value">
+            {{ choice.name || choice.value }}
+          </option>
+        </select>
+      </template>
+      <span v-if="queuedCount" class="chat-queued" title="排队等待执行的消息条数">
+        排队 {{ queuedCount }}
+      </span>
+      <span v-if="usageText" class="chat-usage" :title="`${roleLabel} 当前上下文用量`">
+        上下文 {{ usageText }}
+      </span>
+      <span v-if="roleRunning" class="live-chip"><i></i>执行中</span>
+      <button
+        type="button"
+        class="btn ghost small chat-head-btn"
+        :disabled="Boolean(roleLoading)"
+        title="重新拉取当前角色的会话状态与记录"
+        @click="emit('refresh')"
+      >
+        刷新
+      </button>
+      <button
+        type="button"
+        class="btn ghost small chat-head-btn"
+        :disabled="!task"
+        title="放弃当前会话记忆，下一次新建全新 ACP 会话并重新下发角色规则"
+        @click="emit('newSession')"
+      >
+        新会话
+      </button>
+    </div>
+
+    <div v-if="snapshot?.error && snapshot?.status === 'error'" class="role-session-error">
+      {{ snapshot.error }}
     </div>
 
     <div class="stream-wrap" :class="{ 'has-rail': tab === 'chat' && railItems.length }">
       <div ref="scroller" class="stream" @scroll.passive="onStreamScroll">
-        <!-- 实时状态：单行原地刷新，不堆叠 -->
-        <div v-if="liveRow && tab === 'chat'" class="live-line">
-          <span class="live-spinner"></span>
-          <span class="live-label">正在执行</span>
-          <span class="live-text" :title="liveRow.text">{{ liveRow.text }}</span>
-          <span class="live-time">{{ liveElapsed }}</span>
-        </div>
-
         <div v-if="!task" class="placeholder">
           <h2>选择一个会话，或新建一个</h2>
           <p>左边是会话，中间是对话与轨迹，右边看遥测和文件。</p>
         </div>
-
-        <!-- 轨迹：agent 的 read / write / bash 等动作，按到达顺序 -->
-        <template v-else-if="tab === 'trace'">
-          <div v-if="!traceRows.length" class="placeholder">
-            <h2>还没有轨迹</h2>
-            <p>Agent 执行时的 read、write、bash 等动作会实时出现在这里。</p>
-          </div>
-          <button
-            v-if="traceHasOlder"
-            type="button"
-            class="trace-more"
-            :disabled="traceLoading"
-            @click="requestPage('older')"
-          >
-            {{ traceLoading ? '正在加载更早的轨迹…' : '向上滚动加载更早的轨迹' }}
-          </button>
-          <div
-            v-for="row in traceRows"
-            :key="row.key"
-            class="trace-row"
-            :class="[row.kind, { fail: row.text.includes('失败') }]"
-            :data-key="row.key"
-            role="button"
-            tabindex="0"
-            :title="`${row.time} · 点击查看这条轨迹的完整内容`"
-            @click="openTrace(row)"
-            @keydown.enter.prevent="openTrace(row)"
-            @keydown.space.prevent="openTrace(row)"
-          >
-            <span class="trace-time">{{ row.time }}</span>
-            <span class="trace-agent" :class="row.agent">{{ agentLabel(row.agent) }}</span>
-            <span class="trace-text">{{ row.text }}</span>
-          </div>
-          <button
-            v-if="traceHasNewer"
-            type="button"
-            class="trace-more"
-            :disabled="traceLoading"
-            @click="requestPage('newer')"
-          >
-            {{ traceLoading ? '正在加载更新的轨迹…' : '向下滚动加载更新的轨迹' }}
-          </button>
-        </template>
 
         <!-- 提示词：框架注入给 agent 的完整提示词，一行一次注入，点开看全文与变量 -->
         <template v-else-if="tab === 'prompt'">
@@ -1392,7 +1929,7 @@ function onKeydown(event: KeyboardEvent) {
               {{
                 promptRecords.length
                   ? '换个筛选条件试试。'
-                  : '框架每次给 PM / 开发注入提示词都会在这里留档，跑一轮后回来看。'
+                  : '框架每次给 PM / 开发 / 测试注入提示词都会在这里留档，跑一轮后回来看。'
               }}
             </p>
           </div>
@@ -1464,129 +2001,235 @@ function onKeydown(event: KeyboardEvent) {
           </div>
         </template>
 
-        <!-- 对话：PM/你的消息与事件 -->
+        <!-- 对话与轨迹合并成一条流：用户消息、角色回复、工具动作与系统事件按时间交错 -->
         <template v-else>
-          <div v-if="!chatRows.length" class="placeholder">
-            <h2>和项目经理聊聊你的需求</h2>
-            <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
-            <p class="hint">聊清楚后直接说「开始做吧」，需要改代码时 PM 会交给开发。</p>
+          <div v-if="!feedRows.length" class="placeholder">
+            <template v-if="isPm">
+              <h2>和项目经理聊聊你的需求</h2>
+              <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
+              <p class="hint">聊清楚后直接说「开始做吧」，需要改代码时 PM 会交给开发。</p>
+            </template>
+            <template v-else>
+              <h2>{{ roleLoading ? `正在加载${roleLabel}会话…` : `还没有和${roleLabel}聊过` }}</h2>
+              <p>可以直接在这里发消息，或输入 <kbd>/</kbd> 使用该角色的原生命令。</p>
+              <p class="hint">框架指令、思考、工具调用和回复都会按时间顺序显示在这条时间轴里。</p>
+            </template>
           </div>
 
-          <template v-for="row in chatRows" :key="row.key">
-            <!-- 对话 -->
-            <div
-              v-if="row.role === 'user' || row.role === 'pm'"
-              class="row"
-              :class="[`r-${row.role}`, { flash: flashKey === row.key }]"
-              :data-key="row.key"
-            >
-              <span class="gut">{{ row.time }}</span>
-              <span class="spine"><span class="avatar" :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</span></span>
-              <div class="cont">
-                <div class="row-head">
-                  <b :class="row.role">{{ row.role === 'user' ? '你' : 'PM' }}</b>
-                  <span class="tag">{{ row.role === 'user' ? 'user' : 'assistant' }}</span>
-                  <time>{{ row.time }}</time>
-                </div>
-                <div class="bubble" :class="row.role">
-                  <div v-if="row.text.trim()" class="text markdown" v-html="renderMarkdown(row.text)"></div>
-                  <!-- 粘贴的图片：缩略图点开看大图，PM 那边是 read 同一份文件 -->
-                  <div v-if="row.images.length" class="msg-images">
-                    <button
-                      v-for="image in row.images"
-                      :key="image"
-                      type="button"
-                      class="msg-image"
-                      :title="`查看原图：${baseName(image)}`"
-                      @click="emit('openImage', image)"
-                    >
-                      <img :src="imageUrl(image)" :alt="baseName(image)" loading="lazy" />
-                    </button>
+          <button
+            v-if="traceHasOlder"
+            type="button"
+            class="trace-more"
+            :disabled="traceLoading"
+            @click="requestPage('older')"
+          >
+            {{ traceLoading ? '正在加载更早的轨迹…' : '向上滚动加载更早的轨迹' }}
+          </button>
+
+          <template v-for="item in feedRows" :key="item.key">
+            <template v-if="item.kind === 'chat'">
+              <!-- 对话：用户 / 当前角色 agent -->
+              <div
+                v-if="item.row.role === 'user' || isAgentRole(item.row.role)"
+                class="row"
+                :class="[`r-${item.row.role}`, { flash: flashKey === item.row.key }]"
+                :data-key="item.row.key"
+              >
+                <span class="gut">{{ item.row.time }}</span>
+                <span class="spine"><span class="avatar" :class="item.row.role">{{ chatRowLabel(item.row.role) }}</span></span>
+                <div class="cont">
+                  <div class="row-head">
+                    <b :class="item.row.role">{{ chatRowLabel(item.row.role) }}</b>
+                    <span class="tag">{{ item.row.role === 'user' ? 'user' : 'assistant' }}</span>
+                    <span v-if="item.row.stage" class="tag">{{ item.row.stage }}</span>
+                    <time>{{ item.row.time }}</time>
+                  </div>
+                  <div class="bubble" :class="item.row.role">
+                    <div v-if="item.row.text.trim()" class="text markdown" v-html="renderMarkdown(item.row.text)"></div>
+                    <!-- 粘贴的图片：缩略图点开看大图，PM 那边是 read 同一份文件 -->
+                    <div v-if="item.row.images.length" class="msg-images">
+                      <button
+                        v-for="image in item.row.images"
+                        :key="image"
+                        type="button"
+                        class="msg-image"
+                        :title="`查看原图：${baseName(image)}`"
+                        @click="emit('openImage', image)"
+                      >
+                        <img :src="imageUrl(image)" :alt="baseName(image)" loading="lazy" />
+                      </button>
+                    </div>
+                  </div>
+                  <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
+                  <div v-if="item.row.files.length" class="msg-files">
+                    <template v-for="file in item.row.files" :key="file">
+                      <a
+                        v-if="isProjectFile(file)"
+                        class="msg-file"
+                        :href="previewUrl(file)"
+                        target="_blank"
+                        rel="noreferrer"
+                        :title="previewUrl(file)"
+                      >
+                        <FileIcon :path="attachmentPath(file)" />
+                        <span>{{ baseName(file) }}</span>
+                      </a>
+                      <button
+                        v-else
+                        type="button"
+                        class="msg-file"
+                        :title="`预览 ${file}`"
+                        @click="emit('openFile', file)"
+                      >
+                        <FileIcon :path="file" />
+                        <span>{{ baseName(file) }}</span>
+                      </button>
+                    </template>
                   </div>
                 </div>
-                <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
-                <div v-if="row.files.length" class="msg-files">
-                  <template v-for="file in row.files" :key="file">
-                    <a
-                      v-if="isProjectFile(file)"
-                      class="msg-file"
-                      :href="previewUrl(file)"
-                      target="_blank"
-                      rel="noreferrer"
-                      :title="previewUrl(file)"
-                    >
-                      <FileIcon :path="attachmentPath(file)" />
-                      <span>{{ baseName(file) }}</span>
-                    </a>
-                    <button
-                      v-else
-                      type="button"
-                      class="msg-file"
-                      :title="`预览 ${file}`"
-                      @click="emit('openFile', file)"
-                    >
-                      <FileIcon :path="file" />
-                      <span>{{ baseName(file) }}</span>
-                    </button>
-                  </template>
+              </div>
+
+              <!-- 复审报告 -->
+              <div v-else-if="item.row.role === 'report'" class="row r-report">
+                <span class="gut">{{ item.row.time }}</span>
+                <span class="spine"><span class="avatar report">
+                  <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
+                </span></span>
+                <div class="cont">
+                  <div class="row-head">
+                    <b class="report">PM · 审查报告</b>
+                    <span class="tag">review</span>
+                    <time>{{ item.row.time }}</time>
+                  </div>
+                  <div class="report-card">
+                    <div class="text markdown" v-html="renderMarkdown(item.row.text)"></div>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <!-- 复审报告 -->
-            <div v-else-if="row.role === 'report'" class="row r-report">
-              <span class="gut">{{ row.time }}</span>
-              <span class="spine"><span class="avatar report">
-                <svg viewBox="0 0 24 24" class="i"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
-              </span></span>
+              <!-- 事件 -->
+              <div v-else class="row r-evt">
+                <span class="gut">{{ item.row.time }}</span>
+                <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
+                <div class="cont">
+                  <div class="evt-line">
+                    <span class="evt-kind">事件</span>
+                    <span class="evt-text">{{ item.row.text }}</span>
+                    <time>{{ item.row.time }}</time>
+                  </div>
+                  <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
+                  <div v-if="item.row.files.length" class="msg-files">
+                    <template v-for="file in item.row.files" :key="file">
+                      <a
+                        v-if="isProjectFile(file)"
+                        class="msg-file"
+                        :href="previewUrl(file)"
+                        target="_blank"
+                        rel="noreferrer"
+                        :title="previewUrl(file)"
+                      >
+                        <FileIcon :path="attachmentPath(file)" />
+                        <span>{{ baseName(file) }}</span>
+                      </a>
+                      <button
+                        v-else
+                        type="button"
+                        class="msg-file"
+                        :title="`预览 ${file}`"
+                        @click="emit('openFile', file)"
+                      >
+                        <FileIcon :path="file" />
+                        <span>{{ baseName(file) }}</span>
+                      </button>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 轨迹（工具动作 / 阶段 / 系统通知）：和聊天交错展示，点开看完整命令 -->
+            <div
+              v-else
+              class="row r-trace"
+              :class="[item.row.kind, { fail: item.row.text.includes('失败') }]"
+              :data-key="item.row.key"
+              role="button"
+              tabindex="0"
+              :title="`${item.row.time} · 点击查看这条轨迹的完整内容`"
+              @click="openTrace(item.row)"
+              @keydown.enter.prevent="openTrace(item.row)"
+              @keydown.space.prevent="openTrace(item.row)"
+            >
+              <span class="gut">{{ item.row.time }}</span>
+              <span class="spine">
+                <span class="avatar evt-dot" :class="item.row.agent === 'frame' ? item.row.kind : item.row.agent"><i></i></span>
+              </span>
               <div class="cont">
                 <div class="row-head">
-                  <b class="report">PM · 审查报告</b>
-                  <span class="tag">review</span>
-                  <time>{{ row.time }}</time>
+                  <span class="trace-agent" :class="item.row.agent">{{ agentLabel(item.row.agent) }}</span>
+                  <span class="tag">{{ kindLabel(item.row.kind) }}</span>
+                  <time>{{ item.row.time }}</time>
                 </div>
-                <div class="report-card">
-                  <div class="text markdown" v-html="renderMarkdown(row.text)"></div>
+                <div class="trace-inline-text">{{ item.row.text }}</div>
+              </div>
+            </div>
+          </template>
+
+          <button
+            v-if="traceHasNewer"
+            type="button"
+            class="trace-more"
+            :disabled="traceLoading"
+            @click="requestPage('newer')"
+          >
+            {{ traceLoading ? '正在加载更新的轨迹…' : '向下滚动加载更新的轨迹' }}
+          </button>
+
+          <!-- 角色会话实时输出（开发 / 测试）：与 PM 回复使用同一套时间轴和气泡 -->
+          <template v-if="!isPm">
+            <div v-if="(liveThought ?? '').trim()" class="row r-trace live">
+              <span class="gut">now</span>
+              <span class="spine">
+                <span class="avatar evt-dot" :class="roleKey"><i></i></span>
+              </span>
+              <div class="cont">
+                <div class="row-head">
+                  <span class="trace-agent" :class="roleKey">{{ agentLabel(roleKey) }}</span>
+                  <span class="tag">{{ kindLabel('thought') }}</span>
+                  <time>思考中…</time>
+                </div>
+                <div class="trace-inline-text live-thought">{{ liveThought }}</div>
+              </div>
+            </div>
+            <div v-if="(liveText ?? '').trim()" class="row" :class="`r-${roleKey}`">
+              <span class="gut">now</span>
+              <span class="spine">
+                <span class="avatar" :class="roleKey">{{ roleLabel }}</span>
+              </span>
+              <div class="cont">
+                <div class="row-head">
+                  <b :class="roleKey">{{ roleLabel }}</b>
+                  <span class="tag">assistant</span>
+                  <time>回复中…</time>
+                </div>
+                <div class="bubble" :class="roleKey">
+                  <div class="text markdown" v-html="renderMarkdown(liveText ?? '')"></div>
                 </div>
               </div>
             </div>
-
-            <!-- 事件 -->
-            <div v-else class="row r-evt">
-              <span class="gut">{{ row.time }}</span>
-              <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
+            <div
+              v-if="roleRunning && !(liveText ?? '').trim() && !(liveThought ?? '').trim()"
+              class="row"
+              :class="`r-${roleKey}`"
+            >
+              <span class="gut">now</span>
+              <span class="spine">
+                <span class="avatar typing" :class="roleKey">
+                  <span></span><span></span><span></span>
+                </span>
+              </span>
               <div class="cont">
-                <div class="evt-line">
-                  <span class="evt-kind">事件</span>
-                  <span class="evt-text">{{ row.text }}</span>
-                  <time>{{ row.time }}</time>
-                </div>
-                <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
-                <div v-if="row.files.length" class="msg-files">
-                  <template v-for="file in row.files" :key="file">
-                    <a
-                      v-if="isProjectFile(file)"
-                      class="msg-file"
-                      :href="previewUrl(file)"
-                      target="_blank"
-                      rel="noreferrer"
-                      :title="previewUrl(file)"
-                    >
-                      <FileIcon :path="attachmentPath(file)" />
-                      <span>{{ baseName(file) }}</span>
-                    </a>
-                    <button
-                      v-else
-                      type="button"
-                      class="msg-file"
-                      :title="`预览 ${file}`"
-                      @click="emit('openFile', file)"
-                    >
-                      <FileIcon :path="file" />
-                      <span>{{ baseName(file) }}</span>
-                    </button>
-                  </template>
-                </div>
+                <div class="tool-line muted">{{ roleLabel }} 正在处理…</div>
               </div>
             </div>
           </template>
@@ -1604,7 +2247,7 @@ function onKeydown(event: KeyboardEvent) {
         </div>
 
         <!-- PM 思考中 -->
-          <div v-if="sending || task?.chatRunning" class="row r-pm">
+          <div v-if="isPm && (sending || task?.chatRunning)" class="row r-pm">
           <span class="gut">now</span>
           <span class="spine"><span class="avatar pm typing"><span></span><span></span><span></span></span></span>
           <div class="cont">
@@ -1613,7 +2256,7 @@ function onKeydown(event: KeyboardEvent) {
         </div>
 
           <div v-if="canRetry" class="retry-row">
-            <span>PM 没有回复这条消息，可能已被中断。</span>
+            <span>{{ pendingStopped ? '这一轮回复已被停止（用户中断）。' : 'PM 没有回复这条消息，可能已被中断。' }}</span>
             <button type="button" class="btn ghost small" @click="emit('retry')">
               重试 PM 回复
             </button>
@@ -1651,7 +2294,7 @@ function onKeydown(event: KeyboardEvent) {
           </div>
           <p class="rail-card-title">{{ hoverItem.title }}</p>
           <p v-if="hoverItem.excerpt" class="rail-card-excerpt">
-            <span class="rail-card-tag">PM</span>{{ hoverItem.excerpt }}
+            <span class="rail-card-tag">{{ hoverItem.replyLabel }}</span>{{ hoverItem.excerpt }}
           </p>
           <span class="rail-card-hint">点击跳到这条消息</span>
         </div>
@@ -1697,7 +2340,7 @@ function onKeydown(event: KeyboardEvent) {
           <template v-if="traceDetail.detail">
             <p class="trace-modal-label">描述</p>
             <pre class="trace-modal-human">{{ traceDetail.text }}</pre>
-            <p class="trace-modal-label">命令</p>
+            <p class="trace-modal-label">{{ traceDetail.detailLabel ?? '命令' }}</p>
             <pre>{{ traceDetail.detail }}</pre>
           </template>
           <pre v-else>{{ traceDetail.text }}</pre>
@@ -1706,6 +2349,20 @@ function onKeydown(event: KeyboardEvent) {
     </div>
 
     <div class="composer">
+      <div v-if="slashOpen && slashMatches.length" class="slash-menu">
+        <button
+          v-for="(cmd, i) in slashMatches"
+          :key="cmd.name"
+          type="button"
+          class="slash-item"
+          :class="{ active: i === slashIndex }"
+          @mousedown.prevent="pickSlashCommand(cmd)"
+        >
+          <span class="slash-name">/{{ cmd.name }}</span>
+          <span class="slash-desc">{{ cmd.description }}</span>
+          <em v-if="cmd.input?.hint">{{ cmd.input.hint }}</em>
+        </button>
+      </div>
       <p v-if="queueHint" class="composer-lock">
         <svg viewBox="0 0 24 24" class="i"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8v.5" /></svg>
         {{ queueHint }}
@@ -1733,25 +2390,16 @@ function onKeydown(event: KeyboardEvent) {
           <div v-if="uploading" class="draft-image uploading">上传中…</div>
         </div>
         <textarea
+          ref="textareaRef"
           v-model="draft"
           rows="1"
           :disabled="!task"
-          :placeholder="
-            !task
-              ? '先选择或新建会话'
-              : sending || task?.chatRunning
-                ? 'PM 正在回复，再发会排队，等这条说完自动发'
-                : testRunning
-                  ? '测试正在按用例验收；可以直接问 PM，但 PM 只回答、不改任务'
-                  : busy
-                    ? '开发进行中：可以直接问 PM，但 PM 只回答、不改任务'
-                    : '描述你的需求，可直接粘贴截图，Enter 发送，Shift+Enter 换行'
-          "
+          :placeholder="composerPlaceholder"
           @keydown="onKeydown"
           @paste="onPaste"
         ></textarea>
         <div class="composer-tools">
-          <!-- 会话级模型切换：PM 与开发各自一份；按角色分别判定忙闲 -->
+          <!-- 会话级模型切换：PM / 开发 / 测试共用同一份任务级配置入口 -->
           <SessionAgents
             :task="task"
             :pm-busy="pmRunning"
@@ -1763,20 +2411,20 @@ function onKeydown(event: KeyboardEvent) {
             @refreshed="emit('taskRefreshed', $event)"
             @compact="emit('compact', $event)"
           />
-          <!-- 这一行就是与 PM 的对话，所以这里只压 PM；开发会话的入口在模型弹层里 -->
+          <!-- 三个角色共用：压缩当前标签页对应角色的会话上下文 -->
           <button
             type="button"
             class="composer-compact"
-            :class="{ busy: compactPmBusy }"
-            :disabled="compactPmDisabled"
-            :title="compactPmTitle"
-            @click="emit('compact', 'pm')"
+            :class="{ busy: compactBusy }"
+            :disabled="compactDisabled"
+            :title="compactTitle"
+            @click="emit('compact', compactTarget)"
           >
-            <span v-if="compactPmBusy" class="compact-spin"></span>
+            <span v-if="compactBusy" class="compact-spin"></span>
             <svg v-else viewBox="0 0 24 24" class="i">
               <path d="M4 12h6M14 12h6M10 8l-3 4 3 4M14 8l3 4-3 4" />
             </svg>
-            <span class="compact-label">{{ compactPmBusy ? '压缩中…' : '压缩' }}</span>
+            <span class="compact-label">{{ compactBusy ? '压缩中…' : '压缩' }}</span>
           </button>
           <!-- 目标模式：点开后填目标，PM 自己设计并一直推进到达成为止 -->
           <button
@@ -1794,12 +2442,12 @@ function onKeydown(event: KeyboardEvent) {
             </svg>
             <span class="goal-label">{{ goalLabel }}</span>
           </button>
-          <!-- 一个按钮两种状态：PM 回复 / PM 长任务在跑 = 停止 PM，空闲 = 发送；发送始终可按 Enter -->
+          <!-- 一个按钮两种状态：当前角色在跑 = 停止，空闲 = 发送；发送始终可按 Enter -->
           <button
             v-if="canStop"
             type="button"
             class="send is-stop"
-            :title="pmLongTaskRunning ? '停止 PM 正在执行的长任务（开发的停止键在遥测面板）' : '停止 PM 正在回复的这一轮（开发的停止键在遥测面板）'"
+            :title="stopTitle"
             @click="emit('stop')"
           >
             <svg viewBox="0 0 24 24" class="i" fill="currentColor" stroke="none">
@@ -1810,7 +2458,7 @@ function onKeydown(event: KeyboardEvent) {
             v-else
             type="button"
             class="send"
-            :disabled="(!draft.trim() && !draftImages.length) || !task || uploading > 0"
+            :disabled="(!draft.trim() && !(isPm && draftImages.length)) || !task || uploading > 0"
             @click="send"
           >
             <svg viewBox="0 0 24 24" class="i"><path d="M4.5 12l15-7.5-4 15-4-5.5-7-2z" /></svg>
@@ -1818,7 +2466,12 @@ function onKeydown(event: KeyboardEvent) {
         </div>
       </div>
       <p class="composer-hint">
-        <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · 截图直接粘贴或拖进输入框
+        <template v-if="isPm">
+          <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · 截图直接粘贴或拖进输入框
+        </template>
+        <template v-else>
+          <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · 输入 <kbd>/</kbd> 使用原生命令
+        </template>
       </p>
     </div>
 

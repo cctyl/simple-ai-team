@@ -882,6 +882,14 @@ body.panel-resizing {
   animation: pulse 1.6s ease-in-out infinite;
 }
 
+.chat-usage {
+  font-size: 10.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+  white-space: nowrap;
+  margin-right: 10px;
+}
+
 .toast {
   padding: 5px 10px;
   border-radius: 999px;
@@ -1619,6 +1627,40 @@ body.panel-resizing {
   border-bottom: 1px solid var(--border);
 }
 
+/* 会话栏右侧：角色会话的配置下拉、排队数、用量、刷新/新会话（三个角色共用） */
+.chat-tabs .spacer {
+  flex: 1;
+}
+
+.chat-tabs .role-select {
+  height: 24px;
+  max-width: 170px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  font-size: 11px;
+}
+
+.chat-tabs .chat-head-btn {
+  height: 24px;
+  padding: 0 8px;
+  margin-left: 4px;
+  font-size: 11px;
+}
+
+.chat-queued {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
 .ctab {
   position: relative;
   display: inline-flex;
@@ -1839,6 +1881,68 @@ body.panel-resizing {
 
 .trace-row.fail .trace-text {
   color: #991b1b;
+}
+
+/* 合并进对话流的轨迹行：沿用聊天时间轴布局，点开仍是原来的详情弹窗 */
+.row.r-trace {
+  cursor: pointer;
+}
+
+.row.r-trace:hover .cont,
+.row.r-trace:focus-visible .cont {
+  background: var(--bg-soft);
+  border-radius: 6px;
+}
+
+.row.r-trace:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+
+.trace-inline-text {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--muted-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.row.r-trace.fail .trace-inline-text {
+  color: #991b1b;
+}
+
+.row.r-trace.warn .trace-inline-text {
+  color: var(--warn);
+}
+
+.row.r-trace.error .trace-inline-text {
+  color: var(--danger);
+}
+
+.row.r-trace.stage .trace-inline-text {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.avatar.evt-dot.pm i {
+  background: var(--pm);
+}
+
+.avatar.evt-dot.dev i {
+  background: var(--dev);
+}
+
+.avatar.evt-dot.test i {
+  background: #b45309;
+}
+
+.avatar.evt-dot.action i {
+  background: var(--accent);
+}
+
+.avatar.evt-dot.info i {
+  background: var(--faint);
 }
 
 /* 轨迹详情弹窗 */
@@ -2073,6 +2177,12 @@ body.panel-resizing {
   color: var(--dev);
 }
 
+.avatar.test {
+  background: var(--test-soft);
+  border-color: #f0d6a8;
+  color: var(--test);
+}
+
 .avatar.sys {
   background: var(--bg-soft);
 }
@@ -2135,6 +2245,10 @@ body.panel-resizing {
 
 .row-head b.dev {
   color: var(--dev);
+}
+
+.row-head b.test {
+  color: var(--test);
 }
 
 .row-head b.report {
@@ -2529,6 +2643,19 @@ body.panel-resizing {
 
 .avatar.typing span:nth-child(3) {
   animation-delay: 0.3s;
+}
+
+.avatar.dev.typing span {
+  background: var(--dev);
+}
+
+.avatar.test.typing span {
+  background: var(--test);
+}
+
+.trace-inline-text.live-thought {
+  max-height: 120px;
+  overflow: auto;
 }
 
 /* ---------- 操作条与输入区 ---------- */
@@ -5769,4 +5896,193 @@ body.panel-resizing {
   margin: 8px 0 0;
   color: var(--faint);
   font-size: 11.5px;
+}
+
+/* ---------- 三角色 ACP 会话窗口 ---------- */
+.role-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+  flex: 0 0 auto;
+}
+
+.role-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  padding: 6px 14px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  position: relative;
+}
+
+.role-tab:hover {
+  color: var(--fg);
+  background: var(--card);
+}
+
+.role-tab.active {
+  color: var(--fg);
+  background: var(--card);
+  border-color: var(--border);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.role-tab.pm.active {
+  box-shadow: inset 0 2px 0 var(--pm);
+}
+.role-tab.dev.active {
+  box-shadow: inset 0 2px 0 var(--dev);
+}
+.role-tab.test.active {
+  box-shadow: inset 0 2px 0 var(--test);
+}
+
+.role-tab .role-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--muted-fg);
+}
+.role-tab .role-dot.pm {
+  background: var(--pm);
+}
+.role-tab .role-dot.dev {
+  background: var(--dev);
+}
+.role-tab .role-dot.test {
+  background: var(--test);
+}
+
+.role-tab-busy {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  border-top-color: transparent;
+  animation: role-spin 0.8s linear infinite;
+}
+
+.role-tab-queue {
+  font-style: normal;
+  font-size: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 0 5px;
+  line-height: 15px;
+}
+
+.role-tab-usage {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--faint);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+@keyframes role-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.role-select {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  max-width: 180px;
+}
+
+.role-session-error {
+  margin: 8px 14px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* slash 原生命令面板（PM 与角色窗口共用） */
+.slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: var(--shadow-2);
+  padding: 4px;
+}
+
+.slash-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+.slash-item:hover,
+.slash-item.active {
+  background: var(--accent-soft);
+}
+.slash-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+.slash-desc {
+  color: var(--muted-fg);
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slash-item em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--faint);
+  flex: 0 0 auto;
+}
+
+.agent-row.clickable {
+  cursor: pointer;
+  border-radius: 8px;
+  transition: background 0.15s ease;
+}
+.agent-row.clickable:hover {
+  background: var(--bg-soft);
+}
+
+.btn.danger-outline {
+  color: var(--danger);
+  border-color: var(--danger);
 }

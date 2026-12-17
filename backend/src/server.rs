@@ -1,10 +1,11 @@
 //! Web 服务：REST API + SSE 实时事件 + 静态页面托管。
 
-use crate::agent::{AgentKind, compact};
+use crate::acp::{SessionManager, SessionSnapshot};
+use crate::agent::AgentKind;
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::opener;
-use crate::orchestrator::{self, Runner};
+use crate::orchestrator::Runner;
 use crate::state::{
     Artifacts, GoalState, PlanState, PlanStep, StageStatus, StepStatus, TaskState, Transition,
 };
@@ -141,10 +142,15 @@ impl StopSource {
 fn stop_labels(target: &str, stage_agent: Option<&str>) -> &'static [&'static str] {
     const PM_ONLY: &[&str] = &["pm"];
     const DEV_ONLY: &[&str] = &["dev"];
+    const TEST_ONLY: &[&str] = &["test"];
     // 整链任务：先试 PM 自己的登记（写文档/画原型/说明书），再试正处在 PM 阶段的整链。
     const PM_OR_CHAIN: &[&str] = &["pm", "dev"];
+    // 测试阶段同理：独立重测句柄登记名是 `test`，开发整链里的测试阶段登记名仍是 `dev`。
+    const TEST_OR_CHAIN: &[&str] = &["test", "dev"];
     match target {
         "dev" => DEV_ONLY,
+        "test" if stage_agent == Some("test") => TEST_OR_CHAIN,
+        "test" => TEST_ONLY,
         "pm" if stage_agent == Some("pm") => PM_OR_CHAIN,
         _ => PM_ONLY,
     }
@@ -156,6 +162,8 @@ enum IntentKind {
     Dev,
     Plan,
     Prototype,
+    /// `/control/retest`：检查已通过后只跑（或重跑）独立测试；聊天中受理，等本轮结束执行。
+    Test,
 }
 
 /// PM 通过 `/control/dev`、`/control/plan` 登记的意图。
@@ -362,16 +370,16 @@ impl AppState {
         });
     }
 
-    /// 标记某个角色的压缩状态；两个角色都不在压时把整条记录删掉。
-    fn set_compacting(&self, id: &str, dev: bool, on: bool) {
+    /// 标记某个角色的压缩状态；任何角色都不在压时把整条记录删掉。
+    fn set_compacting(&self, id: &str, target: AgentKind, on: bool) {
         let Ok(mut map) = self.compacting.lock() else {
             return;
         };
         let flags = map.entry(id.to_string()).or_default();
-        if dev {
-            flags.dev = on;
-        } else {
-            flags.pm = on;
+        match target {
+            AgentKind::Dev => flags.dev = on,
+            AgentKind::Test => flags.test = on,
+            AgentKind::Pm => flags.pm = on,
         }
         if !flags.is_on() {
             map.remove(id);
@@ -428,7 +436,9 @@ impl AppState {
             let Some(_seq) = self.signal_stop_job(id, source, label) else {
                 continue;
             };
-            let what = if *label == "dev" && target == "dev" {
+            let what = if target == "test" || *label == "test" {
+                "测试执行"
+            } else if *label == "dev" && target == "dev" {
                 "开发"
             } else {
                 "PM 的长任务"
@@ -573,11 +583,12 @@ impl AppState {
 struct CompactFlags {
     pm: bool,
     dev: bool,
+    test: bool,
 }
 
 impl CompactFlags {
     fn is_on(self) -> bool {
-        self.pm || self.dev
+        self.pm || self.dev || self.test
     }
 }
 
@@ -608,16 +619,6 @@ impl Drop for LockGuard {
             set.remove(&self.id);
         }
     }
-}
-
-/// 手动压缩期间持有的互斥句柄。
-///
-/// 两种压缩占的不是同一把锁：开发压缩占任务锁，PM 压缩占 PM 串行锁（开发在跑时
-/// 任务锁还在后台任务手里，抢不到）。字段只用来「持有到 Drop」，不读。
-struct CompactGuards {
-    _task: Option<LockGuard>,
-    _chat: LockGuard,
-    _pm: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 #[derive(Debug)]
@@ -705,6 +706,7 @@ struct TaskDto {
     /// 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。
     compacting_pm: bool,
     compacting_dev: bool,
+    compacting_test: bool,
     /// 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。
     goal: Option<GoalState>,
     /// 执行清单：没提交过为 null；与目标模式相互独立。
@@ -745,25 +747,37 @@ fn status_key(status: StageStatus) -> String {
         .unwrap_or_default()
 }
 
-/// 「能不能换 agent」的唯一依据：这个会话在 CLI 侧有没有已经建立会话。
+/// 「能不能换 agent」的唯一依据：这个会话在 agent 侧有没有已经建立会话。
 ///
-/// 两条证据，任意一条成立就不能换：
+/// 证据任意一条成立就不能换：
 /// 1. 聊天记录里已有任意一条记录（user / pm / event / report 都算）——
 ///    `/plan`、`/prototype` 这类动作只写 event，不会有 user 行；
-/// 2. agent 真的起过：`agent::run` 一进来就写 `<stage>.prompt.md`，能覆盖
-///    「进程刚起来、聊天记录还没落盘」的时序窗口。
+/// 2. ACP 会话已经启动过：落下了角色 transcript（`sessions/<role>.jsonl`）、
+///    提示词记录（`logs/prompts.jsonl`）或原始协议日志（`logs/acp-*.jsonl`），
+///    能覆盖「会话刚建立、聊天记录还没落盘」的时序窗口；旧布局的 `.prompt.md` 继续兼容。
 ///
-/// 注意不要用「有没有用户发言」判断：没有用户发言不等于 CLI 侧没有会话。
+/// 注意不要用「有没有用户发言」判断：没有用户发言不等于 agent 侧没有会话。
 fn agent_has_run(ws: &TaskWorkspace) -> bool {
     if crate::chat::has_any_record(&ws.chat_path()) {
+        return true;
+    }
+    if ws.logs_dir().join("prompts.jsonl").is_file() {
+        return true;
+    }
+    let sessions_dir = ws.root.join("sessions");
+    if ["pm", "dev", "test"]
+        .iter()
+        .any(|role| sessions_dir.join(format!("{role}.jsonl")).is_file())
+    {
         return true;
     }
     let Ok(entries) = std::fs::read_dir(ws.logs_dir()) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().ends_with(".prompt.md"))
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        (name.starts_with("acp-") && name.ends_with(".jsonl")) || name.ends_with(".prompt.md")
+    })
 }
 
 fn task_dto(
@@ -848,6 +862,7 @@ fn task_dto(
         test_model: state.test_model.clone().unwrap_or_default(),
         compacting_pm: compacting.pm,
         compacting_dev: compacting.dev,
+        compacting_test: compacting.test,
         goal: state.goal.clone(),
         plan: state.plan.clone(),
     }
@@ -2335,8 +2350,14 @@ async fn send_chat(
         match &reply_result {
             Ok(_) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
             Err(err) => {
-                app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{err:#}"));
-                eprintln!("[聊天] PM 回复失败：{err:#}");
+                let text = format!("{err:#}");
+                if text.contains("PM 回复被停止") {
+                    // 用户/PM 主动停止：归因事件已由收尾层写进对话，不再标成「失败」。
+                    app_bg.publish_chat_event(&task_id, "PM 回复已停止".to_string());
+                } else {
+                    app_bg.publish_chat_event(&task_id, format!("PM 回复失败：{text}"));
+                    eprintln!("[聊天] PM 回复失败：{text}");
+                }
             }
         }
 
@@ -2360,6 +2381,10 @@ async fn send_chat(
                     spawn_dev_now(&app_bg, &task_id);
                     return;
                 }
+                if intent.kind == IntentKind::Test {
+                    spawn_retest(&app_bg, &task_id);
+                    return;
+                }
                 spawn_pm_intent(&app_bg, &task_id, intent);
             }
             // 聊天里刚提交了执行清单、又没有派活：立刻按清单推进第一步。
@@ -2375,6 +2400,226 @@ async fn send_chat(
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+}
+
+fn role_kind(role: &str) -> Result<AgentKind, ApiError> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "pm" => Ok(AgentKind::Pm),
+        "dev" => Ok(AgentKind::Dev),
+        "test" => Ok(AgentKind::Test),
+        other => Err(ApiError::bad_request(format!("未知角色：{other}"))),
+    }
+}
+
+fn empty_session_snapshot() -> SessionSnapshot {
+    SessionSnapshot {
+        status: "idle".to_string(),
+        ..Default::default()
+    }
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}`：角色 ACP 会话快照 + 本地 transcript。
+async fn get_role_session(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let mut snapshot = SessionManager::global()
+        .snapshot(&id, kind)
+        .unwrap_or_else(empty_session_snapshot);
+    if snapshot.usage.is_none() {
+        snapshot.usage = crate::acp::read_usage(&ws.root, kind);
+    }
+    let transcript = SessionManager::read_transcript(&ws.root, kind);
+    let mut value = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("role".to_string(), json!(kind.id()));
+        obj.insert(
+            "availableCommands".to_string(),
+            json!(snapshot.commands.clone()),
+        );
+        obj.insert("transcript".to_string(), json!(transcript));
+    }
+    Ok(Json(value))
+}
+
+#[derive(Debug, Deserialize)]
+struct RolePromptRequest {
+    #[serde(default)]
+    message: String,
+}
+
+/// `POST /api/tasks/{id}/sessions/{role}/prompt`：用户原样消息入队对应角色 ACP 会话。
+async fn role_session_prompt(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Json(req): Json<RolePromptRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let kind = role_kind(&role)?;
+    let message = req.message.trim().to_string();
+    if message.is_empty() {
+        return Err(ApiError::bad_request("消息内容为空"));
+    }
+    if message.chars().count() > 8000 {
+        return Err(ApiError::bad_request("消息太长（上限 8000 字）"));
+    }
+    let ws = open_ws(&app, &id)?;
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let task_id = id.clone();
+    let app_bg = app.clone();
+    tokio::spawn(async move {
+        let mut runner = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(runner) => runner,
+            Err(err) => {
+                eprintln!("[会话] 打开任务失败：{err:#}");
+                return;
+            }
+        };
+        runner.set_sessions(SessionManager::global());
+        if let Err(err) = runner.send_role_prompt(kind, &message).await {
+            let _ = append_system_event_checked(
+                &app_bg,
+                &task_id,
+                &format!("{} 会话调用失败：{err:#}", kind.label()),
+            );
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "started": true, "role": kind.id() })),
+    ))
+}
+
+fn append_system_event_checked(
+    app: &Arc<AppState>,
+    id: &str,
+    text: &str,
+) -> Result<(), anyhow::Error> {
+    let ws = open_ws(app, id).map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    chat::append(&ws.chat_path(), &ChatMessage::new("event", text))?;
+    app.publish_sync_event(id);
+    Ok(())
+}
+
+/// `POST /api/tasks/{id}/sessions/{role}/cancel`：取消该角色会话当前 turn。
+///
+/// 框架长任务在跑时走与停止按钮相同的取消通道（能带上归因并真正结束整链）；
+/// 角色窗口里手动发起的 prompt 没有长任务句柄，则直接发 ACP `session/cancel`。
+async fn role_session_cancel(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let stage_agent = load_state(&ws)
+        .ok()
+        .and_then(|state| state.job.map(|job| job.agent));
+    let target = match kind {
+        crate::agent::AgentKind::Pm => "pm",
+        crate::agent::AgentKind::Dev => "dev",
+        crate::agent::AgentKind::Test => "test",
+    };
+    let signalled = app.signal_stop_targeted(&id, "user", target, stage_agent.as_deref());
+    let acp_cancelled = if signalled {
+        false
+    } else {
+        SessionManager::global().cancel(&id, kind)
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "signalled": signalled,
+            "cancelled": acp_cancelled,
+        })),
+    ))
+}
+
+/// `POST /api/tasks/{id}/sessions/{role}/new`：轮换该角色到全新会话（下一次新会话重发角色规则）。
+async fn role_session_new(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let mut state = load_state(&ws)?;
+    match kind {
+        AgentKind::Pm => {
+            state.pm_session_id = format!("{}-pm", state.task_id);
+            state.pm_full_replay = true;
+        }
+        AgentKind::Dev => state.start_new_dev_session(),
+        AgentKind::Test => state.start_new_test_session(),
+    }
+    state.save(&ws.state_path()).map_err(ApiError::internal)?;
+    SessionManager::global()
+        .rotate(&id, kind)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "ok": true, "role": kind.id() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleConfigRequest {
+    config_id: Option<String>,
+    value: Option<serde_json::Value>,
+    mode_id: Option<String>,
+}
+
+/// `POST /api/tasks/{id}/sessions/{role}/config`：切换会话级 config option 或 mode。
+async fn role_session_config(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Json(req): Json<RoleConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let _ = open_ws(&app, &id)?;
+    if let Some(mode_id) = req.mode_id {
+        let res = SessionManager::global()
+            .set_mode(&id, kind, &mode_id)
+            .await
+            .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
+        return Ok(Json(json!({ "ok": true, "result": res })));
+    }
+    let (Some(config_id), Some(value)) = (req.config_id, req.value) else {
+        return Err(ApiError::bad_request("需要 configId + value 或 modeId"));
+    };
+    let res = SessionManager::global()
+        .set_config(&id, kind, &config_id, value)
+        .await
+        .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
+    Ok(Json(json!({ "ok": true, "result": res })))
+}
+
+/// `GET /api/tasks/{id}/session-events`：三角色 ACP 会话的 SSE 事件流
+/// （delta / entry / status / commands / config / usage / compaction）。
+async fn session_events(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let _ = open_ws(&app, &id)?;
+    let mut rx = SessionManager::global().subscribe();
+    let task_id = id.clone();
+    let stream = async_stream::stream! {
+        yield Ok::<Event, Infallible>(Event::default().comment("open"));
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.task_id == task_id => {
+                    if let Ok(data) = Event::default().json_data(event) {
+                        yield Ok::<Event, Infallible>(data);
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// 目标模式：开启目标。目标原文由用户在界面弹窗里填好提交，不是「下一条聊天消息」。
@@ -2580,6 +2825,10 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
             spawn_dev_now(app, id);
             return;
         }
+        Some(intent) if intent.kind == IntentKind::Test => {
+            spawn_retest(app, id);
+            return;
+        }
         Some(intent) => {
             spawn_pm_intent(app, id, intent);
             return;
@@ -2755,6 +3004,10 @@ fn end_goal(app: &Arc<AppState>, id: &str, reason: &str, event: &str) {
 /// 执行 PM 侧长任务（`/control/plan`、`/control/prototype`）：持任务锁跑完，
 /// 收尾后进入目标收口。聊天轮次与目标追问共用这一条路径。
 fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
+    if intent.kind == IntentKind::Test {
+        spawn_retest(app, id);
+        return;
+    }
     let Some(guard) = app.locks.try_acquire(id) else {
         return;
     };
@@ -2782,7 +3035,7 @@ fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
         let result = match intent.kind {
             IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
             IntentKind::Prototype => runner.run_prototype(&intent.goal, &intent.feature).await,
-            IntentKind::Dev => Ok(()), // 上面已分流，不会到这里
+            IntentKind::Dev | IntentKind::Test => Ok(()), // 已在入口分流，不会到这里
         };
         if let Err(err) = result {
             eprintln!("[调度] 执行失败：{err:#}");
@@ -2814,9 +3067,9 @@ async fn stop_task(
     let target = req
         .and_then(|Json(req)| req.target)
         .unwrap_or_else(|| "pm".to_string());
-    if target != "pm" && target != "dev" {
+    if target != "pm" && target != "dev" && target != "test" {
         return Err(ApiError::bad_request(
-            "target 只能是 pm（停 PM 回复）或 dev（停开发）",
+            "target 只能是 pm（停 PM 回复）、dev（停开发）或 test（停测试）",
         ));
     }
     // 台账里当前子阶段属于谁：开发整链在 jobs 表里登记名是 dev，但轮到 PM
@@ -2828,6 +3081,7 @@ async fn stop_task(
     if !app.signal_stop_targeted(&id, "user", &target, stage_agent.as_deref()) {
         return Err(ApiError::conflict(match target.as_str() {
             "dev" => "开发当前没有在执行",
+            "test" => "测试当前没有在执行",
             _ => "PM 当前没有正在执行的任务（回复、写文档、画原型、检查都算）",
         }));
     }
@@ -2895,7 +3149,7 @@ fn pm_has_conversation(ws: &TaskWorkspace) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct CompactRequest {
-    /// `pm`（默认）| `dev`
+    /// `pm`（默认）| `dev` | `test`
     #[serde(default)]
     target: Option<String>,
     /// 可选：告诉摘要重点保留什么（`/compact <指令>` / `customInstructions`）。
@@ -2928,7 +3182,8 @@ fn pm_compact_blocked(
 
 /// 手动压缩会话上下文：202 立即返回，结果经 SSE 的 `info` 事件回到界面。
 ///
-/// 两条 CLI 路径在 `agent::compact` 里分派；这里只负责校验、加锁、给对 cwd。
+/// 往对应角色的 ACP 会话发送原生命令 `/compact`（与自动压缩同一路径）；
+/// 这里只负责校验忙闲与前置条件。
 async fn compact_task(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2936,170 +3191,124 @@ async fn compact_task(
 ) -> Result<StatusCode, ApiError> {
     let ws = open_ws(&app, &id)?;
     let state = load_state(&ws)?;
-    let dev = req.target.as_deref() == Some("dev");
+    let kind = match req.target.as_deref() {
+        Some("dev") => AgentKind::Dev,
+        Some("test") => AgentKind::Test,
+        _ => AgentKind::Pm,
+    };
     let flags = app.compacting(&id);
 
-    // 按角色判定只看「那一侧有没有进程在跑」：开发压缩仍然要求整条任务空闲，
-    // PM 压缩只要求 PM 自己空闲（开发在跑也允许）。
-    if dev {
-        if flags.dev {
-            return Err(ApiError::conflict("开发上下文正在压缩，等它完成"));
-        }
-        if state.status.is_busy() {
-            return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
-        }
-    } else if let Some(reason) = pm_compact_blocked(&state, app.chat_running(&id), flags.pm) {
-        return Err(ApiError::conflict(reason));
-    }
-    let role = if dev { Role::Dev } else { Role::Pm };
-    let cfg = app.cfg();
-    let bound_cli = if dev { state.dev_cli } else { state.pm_cli };
-    let agent_cfg = orchestrator::session_agent_cfg(
-        &cfg,
-        bound_cli,
-        if dev {
-            state.dev_model.as_ref()
-        } else {
-            state.pm_model.as_ref()
-        },
-        role,
-    );
-    let cli = agent_cfg.cli_kind(role.default_cli());
-
-    // 会话必须真的存在。pi 的 `--session-id` 是「有则开、无则建」，对空会话压缩
-    // 会留下一个空会话文件；codebuddy / opencode 的占位 PM ID 拿去续聊只会报错。
-    let session_id = if dev {
-        state
-            .dev_session_id
-            .clone()
-            .filter(|session| !session.trim().is_empty())
-    } else if !pm_has_conversation(&ws) {
-        None
-    } else if matches!(cli, CliKind::Codebuddy | CliKind::Opencode)
-        && !state.pm_session_established()
-    {
-        None
-    } else {
-        Some(state.pm_session_id.clone())
-    };
-    let Some(session_id) = session_id else {
-        return Err(ApiError::bad_request(if dev {
-            "开发会话还没建立，暂不能压缩"
-        } else {
-            "PM 会话还没开始，暂不能压缩"
-        }));
-    };
-
-    // 互斥：两个进程同时写同一个 CLI 会话文件会损坏数据。
-    //
-    // - 开发压缩：占任务锁 + 聊天锁。开发会话只属于这条任务，必须独占整条任务；
-    // - PM 压缩：只占「PM 串行锁」+ 聊天锁，**刻意不占任务锁**——开发整链（开发 →
-    //   检查 → 修复 → 交付）在后台任务里一直持着任务锁，抢它必然失败；而 PM 会话
-    //   的并发由 `run_pm` 也持有的那把串行锁保护，够了。
-    //
-    // 复审/开发刚结束时，状态先落盘、锁要等后台任务收尾才释放，用户这时点压缩会
-    // 撞上一个「界面已显示空闲、却回 409」的窗口。这里等 3 秒，别让人以为点坏了。
-    let gate = app.pm_gate(&id);
-    let mut locked: Option<CompactGuards> = None;
-    for attempt in 0..3u32 {
-        let pm_guard = if dev {
-            None
-        } else {
-            gate.clone().try_lock_owned().ok()
-        };
-        let task_guard = if dev {
-            app.locks.try_acquire(&id)
-        } else {
-            None
-        };
-        let ready = if dev {
-            task_guard.is_some()
-        } else {
-            pm_guard.is_some()
-        };
-        if ready {
-            if let Some(chat_guard) = app.chat_locks.try_acquire(&id) {
-                locked = Some(CompactGuards {
-                    _task: task_guard,
-                    _chat: chat_guard,
-                    _pm: pm_guard,
-                });
-                break;
+    match kind {
+        AgentKind::Dev => {
+            if flags.dev {
+                return Err(ApiError::conflict("开发上下文正在压缩，等它完成"));
+            }
+            if state.status.is_busy() {
+                return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
             }
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        AgentKind::Test => {
+            if flags.test {
+                return Err(ApiError::conflict("测试上下文正在压缩，等它完成"));
+            }
+            if state.status.is_busy() {
+                return Err(ApiError::conflict("任务正在执行，请等这一轮结束再压缩"));
+            }
+        }
+        AgentKind::Pm => {
+            if let Some(reason) = pm_compact_blocked(&state, app.chat_running(&id), flags.pm) {
+                return Err(ApiError::conflict(reason));
+            }
         }
     }
-    let Some(guards) = locked else {
-        return Err(ApiError::conflict(if dev {
-            "任务正在执行，请稍候"
-        } else {
-            "PM 正在跑别的活，等它结束再压缩"
-        }));
-    };
+    match kind {
+        AgentKind::Dev | AgentKind::Test => {
+            let session = match kind {
+                AgentKind::Dev => state.dev_session_id.as_deref(),
+                AgentKind::Test => state.test_session_id.as_deref(),
+                AgentKind::Pm => None,
+            };
+            let has_session = session.map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || SessionManager::global()
+                    .live_session_id(&id, kind)
+                    .is_some();
+            if !has_session {
+                return Err(ApiError::bad_request(format!(
+                    "{}会话还没建立，暂不能压缩",
+                    kind.label()
+                )));
+            }
+        }
+        AgentKind::Pm => {
+            if !pm_has_conversation(&ws) {
+                return Err(ApiError::bad_request("PM 会话还没开始，暂不能压缩"));
+            }
+        }
+    }
 
-    // cwd 必须与角色一致：两家的会话都按工作目录分组存放，错了就会压缩到另一个会话。
-    let cwd = if dev { ws.code_dir() } else { ws.root.clone() };
-    let logs_dir = ws.logs_dir();
+    let cmd = match req
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ins) => format!("/compact {ins}"),
+        None => "/compact".to_string(),
+    };
+    let cfg = app.cfg();
     let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
     let app_bg = app.clone();
     let task_id = id.clone();
-    let kind = if dev { AgentKind::Dev } else { AgentKind::Pm };
-    let stage = if dev { "compact-dev" } else { "compact-pm" };
-    let who = if dev {
-        "开发上下文"
-    } else {
-        "PM 上下文"
+    let who = match kind {
+        AgentKind::Dev => "开发上下文",
+        AgentKind::Test => "测试上下文",
+        AgentKind::Pm => "PM 上下文",
     };
-    let instructions = req.instructions.clone();
-    // 压缩是短操作：给它自己的 10 分钟上限，和 agent 任务的时长没有关系（任务已经没有任何超时）。
-    let timeout = Duration::from_secs(600);
-
-    // 先登记「压缩中」再返回 202：前端什么时候来取快照都能看到真实状态。
-    app.set_compacting(&id, dev, true);
+    app.set_compacting(&id, kind, true);
 
     tokio::spawn(async move {
-        // 互斥句柄随后台任务持有：压缩进程跑完、写回执之后才释放。
-        let _guards = guards;
-        let reporter = Reporter::with_bus(&logs_dir, &task_id, bus);
-        let result = match &reporter {
-            Ok(reporter) => {
-                compact::run(
-                    cli,
-                    kind,
-                    &agent_cfg,
-                    &cwd,
-                    &session_id,
-                    instructions.as_deref(),
-                    timeout,
-                    &logs_dir,
-                    reporter,
-                    stage,
-                )
-                .await
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_sessions(SessionManager::global());
+                runner.send_role_prompt(kind, &cmd).await
             }
-            Err(err) => Err(anyhow::anyhow!("{err:#}")),
+            Err(err) => Err(err),
         };
-
-        app_bg.set_compacting(&task_id, dev, false);
-        let text = match &result {
-            Ok(report) => format!("{who}已压缩：{}", report.detail),
-            Err(err) => format!("{who}压缩失败：{err:#}"),
+        app_bg.set_compacting(&task_id, kind, false);
+        let (ok, text) = match result {
+            Ok(r) if !r.cancelled && r.error.is_none() => {
+                let detail = if r.final_text.trim().is_empty() {
+                    "完成".to_string()
+                } else {
+                    crate::protocol::one_line(r.final_text.trim(), 120)
+                };
+                (true, format!("{who}已压缩：{detail}"))
+            }
+            Ok(r) => (
+                false,
+                format!(
+                    "{who}压缩失败：{}",
+                    r.error.unwrap_or_else(|| "已取消".to_string())
+                ),
+            ),
+            Err(err) => (false, format!("{who}压缩失败：{err:#}")),
         };
-        // 对话流里也要留一条事件行：toast 只有 4 秒，用户回看时得有个落点。
         if let Ok(ws) = open_ws(&app_bg, &task_id) {
             if let Err(err) = chat::append(&ws.chat_path(), &ChatMessage::new("event", &text)) {
                 eprintln!("[压缩] 写入对话事件失败：{err:#}");
             } else {
-                // 压缩期间状态不变（一直是 chatting / delivered），不推这条前端读不到那行。
                 app_bg.publish_sync_event(&task_id);
             }
-        }
-        // 结果写进时间线：压缩期间切走或刷新页面，回来还能在轨迹里看到结论。
-        match &reporter {
-            Ok(reporter) => reporter.info(&text),
-            Err(_) => app_bg.publish_notice(&task_id, text),
+            if let Ok(reporter) = Reporter::with_bus(&ws.logs_dir(), &task_id, app_bg.bus.clone()) {
+                if ok {
+                    reporter.info(&text);
+                } else {
+                    reporter.warn(&text);
+                }
+            }
+        } else {
+            app_bg.publish_notice(&task_id, text);
         }
     });
 
@@ -3133,49 +3342,24 @@ struct NotifyQuery {
 /// 的追问递进去，反思才不会被上一轮的错误思路绑住。失败不阻断反思。
 async fn compact_pm_for_reflection(app: &Arc<AppState>, id: &str) -> Result<String> {
     let ws = open_ws(app, id).map_err(|err| anyhow::anyhow!("打开会话失败：{}", err.message))?;
-    let state = load_state(&ws).map_err(|err| anyhow::anyhow!("读取状态失败：{}", err.message))?;
     if !pm_has_conversation(&ws) {
         anyhow::bail!("PM 会话还没开始");
     }
     let cfg = app.cfg();
-    let agent_cfg =
-        orchestrator::session_agent_cfg(&cfg, state.pm_cli, state.pm_model.as_ref(), Role::Pm);
-    let cli = agent_cfg.cli_kind(Role::Pm.default_cli());
-
-    // 压缩要独占 PM 串行锁与聊天锁：两个进程同时写同一个会话文件会损坏数据。
-    let gate = app.pm_gate(id);
-    let mut guards = None;
-    for _ in 0..20 {
-        if let (Some(pm), Some(chat)) = (
-            gate.clone().try_lock_owned().ok(),
-            app.chat_locks.try_acquire(id),
-        ) {
-            guards = Some((pm, chat));
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut runner = Runner::open(&cfg, ws, Some(app.bus.clone()), app.control_url.clone())?;
+    runner.set_sessions(SessionManager::global());
+    app.set_compacting(id, AgentKind::Pm, true);
+    let result = runner.send_role_prompt(AgentKind::Pm, "/compact").await;
+    app.set_compacting(id, AgentKind::Pm, false);
+    let r = result?;
+    if r.cancelled || r.error.is_some() {
+        anyhow::bail!("{}", r.error.unwrap_or_else(|| "已取消".to_string()));
     }
-    let Some((_pm, _chat)) = guards else {
-        anyhow::bail!("PM 正忙，跳过压缩");
-    };
-
-    let reporter = Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone())?;
-    app.set_compacting(id, false, true);
-    let result = compact::run(
-        cli,
-        AgentKind::Pm,
-        &agent_cfg,
-        &ws.root,
-        &state.pm_session_id,
-        None,
-        Duration::from_secs(600),
-        &ws.logs_dir(),
-        &reporter,
-        "compact-pm-reflect",
-    )
-    .await;
-    app.set_compacting(id, false, false);
-    Ok(result?.detail)
+    Ok(if r.final_text.trim().is_empty() {
+        "完成".to_string()
+    } else {
+        crate::protocol::one_line(r.final_text.trim(), 120)
+    })
 }
 
 /// 打回打到上限后，框架主动接手的一轮反思。
@@ -4296,7 +4480,7 @@ async fn control_retest(
     let ws = open_ws(&app, &id)?;
     check_control_token(&ws, &headers)?;
     let state = load_state(&ws)?;
-    if state.status.is_busy() || app.chat_running(&id) {
+    if state.status.is_busy() {
         return Err(ApiError::conflict("任务正在执行，等这一轮结束再重跑测试"));
     }
     let round = ws.next_review_round().saturating_sub(1);
@@ -4318,8 +4502,20 @@ async fn control_retest(
             "会话里没有 docs/TESTS.md，重跑测试没有输入",
         ));
     }
+    // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
+    // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
+    if app.chat_running(&id) {
+        app.set_intent(&id, IntentKind::Test, "", false, "", "", false, None);
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "queued": true, "intent": "test" })),
+        ));
+    }
     spawn_retest(&app, &id);
-    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "started": true, "intent": "test" })),
+    ))
 }
 
 /// 只重跑测试的后台任务：拿任务锁 + 注册可停止的 job，跑完再收尾。
@@ -4797,8 +4993,8 @@ struct ModelsQuery {
     refresh: bool,
 }
 
-/// `GET /api/models?cli=pi|codebuddy`：执行对应 CLI 的列表命令并解析，
-/// 优先复用当前真正使用该 CLI 的角色配置（保留自定义 command），否则用默认配置探测。
+/// `GET /api/models?cli=pi|codebuddy`：通过对应 CLI 的 ACP 会话探测模型列表
+/// （失败时回退旧 CLI 列表命令），优先复用当前真正使用该 CLI 的角色配置（保留自定义 command）。
 async fn list_models(
     State(app): State<Arc<AppState>>,
     Query(query): Query<ModelsQuery>,
@@ -5033,6 +5229,21 @@ pub async fn serve(
         .route("/tasks/{id}/draft", get(get_chat_draft).put(put_chat_draft))
         .route("/tasks/{id}/compact", post(compact_task))
         .route("/tasks/{id}/events", get(task_events))
+        .route("/tasks/{id}/session-events", get(session_events))
+        .route("/tasks/{id}/sessions/{role}", get(get_role_session))
+        .route(
+            "/tasks/{id}/sessions/{role}/prompt",
+            post(role_session_prompt),
+        )
+        .route(
+            "/tasks/{id}/sessions/{role}/cancel",
+            post(role_session_cancel),
+        )
+        .route("/tasks/{id}/sessions/{role}/new", post(role_session_new))
+        .route(
+            "/tasks/{id}/sessions/{role}/config",
+            post(role_session_config),
+        )
         .route("/tasks/{id}/activity", get(activity_history))
         .route("/tasks/{id}/prompts", get(prompt_history))
         .route("/tasks/{id}/files", get(list_files))
@@ -5306,10 +5517,14 @@ mod tests {
         .unwrap();
         assert!(agent_has_run(&ws));
 
-        // 聊天记录还没落盘，但 agent 已经起过：prompt 存档就是证据。
+        // 聊天记录还没落盘，但 ACP 会话已经起过：角色 transcript 就是证据。
         std::fs::write(ws.chat_path(), "").unwrap();
         assert!(!agent_has_run(&ws));
-        std::fs::write(ws.logs_dir().join("plan.prompt.md"), "提示词").unwrap();
+        std::fs::create_dir_all(ws.root.join("sessions")).unwrap();
+        std::fs::write(ws.root.join("sessions").join("pm.jsonl"), "{}\n").unwrap();
+        assert!(agent_has_run(&ws));
+        std::fs::remove_file(ws.root.join("sessions").join("pm.jsonl")).unwrap();
+        std::fs::write(ws.logs_dir().join("prompts.jsonl"), "{}\n").unwrap();
         assert!(agent_has_run(&ws));
 
         let _ = std::fs::remove_dir_all(&dir);

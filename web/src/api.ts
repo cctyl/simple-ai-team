@@ -173,6 +173,7 @@ export interface Task {
   /** 正在手动压缩哪个角色（刷新页面、切走再切回都据此恢复「压缩中」）。 */
   compactingPm?: boolean
   compactingDev?: boolean
+  compactingTest?: boolean
   /** 目标模式：没开过为 null；开了之后按 `status` 区分进行中 / 已结束。 */
   goal?: GoalInfo | null
   /** 执行清单：没提交过为 null；与目标模式相互独立。 */
@@ -208,6 +209,63 @@ export interface ChatDraftImage {
 export interface ChatDraft {
   text: string
   images: ChatDraftImage[]
+}
+
+export type RoleKey = 'pm' | 'dev' | 'test'
+
+export interface SlashCommand {
+  name: string
+  description: string
+  input?: { hint?: string } | null
+}
+
+export interface ConfigOptionChoice {
+  value: string
+  name: string
+  description?: string | null
+}
+
+export interface SessionConfigOption {
+  id: string
+  name: string
+  type?: string
+  description?: string | null
+  currentValue?: string | boolean
+  options?: ConfigOptionChoice[]
+}
+
+export interface SessionModeOption {
+  id: string
+  name: string
+  description?: string | null
+}
+
+/** 角色 ACP 会话快照 + 本地 transcript 条目（结构化 JSON，字段随事件类型变化）。 */
+export interface RoleSessionSnapshot {
+  role: RoleKey
+  status: string
+  connected: boolean
+  sessionId?: string | null
+  agentInfo?: { name?: string; title?: string; version?: string } | null
+  capabilities?: Record<string, unknown> | null
+  commands: SlashCommand[]
+  availableCommands?: SlashCommand[]
+  configOptions: SessionConfigOption[]
+  modes: SessionModeOption[]
+  currentMode?: string | null
+  usage?: { used?: number; size?: number; cost?: unknown } | null
+  queued: number
+  error?: string | null
+  transcript: Record<string, unknown>[]
+}
+
+/** 角色会话 SSE 事件（delta / entry / status / commands / config / usage / compaction）。 */
+export interface SessionEvent {
+  taskId: string
+  role: RoleKey
+  at: string
+  kind: string
+  payload: Record<string, unknown>
 }
 
 export interface ActivityEvent {
@@ -582,6 +640,33 @@ export const api = {
     }
     return (await res.json()) as UploadedImage
   },
+  /** 角色 ACP 会话快照与 transcript（pm / dev / test）。 */
+  getRoleSession: (id: string, role: RoleKey) =>
+    request<RoleSessionSnapshot>(`/tasks/${id}/sessions/${role}`),
+  /** 向角色会话原样发送一条用户消息（dev / test 会话窗口用；PM 仍走 /chat）。 */
+  sendRolePrompt: (id: string, role: RoleKey, message: string) =>
+    request<{ started: boolean }>(`/tasks/${id}/sessions/${role}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
+  /** 取消角色会话当前 turn。 */
+  cancelRole: (id: string, role: RoleKey) =>
+    request<{ accepted: boolean }>(`/tasks/${id}/sessions/${role}/cancel`, {
+      method: 'POST',
+    }),
+  /** 轮换角色会话到全新会话。 */
+  newRoleSession: (id: string, role: RoleKey) =>
+    request<{ ok: boolean }>(`/tasks/${id}/sessions/${role}/new`, { method: 'POST' }),
+  /** 切换角色会话的 config option 或 mode。 */
+  setRoleConfig: (
+    id: string,
+    role: RoleKey,
+    patch: { configId?: string; value?: unknown; modeId?: string },
+  ) =>
+    request<{ ok: boolean }>(`/tasks/${id}/sessions/${role}/config`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
   /** 聊天改为后台执行：请求立即返回 202，回复经 SSE/轮询收取。 */
   sendChat: (id: string, message: string, images: string[] = []) =>
     request<{ started: boolean }>(`/tasks/${id}/chat`, {
@@ -628,7 +713,7 @@ export const api = {
    * 手动压缩某个角色的会话上下文（pi / codebuddy / opencode 均支持）。
    * 202 立即返回，结果通过 SSE 的 `info` 事件回来。
    */
-  compactTask: (id: string, target: 'pm' | 'dev' = 'pm', instructions?: string) =>
+  compactTask: (id: string, target: 'pm' | 'dev' | 'test' = 'pm', instructions?: string) =>
     request<void>(`/tasks/${id}/compact`, {
       method: 'POST',
       body: JSON.stringify({ target, instructions }),
@@ -704,7 +789,7 @@ export const api = {
    * `target: 'dev'` 停开发长任务（遥测面板开发者卡片上的停止键）。
    * 没有「暂停档」：停止即回空闲。
    */
-  stopTask: (id: string, target: 'pm' | 'dev') =>
+  stopTask: (id: string, target: 'pm' | 'dev' | 'test') =>
     request<void>(`/tasks/${id}/stop`, {
       method: 'POST',
       body: JSON.stringify({ target }),

@@ -44,6 +44,8 @@ const emit = defineEmits<{
   stopPlan: []
   /** 全局技能只能去设置页改：技能页里的「去设置管理」走这里。 */
   openSettings: []
+  /** 打开对应角色的会话窗口（中栏角色标签页）。 */
+  openRole: [role: 'pm' | 'dev' | 'test']
 }>()
 
 /* ---- 目录 tab：项目目录里的文件（二进制不给预览） ---- */
@@ -589,8 +591,7 @@ const agents = computed<AgentRow[]>(() => {
         : task?.testSessionId
           ? '空闲 / 可续聊'
           : '未启动',
-      // 测试阶段在开发整链句柄里跑，停止入口暂只保留 PM / 开发两处。
-      stopTitle: '',
+      stopTitle: testActive ? '停止测试（任务回到空闲，可重新派单）' : '',
     },
   ]
 })
@@ -695,7 +696,13 @@ const planPercent = computed(() =>
               <i></i>{{ task.busy || task.chatRunning ? 'LIVE' : 'IDLE' }}
             </span>
           </p>
-          <div v-for="agent in agents" :key="agent.key" class="agent-row">
+          <div
+            v-for="agent in agents"
+            :key="agent.key"
+            class="agent-row clickable"
+            :title="`打开 ${agent.name} 的会话窗口`"
+            @click="emit('openRole', agent.key)"
+          >
             <span class="agent-badge" :class="agent.key">{{ agent.key.toUpperCase() }}</span>
             <div class="agent-main">
               <p class="agent-name">
@@ -709,7 +716,7 @@ const planPercent = computed(() =>
               type="button"
               class="agent-stop"
               :title="agent.stopTitle"
-              @click="emit('stopAgent', agent.key)"
+              @click.stop="emit('stopAgent', agent.key)"
             >
               <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
                 <rect x="7" y="7" width="10" height="10" rx="1.5" />

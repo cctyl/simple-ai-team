@@ -137,13 +137,14 @@ async fn check_agent(reporter: &Reporter, cli: CliKind, name: &str, cfg: &AgentC
         reporter.warn("该命令将通过 cmd /C 启动");
     }
 
-    match command::probe_version(&resolved, &[]).await {
-        Ok(version) => {
-            reporter.info(&format!("可执行，版本输出：{version}"));
+    match crate::acp::probe_acp_agent(cfg, cli, &std::env::current_dir().unwrap_or_default()).await
+    {
+        Ok(detail) => {
+            reporter.info(&format!("ACP 握手成功：{detail}"));
             true
         }
         Err(err) => {
-            reporter.error(&format!("启动失败：{err:#}"));
+            reporter.error(&format!("ACP 握手失败：{err:#}"));
             false
         }
     }

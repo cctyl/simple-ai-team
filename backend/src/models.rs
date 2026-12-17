@@ -1,13 +1,15 @@
 //! 列出各 CLI 支持的模型，供设置面板下拉选择。
 //!
-//! - pi：`pi --list-models`，输出对齐的文本表格（provider / model / context / max-out / thinking / images），
-//!   `--model` 接受 `provider/model` 格式的标识。
-//! - codebuddy：没有专门的列模型子命令，完整列表内嵌在 `--help` 的 `--model` 说明里，
-//!   形如 `Currently supported: (hy4-preview, hy3, ...)`，做字符串提取即可。
-//! - opencode：`opencode models`，一行一个 `provider/model`（`--model` 认这个格式），
-//!   没有上下文长度之类的附加列，只取 ID 与 provider。
+//! 优先走 ACP：启动该角色的 ACP agent（`initialize` + `session/new`），从返回的
+//! `configOptions`（`category=model` 的 select，pi-acp / opencode 等）或
+//! `models.availableModels`（codebuddy）读取模型列表，不调用模型、不消耗额度。
 //!
-//! 结果带 10 分钟内存缓存（模型目录不常变）；`force=true` 时跳过缓存重新执行命令
+//! ACP 探测失败时才回退到旧 CLI 解析：
+//! - pi：`pi --list-models`（不是 ACP 适配器命令，固定用 PATH 里的 `pi`）；
+//! - codebuddy：`--help` 中 `Currently supported: (...)`；
+//! - opencode：`opencode models` 一行一个 `provider/model`。
+//!
+//! 结果带 10 分钟内存缓存（模型目录不常变）；`force=true` 时跳过缓存重新探测
 //! （设置面板的「刷新」按钮），解析失败不缓存，下次请求重试。
 
 use crate::agent::command;
@@ -39,7 +41,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 static CACHE: LazyLock<Mutex<Option<(CliKind, Instant, Vec<ModelInfo>)>>> =
     LazyLock::new(|| Mutex::new(None));
 
-/// 按配置里该角色的实际命令解析方式执行列表命令（复用 PATH/npm 回退逻辑）。
+/// 通过 ACP 探测模型列表；ACP 不可用或不返回模型时回退到旧 CLI 列表命令。
 /// `force=true` 跳过缓存（用户点「刷新」时），`false` 时命中 10 分钟缓存直接返回。
 pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Result<Vec<ModelInfo>> {
     if !force {
@@ -48,7 +50,53 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
         }
     }
 
-    let resolved = command::resolve(agent, cli)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut models = match crate::acp::probe_acp_models(agent, cli, &cwd).await {
+        Ok(options) if !options.is_empty() => options.into_iter().map(model_from_acp).collect(),
+        Ok(_) => list_cli_models(cli, agent).await?,
+        Err(acp_err) => match list_cli_models(cli, agent).await {
+            Ok(models) if !models.is_empty() => {
+                eprintln!("[models] ACP 模型列表失败，回退 CLI 解析：{acp_err:#}");
+                models
+            }
+            Ok(_) => return Err(acp_err),
+            Err(cli_err) => bail!("{acp_err:#}；回退 CLI 解析也失败：{cli_err:#}"),
+        },
+    };
+    if models.is_empty() {
+        bail!(
+            "{} 未解析到任何模型（ACP 与会话输出格式可能已变化）",
+            cli.label()
+        );
+    }
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    cache_set(cli, &models);
+    Ok(models)
+}
+
+fn model_from_acp(option: crate::acp::AcpModelOption) -> ModelInfo {
+    let provider = option
+        .id
+        .split_once('/')
+        .map(|(provider, _)| provider.to_string());
+    ModelInfo {
+        id: option.id,
+        provider,
+        context: option.context,
+        thinking: option.thinking,
+        images: option.images,
+    }
+}
+
+/// 旧 CLI 列表命令的兜底实现：仅当 ACP 探测失败时调用。
+/// pi 的 ACP 命令可能是 `node pi-acp` 适配器，不能把 `--list-models` 喂给它，
+/// 因此这里固定用 PATH 里的 `pi`。
+async fn list_cli_models(cli: CliKind, agent: &AgentConfig) -> Result<Vec<ModelInfo>> {
+    let mut cfg = agent.clone();
+    if matches!(cli, CliKind::Pi) {
+        cfg.command = None;
+    }
+    let resolved = command::resolve(&cfg, cli)?;
     let args: Vec<String> = match cli {
         CliKind::Pi => vec!["--list-models".to_string()],
         CliKind::Codebuddy => vec!["--help".to_string()],
@@ -57,7 +105,7 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
     let mut cmd = command::build_command(&resolved, &args);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
     let output = tokio::time::timeout(LIST_TIMEOUT, cmd.output())
         .await
@@ -74,8 +122,7 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
         );
     }
     let text = String::from_utf8_lossy(&output.stdout);
-
-    let mut models = match cli {
+    let models = match cli {
         CliKind::Pi => parse_pi_models(&text),
         CliKind::Codebuddy => parse_codebuddy_models(&text),
         CliKind::Opencode => parse_opencode_models(&text),
@@ -83,8 +130,6 @@ pub async fn list_models(cli: CliKind, agent: &AgentConfig, force: bool) -> Resu
     if models.is_empty() {
         bail!("{} 未解析到任何模型（CLI 输出格式可能已变化）", cli.label());
     }
-    models.sort_by(|a, b| a.id.cmp(&b.id));
-    cache_set(cli, &models);
     Ok(models)
 }
 
@@ -246,6 +291,27 @@ anthropic/claude-sonnet-5-5\n";
             ]
         );
         assert_eq!(models[0].provider.as_deref(), Some("opencode"));
+    }
+
+    #[test]
+    fn maps_acp_model_options_to_model_info() {
+        let info = model_from_acp(crate::acp::AcpModelOption {
+            id: "shangtang-lite/sensenova-6.8-flash-lite".to_string(),
+            context: Some("256K".to_string()),
+            thinking: Some(true),
+            images: Some(true),
+        });
+        assert_eq!(info.id, "shangtang-lite/sensenova-6.8-flash-lite");
+        assert_eq!(info.provider.as_deref(), Some("shangtang-lite"));
+        assert_eq!(info.context.as_deref(), Some("256K"));
+
+        let plain = model_from_acp(crate::acp::AcpModelOption {
+            id: "deepseek-v4.1-flash".to_string(),
+            context: None,
+            thinking: Some(true),
+            images: Some(true),
+        });
+        assert!(plain.provider.is_none());
     }
 
     #[test]

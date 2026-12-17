@@ -2,12 +2,12 @@
   "workspaceRoot": "../workspace",
   "pm": {
     "cli": "pi",
-    "command": null,
+    "command": ["node", "d:/project/pi-acp/dist/index.js"],
     "extraArgs": []
   },
   "dev": {
     "cli": "pi",
-    "command": null,
+    "command": ["node", "d:/project/pi-acp/dist/index.js"],
     "extraArgs": []
   },
   "maxRejectCount": 3,

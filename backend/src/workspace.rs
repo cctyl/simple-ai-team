@@ -1424,8 +1424,15 @@ impl TaskWorkspace {
     /// 最近一轮开发/修复日志的字节数。
     ///
     /// CLI 没上报 token 数时拿它当上下文大小的兜底指标：工具输出都进日志，
-    /// 日志越大上下文通常越大。只算 `dev-*.jsonl` / `fix-*.jsonl`，不掺分析和检查。
+    /// 日志越大上下文通常越大。优先取当前 ACP 运行时的开发协议日志
+    /// `logs/acp-dev.jsonl`；旧布局遗留的 `dev-*.jsonl` / `fix-*.jsonl` 作为兼容兜底。
     pub fn latest_dev_log_bytes(&self) -> u64 {
+        let acp_log = self.logs_dir().join("acp-dev.jsonl");
+        if let Ok(meta) = std::fs::metadata(&acp_log)
+            && meta.len() > 0
+        {
+            return meta.len();
+        }
         let Ok(entries) = std::fs::read_dir(self.logs_dir()) else {
             return 0;
         };

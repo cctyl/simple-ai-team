@@ -1,6 +1,14 @@
 //! 提示词模板：编译期内嵌，运行时只做占位符替换。
 
-pub const PM_CHAT: &str = include_str!("../prompts/pm_chat.md");
+/// 角色规则（每个 ACP 会话仅下发一次；优先 systemPrompt，不支持时作为首条内部消息）。
+/// 固定规则从 pm_chat / control_rule / dev_* / test_exec 的固定段合并而来。
+pub const BRIEF_PM: &str = include_str!("../prompts/brief_pm.md");
+pub const BRIEF_DEV: &str = include_str!("../prompts/brief_dev.md");
+pub const BRIEF_TEST: &str = include_str!("../prompts/brief_test.md");
+/// 不支持 `systemPrompt` 的 agent（如 pi-acp）把角色规则当普通提示词下发时的外层说明：
+/// 明确告知这是会话初始化规则，不要当成用户提问或任务指令去执行。
+pub const BRIEF_FRAME: &str = include_str!("../prompts/brief_frame.md");
+
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_PROTOTYPE: &str = include_str!("../prompts/pm_prototype.md");
 /// 项目说明书（`AGENTS.md`）：PM 通读项目后产出给 AI 的上下文文件。
@@ -36,20 +44,13 @@ pub const TEST_EXEC: &str = include_str!("../prompts/test_exec.md");
 
 /// 片段模板：由 orchestrator 按运行时状态选择或追加。正文同样只存在于 md，
 /// 代码只负责判断「发不发、发哪份」并填占位符；索引见 backend/prompts/index.md。
-pub const CHAT_DOC_RULE_READONLY: &str = include_str!("../prompts/chat_doc_rule_readonly.md");
-pub const CHAT_ACTION_RULE_READONLY: &str = include_str!("../prompts/chat_action_rule_readonly.md");
-pub const CHAT_DOC_RULE_WRITABLE: &str = include_str!("../prompts/chat_doc_rule_writable.md");
 /// 目标模式进行中的聊天提醒：PM 在聊天里不许宣布「已完成」，进度以目标追问为准。
-pub const CHAT_GOAL_NOTE: &str = include_str!("../prompts/chat_goal_note.md");
 /// 执行清单进行中的聊天提醒：清单没做完时不许在聊天里宣布全部完成。
-pub const CHAT_PLAN_NOTE: &str = include_str!("../prompts/chat_plan_note.md");
-pub const CHAT_RETRY_NOTE: &str = include_str!("../prompts/chat_retry_note.md");
 pub const BACKGROUND_RULE: &str = include_str!("../prompts/background_rule.md");
 pub const CONTROL_RULE: &str = include_str!("../prompts/control_rule.md");
 pub const RETRY_DOCS: &str = include_str!("../prompts/retry_docs.md");
 pub const RETRY_PROTOTYPE: &str = include_str!("../prompts/retry_prototype.md");
 pub const RETRY_CONTEXT: &str = include_str!("../prompts/retry_context.md");
-pub const DEV_DELIVERY_BOUNDARY: &str = include_str!("../prompts/dev_delivery_boundary.md");
 pub const CHAT_IMAGE_ONLY_NOTE: &str = include_str!("../prompts/chat_image_only_note.md");
 pub const CHAT_IMAGE_ENTRY: &str = include_str!("../prompts/chat_image_entry.md");
 pub const CHAT_IMAGE_LIST: &str = include_str!("../prompts/chat_image_list.md");
@@ -65,6 +66,8 @@ pub const SKILL_NONE: &str = include_str!("../prompts/skill_brief_none.md");
 /// 它不是系统提示词：PM 看到的就是一条普通用户消息（`chat_injected` 只多写
 /// 一个 `injected` 标记，不进需求归档），所以措辞必须是用户会说的话。
 pub const USER_CAP_REFLECT: &str = include_str!("../prompts/user_cap_reflect.md");
+/// 换 PM 会话后把旧聊天记录一次性回放给新会话（仅此一次，不是每轮注入）。
+pub const HISTORY_REPLAY: &str = include_str!("../prompts/history_replay.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
@@ -95,10 +98,10 @@ impl RenderedPrompt {
     }
 }
 
-/// 与 [`render`] 相同，但把模板名与变量一并留档。
-pub fn render_meta(template: &'static str, vars: &[(&str, &str)]) -> RenderedPrompt {
+/// 与 [`render`] 相同，但把主模板名与变量一并留档。
+pub fn render_meta(name: &'static str, template: &str, vars: &[(&str, &str)]) -> RenderedPrompt {
     RenderedPrompt {
-        template,
+        template: name,
         vars: vars
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
@@ -110,37 +113,6 @@ pub fn render_meta(template: &'static str, vars: &[(&str, &str)]) -> RenderedPro
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn chat_prompt_carries_control_interface() {
-        let rendered = render(
-            PM_CHAT,
-            &[
-                ("TASK_DIR", "D:/proj/.ai-team/task-1"),
-                ("WORK_DIR", "D:/proj"),
-                ("DOCS_DIR", "D:/proj/.ai-team/task-1/docs"),
-                ("TESTS_FILE", "D:/proj/.ai-team/task-1/docs/TESTS.md"),
-                ("PROTOTYPE_DIR", "D:/proj/docs/prototype"),
-                ("STATUS", "需求讨论中"),
-                ("TASK_ID", "task-1"),
-                ("CONTROL_URL", "http://127.0.0.1:8787"),
-                ("CONTROL_TOKEN", "abc"),
-                ("DOC_EDIT_RULE", "RULE-DOC"),
-                ("ACTION_RULE", "RULE-ACTION"),
-                ("GOAL_NOTE", "GOAL-NOTE"),
-                ("PLAN_NOTE", "PLAN-NOTE"),
-                ("SKILL_BRIEF", "SKILL-BRIEF"),
-                ("RECENT", "RECENT"),
-                ("HISTORY", "HISTORY"),
-                ("MESSAGE", "开始开发吧"),
-            ],
-        );
-        assert!(rendered.contains("RULE-DOC"));
-        assert!(rendered.contains("RULE-ACTION"));
-        assert!(rendered.contains("task-1"));
-        assert!(rendered.contains("开始开发吧"));
-        assert!(!rendered.contains("{{"));
-    }
 
     #[test]
     fn docs_prompt_points_to_flat_docs_dir() {
@@ -185,7 +157,7 @@ mod tests {
         assert!(rendered.contains("1,200 字"));
         assert!(rendered.contains("下一步：打回开发"));
         assert!(rendered.contains("下一步：结束任务"));
-        assert!(rendered.contains("不要改源码、需求文档、验收标准"));
+        assert!(rendered.contains("不要改源码"));
         assert!(!rendered.contains("{{"));
     }
 
@@ -205,14 +177,22 @@ mod tests {
                 ("PREV_REPORT_FILE", "PR"),
                 ("HARD_RULES", "禁止自建工具链"),
                 ("BACKGROUND_RULE", "B"),
+                ("STEP_BRIEF", "第 1 步"),
             ],
         );
-        assert!(fix.contains("## 本轮做了什么"));
-        assert!(fix.contains("## 证据"));
-        assert!(fix.contains("## 没做完 / 卡住"));
-        assert!(fix.contains("## 需要 PM 决定"));
         assert!(!fix.contains("## 对开发指令的落实"));
         assert!(!fix.contains("## 下一轮建议"));
+        assert!(!fix.contains("{{"));
+        assert!(BRIEF_DEV.contains("## 本轮做了什么"));
+        assert!(BRIEF_DEV.contains("## 证据"));
+        assert!(BRIEF_DEV.contains("## 没做完 / 卡住"));
+        assert!(BRIEF_DEV.contains("## 需要 PM 决定"));
+        assert!(BRIEF_DEV.contains("## 做了什么"));
+        assert!(BRIEF_DEV.contains("## AC 完成情况"));
+        assert!(BRIEF_DEV.contains("## 证据 / 运行方式"));
+        assert!(BRIEF_DEV.contains("## 没做完 / 需要 PM 决定"));
+        assert!(!BRIEF_DEV.contains("## 下一轮建议"));
+        assert!(!BRIEF_DEV.contains("## 完成清单"));
 
         let implement = render(
             DEV_IMPLEMENT,
@@ -226,12 +206,8 @@ mod tests {
                 ("BACKGROUND_RULE", "B"),
             ],
         );
-        assert!(implement.contains("## 做了什么"));
-        assert!(implement.contains("## AC 完成情况"));
-        assert!(implement.contains("## 证据 / 运行方式"));
-        assert!(implement.contains("## 没做完 / 需要 PM 决定"));
-        assert!(!implement.contains("## 下一轮建议"));
-        assert!(!implement.contains("## 完成清单"));
+        assert!(implement.contains("DEV: DONE"));
+        assert!(implement.contains("R"));
     }
 
     /// 截图类 AC 必须检查界面元素，不能只凭数值放行。
@@ -307,17 +283,17 @@ mod tests {
     /// 复杂任务必须先拆执行清单，简单任务才直接派单；这条判据写死在聊天主提示词里。
     #[test]
     fn chat_prompt_gates_complex_tasks_behind_plan() {
-        assert!(PM_CHAT.contains("会不会跑第二轮"));
-        assert!(PM_CHAT.contains("根因不明要先复现/定位"));
-        assert!(PM_CHAT.contains("拿不准时按复杂处理"));
-        assert!(PM_CHAT.contains("已知道改哪里"));
+        assert!(BRIEF_PM.contains("会不会跑第二轮"));
+        assert!(BRIEF_PM.contains("根因不明"));
+        assert!(BRIEF_PM.contains("拿不准按复杂处理"));
+        assert!(BRIEF_PM.contains("已知道改哪里"));
         assert!(CONTROL_RULE.contains("根因不明要先复现/定位"));
     }
 
     /// 复杂任务必须随需求一起写测试用例，检查阶段必须逐条执行。
     #[test]
     fn complex_tasks_require_written_test_cases() {
-        for template in [PM_CHAT, PM_DOCS, PM_REVIEW, PM_REPLAN, CONTROL_RULE] {
+        for template in [BRIEF_PM, PM_DOCS, PM_REVIEW, PM_REPLAN, CONTROL_RULE] {
             assert!(
                 template.contains("TESTS_FILE"),
                 "模板没有给测试用例的绝对路径占位符：{:?}",
@@ -327,7 +303,7 @@ mod tests {
         assert!(PM_DOCS.contains("TC-1"));
         assert!(PM_REVIEW.contains("测试用例执行"));
         assert!(CONTROL_RULE.contains("TC-<n>"));
-        assert!(PM_REPLAN.contains("不许为了让上一轮通过而放宽 AC"));
+        assert!(PM_REPLAN.contains("放宽 AC"));
     }
 
     /// 开发提示词直接注入任务书「硬约束」，不再只丢一条任务书路径。
@@ -343,18 +319,20 @@ mod tests {
     /// 结果是长任务开发跑到底也不写报告，框架永远进不了检查/测试。
     #[test]
     fn dev_prompts_require_report_even_when_unfinished() {
-        assert!(DEV_IMPLEMENT.contains("无论有没有做完"));
-        assert!(DEV_IMPLEMENT.contains("没写报告就等于本轮没发生"));
-        assert!(DEV_FIX.contains("无论有没有修完"));
-        assert!(DEV_FIX.contains("没写报告就等于本轮没发生"));
+        assert!(BRIEF_DEV.contains("无论有没有做完"));
+        assert!(BRIEF_DEV.contains("没写报告就等于本轮没发生"));
+        assert!(BRIEF_DEV.contains("无论有没有修完"));
+        assert!(BRIEF_DEV.contains("无论有没有做完（修复轮即无论有没有修完）"));
+        assert!(DEV_IMPLEMENT.contains("{{REPORT_FILE}}"));
+        assert!(DEV_FIX.contains("{{REPORT_FILE}}"));
     }
 
     /// 测试阶段提示词：用例正文直接注入、逐条执行、只写测试报告、结论行固定。
     #[test]
     fn test_stage_prompt_executes_each_case() {
         assert!(TEST_EXEC.contains("逐条"));
-        assert!(TEST_EXEC.contains("{{TESTS_CONTENT}}"));
-        assert!(TEST_EXEC.contains("CHECK: {{VERDICT}}"));
+        assert!(TEST_EXEC.contains("TESTS.md"));
+        assert!(TEST_EXEC.contains("CHECK: PASS"));
         assert!(TEST_REMIND.contains("{{TEST_FILE}}"));
         assert!(PM_TEST_FAIL_NOTE.contains("不要改它"));
     }
@@ -369,6 +347,15 @@ mod tests {
     }
 
     /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
+    #[test]
+    fn brief_frame_marks_rules_as_non_user_message() {
+        let framed = render(BRIEF_FRAME, &[("BRIEF", "规则正文")]);
+        assert!(framed.contains("不是用户提问"));
+        assert!(framed.contains("不要调用任何工具"));
+        assert!(framed.contains("规则正文"));
+        assert!(!framed.contains("{{"));
+    }
+
     #[test]
     fn every_template_placeholder_is_provided() {
         let vars = [
@@ -407,6 +394,7 @@ mod tests {
             ("TODAY", "2026-01-01"),
             ("EXISTING_RULE", "X"),
             ("BACKGROUND_RULE", "B"),
+            ("CONTROL_RULE", "C"),
             ("REPORT_FILE", "report/REPORT-1.md"),
             ("HARD_RULES", "禁止自建工具链"),
             ("PREV_REPORT_FILE", "report/REPORT-1.md"),
@@ -440,9 +428,13 @@ mod tests {
             ("DONE", "1"),
             ("TOTAL", "3"),
             ("REJECTS", "3"),
+            ("BRIEF", "规则正文"),
         ];
         for template in [
-            PM_CHAT,
+            BRIEF_PM,
+            BRIEF_DEV,
+            BRIEF_TEST,
+            BRIEF_FRAME,
             PM_DOCS,
             PM_PROTOTYPE,
             PM_CONTEXT,
@@ -463,23 +455,17 @@ mod tests {
             REVIEW_STEP_SCOPE,
             DEV_IMPLEMENT,
             DEV_FIX,
-            CHAT_DOC_RULE_READONLY,
-            CHAT_ACTION_RULE_READONLY,
-            CHAT_DOC_RULE_WRITABLE,
-            CHAT_GOAL_NOTE,
-            CHAT_PLAN_NOTE,
-            CHAT_RETRY_NOTE,
             BACKGROUND_RULE,
             CONTROL_RULE,
             RETRY_DOCS,
             RETRY_PROTOTYPE,
             RETRY_CONTEXT,
-            DEV_DELIVERY_BOUNDARY,
             CHAT_IMAGE_ONLY_NOTE,
             CHAT_IMAGE_ENTRY,
             CHAT_IMAGE_LIST,
             CONTEXT_EXISTING_MERGE,
             CONTEXT_EXISTING_CREATE,
+            HISTORY_REPLAY,
             SKILL_BRIEF,
             SKILL_NONE,
             USER_CAP_REFLECT,
@@ -522,14 +508,6 @@ mod tests {
         assert!(control.contains("-X POST http://b/dev"));
         assert!(control.contains("判定标准只有一条"));
         assert!(!control.contains("{{"));
-
-        let boundary = render(
-            DEV_DELIVERY_BOUNDARY,
-            &[("WORK_DIR", "W"), ("TASK_DIR", "T"), ("REPORT_FILE", "R")],
-        );
-        assert!(boundary.contains("`W` 里的源码"));
-        assert!(boundary.contains("`T/docs`"));
-        assert!(boundary.contains("`R`"));
     }
 
     /// 开发只看任务书：需求文档、用户原话、用例都不进开发提示词。
@@ -590,22 +568,23 @@ mod tests {
     /// 于是「独立验收」被开发的自述污染。
     #[test]
     fn test_prompt_never_mentions_dev_or_review_reports() {
-        let content = "# 测试用例\n- TC-1：登录后能进列表";
         let exec = render(
             TEST_EXEC,
             &[
                 ("TASK_DIR", "T"),
                 ("WORK_DIR", "W"),
                 ("DOCS_DIR", "D"),
-                ("TESTS_FILE", "T/TESTS.md"),
-                ("TESTS_CONTENT", content),
+                ("TESTS_CONTENT", "# 测试用例\n- TC-1：登录后能进列表"),
                 ("ASSIGN_FILE", "T/A.md"),
                 ("TEST_FILE", "T/TEST-1.md"),
                 ("TEST_NO", "1"),
                 ("SKILL_BRIEF", "S"),
             ],
         );
-        assert!(exec.contains(content), "测试用例正文必须直接注入提示词");
+        assert!(
+            exec.contains("D/TESTS.md"),
+            "测试提示词必须给出测试用例文件的绝对路径：{exec}"
+        );
         for forbidden in ["REPORT", "REVIEW", "检查报告", "开发报告"] {
             assert!(
                 !exec.contains(forbidden),
@@ -623,6 +602,8 @@ mod tests {
                 ("TEST_NO", "1"),
             ],
         );
+        assert!(remind.contains("T/TESTS.md"));
+        assert!(!remind.contains("{{"));
         assert!(!remind.contains("REVIEW"));
         assert!(!remind.contains("REPORT"));
     }

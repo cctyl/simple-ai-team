@@ -1,5 +1,6 @@
 //! ai-team：AI 团队调度器。
 
+mod acp;
 mod agent;
 mod chat;
 mod cli;
