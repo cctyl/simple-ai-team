@@ -322,10 +322,13 @@ fn default_compact_log_bytes() -> u64 {
     4 * 1024 * 1024
 }
 
+// 注意：`command` 不再写死 CLI 本体（"pi"/"codebuddy"）。ACP 模式下 pi 必须经
+// pi-acp 适配器、codebuddy 必须带 --acp；这些预设由 `acp::session::resolve_acp_command`
+// 按 CLI 类型补齐。`command` 只留给用户写自定义适配器命令（如 ["node","…/pi-acp/dist/index.js"]）。
 fn default_pm_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
-        command: Some(CommandSpec::Single("pi".to_string())),
+        command: None,
         model: Some(DEFAULT_PM_MODEL.to_string()),
         extra_args: Vec::new(),
     }
@@ -334,7 +337,7 @@ fn default_pm_agent() -> AgentConfig {
 fn default_dev_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
-        command: Some(CommandSpec::Single("codebuddy".to_string())),
+        command: None,
         model: Some(DEFAULT_DEV_MODEL.to_string()),
         extra_args: Vec::new(),
     }
@@ -343,9 +346,25 @@ fn default_dev_agent() -> AgentConfig {
 fn default_test_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
-        command: Some(CommandSpec::Single("codebuddy".to_string())),
+        command: None,
         model: Some(DEFAULT_DEV_MODEL.to_string()),
         extra_args: Vec::new(),
+    }
+}
+
+/// 测试角色在设置库里只存 CLI/模型（没有自己的 `command`），但设置库里有 `test` 行时
+/// 不再整体继承开发；若测试与开发是同一个 CLI，就复用开发的 ACP 启动命令。
+///
+/// 否则 pi 的本地适配器路径只配在 `pm`/`dev` 上，测试会回落到 PATH 里的另一份
+/// `pi-acp`（例如旧的 npm 全局安装），三个角色跑的不是同一个适配器。
+fn inherit_dev_command_for_test(config: &mut Config) {
+    if config.test.command.is_some() {
+        return;
+    }
+    let dev_cli = config.dev.cli_kind(Role::Dev.default_cli());
+    let test_cli = config.test.cli_kind(Role::Test.default_cli());
+    if dev_cli == test_cli {
+        config.test.command = config.dev.command.clone();
     }
 }
 
@@ -408,6 +427,8 @@ impl LoadedConfig {
         // 测试角色没有在配置文件或设置库里单独配置时，完整跟随开发（含 ACP 启动命令）。
         if !test_explicit {
             config.test = config.dev.clone();
+        } else {
+            inherit_dev_command_for_test(&mut config);
         }
 
         Ok(Self {
@@ -511,6 +532,58 @@ mod tests {
         assert_eq!(loaded.config.test.cli, Some(CliKind::Pi));
         assert_eq!(loaded.config.test.command, loaded.config.dev.command);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_test_settings_reuse_dev_command_for_same_cli() {
+        let dev_command = CommandSpec::Many(vec![
+            "node".to_string(),
+            "d:/project/pi-acp/dist/index.js".to_string(),
+        ]);
+        let mut config = Config::default();
+        config.dev.cli = Some(CliKind::Pi);
+        config.dev.command = Some(dev_command.clone());
+        // 设置库只写 CLI/模型，没有 command；测试与开发同为 pi。
+        config.test.cli = Some(CliKind::Pi);
+        config.test.model = Some("shangtang-lite/sensenova-6.8-flash-lite".to_string());
+        inherit_dev_command_for_test(&mut config);
+        assert_eq!(config.test.command, Some(dev_command));
+        assert_eq!(
+            config.test.model.as_deref(),
+            Some("shangtang-lite/sensenova-6.8-flash-lite"),
+            "继承命令不应覆盖测试自己的模型"
+        );
+    }
+
+    #[test]
+    fn explicit_test_settings_do_not_reuse_dev_command_for_other_cli() {
+        let mut config = Config::default();
+        config.dev.cli = Some(CliKind::Pi);
+        config.dev.command = Some(CommandSpec::Many(vec![
+            "node".to_string(),
+            "d:/project/pi-acp/dist/index.js".to_string(),
+        ]));
+        config.test.cli = Some(CliKind::Codebuddy);
+        inherit_dev_command_for_test(&mut config);
+        assert_eq!(
+            config.test.command, None,
+            "测试改用 CodeBuddy 时不能继承 pi 的适配器命令"
+        );
+    }
+
+    #[test]
+    fn explicit_test_settings_keep_own_command() {
+        let mut config = Config::default();
+        config.dev.cli = Some(CliKind::Pi);
+        config.dev.command = Some(CommandSpec::Single("pi-acp".to_string()));
+        config.test.cli = Some(CliKind::Pi);
+        config.test.command = Some(CommandSpec::Many(vec![
+            "node".to_string(),
+            "D:/other/pi-acp/dist/index.js".to_string(),
+        ]));
+        let own = config.test.command.clone();
+        inherit_dev_command_for_test(&mut config);
+        assert_eq!(config.test.command, own, "测试显式配置的命令优先");
     }
 
     #[test]

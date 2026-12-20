@@ -115,6 +115,8 @@ data class TaskDto(
     val testCli: String = "pi",
     val pmModel: String = "",
     val devModel: String = "",
+    /** 测试角色的会话级模型（ACP 后与 PM/开发一样可单独设置；缺省为空 = 跟随开发/默认）。 */
+    val testModel: String = "",
     val agentsLocked: Boolean = false,
     val pmFullReplay: Boolean = false,
     val workspaceId: String = "",

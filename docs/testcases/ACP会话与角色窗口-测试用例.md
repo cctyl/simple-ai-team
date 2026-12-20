@@ -12,7 +12,7 @@
 
 ## 前置条件
 
-- `backend/config.json` 为实际使用的 ACP 命令：pi 配置 `["node","d:/project/pi-acp/dist/index.js"]`；codebuddy 用默认 `codebuddy --acp`。
+- `backend/config.json` 为实际使用的 ACP 命令：pi 使用本地构建 `["node","d:/project/pi-acp/dist/index.js"]`（该目录需有 `package.json`/`node_modules`；不使用 npm 全局 `pi-acp`）；`test` 未单独配 `command` 且与开发同 CLI 时继承开发的启动命令；pi 在无显式 `command` 时也优先本地 dist（存在时），否则回落 PATH `pi-acp`；codebuddy 用默认 `codebuddy --acp`。以 `doctor` 输出的「启动命令（ACP）」为准。
 - 测试模型按仓库规则：pi = `shangtang-lite/sensenova-6.8-flash-lite`，codebuddy = `deepseek-v4.1-flash`。
 - 测试项目在 `workspace/` 下；工作区已登记并新建会话。
 
@@ -23,7 +23,7 @@
 | T-A01 | doctor ACP 握手 | 服务启动前执行 `cargo run -- doctor` | 对当前配置的角色完成 ACP `initialize`，输出协议版本与 agent 名称，不调用模型；退出码 0（失败为 2） |
 | T-A02 | PM 会话建立与规则只下发一次 | 新建会话，发送一条文字消息并等回复 | `sessions/pm.jsonl` 中 `brief` 只出现一次且在首轮；`user` 条目 `text` 等于用户原话（无固定规则/HISTORY/RECENT 包裹）；`logs/prompts.jsonl` 的 user 轮 prompt 与原话一致 |
 | T-A03 | 同会话第二轮不再重发规则 | 同一会话继续发送第二条消息 | 不开新会话；`sessions/pm.jsonl` 不新增 `brief`；`acp-pm.jsonl` 中 `session/prompt` 的 `prompt` 仅为第二条消息 |
-| T-A04 | 三角色标签页与右栏跳转 | 打开会话，依次点击中栏 `PM / 开发 / 测试`，点击右栏「执行者」三行 | 三个标签页共用同一个 `ChatPanel` 会话窗口（页签、头部工具栏、时间轴、气泡、坐标条、输入区完全一致）；开发/测试窗口展示各自 transcript、上下文用量、config/mode 下拉、刷新/新会话与输入框；切换与会话记录不串台；右栏点击跳到对应标签 |
+| T-A04 | 三角色标签页与右栏跳转 | 打开会话，依次点击中栏 `PM / 开发 / 测试`，点击右栏「执行者」三行 | 三个标签页共用同一个 `ChatPanel` 会话窗口（页签、头部工具栏、时间轴、气泡、坐标条、输入区完全一致）；三个标签页都显示：角色过程按轮折叠块（默认收起）、对话气泡、不可折叠的框架事件；开发/测试窗口展示各自 transcript、上下文用量、config/mode 下拉、刷新/新会话与输入框；PM 的过程折叠来自 PM transcript、气泡来自 `chat.jsonl`；切换与会话记录不串台；右栏点击跳到对应标签 |
 | T-A05 | 原生命令面板与发送 | 在开发/PM 输入框键入 `/` | 出现该 agent 宣告的 `available_commands_update` 命令列表；选中后填入或发送；回答/回执出现在会话 transcript |
 | T-A06 | 会话级配置切换 | 在角色窗口切换模型下拉（如 pi 的 `shangtang-lite/sensenova-6.8-flash-lite`）或模式 | `session/set_config_option` 成功，AI 后续回复使用新配置；失败时界面提示错误且不静默成功 |
 | T-A07 | 停止与队列 | 角色正在执行时再发一条消息，再点停止 | 新消息排队（界面显示排队数）；停止发送 `session/cancel`，当前 turn 以 `cancelled` 结束；队列随后继续执行 |
@@ -31,8 +31,10 @@
 | T-A09 | 压缩后规则补发 | 对角色窗口执行原生命令 `/compact`（或点输入区压缩按钮 / 触发 agent 自动压缩） | 上下文压缩记录出现在 transcript；三个角色窗口的压缩按钮分别调用 `POST /tasks/{id}/compact` 的 `target=pm/dev/test`；非 systemPrompt 会话（如 pi-acp）在下一轮前补发一次角色规则；手动压缩接口不再启动无头进程 |
 | T-A10 | 旧会话兼容 | 打开升级前的旧任务并发送消息 | 旧无头会话 ID 无法恢复时自动新建 ACP 会话并下发角色规则；旧 `chat.jsonl` 仍可查看；状态机不报错 |
 | T-A11 | 框架阶段指令精简 | 触发 `/plan` 或 `/dev`，检查 `logs/prompts.jsonl` 与 `sessions/<role>.jsonl` | 阶段轮 prompt 只含本轮动态内容（目标/路径/轮次/硬约束等），不再重复 `CONTROL_RULE`、角色规则墙与历史 |
-| T-A12 | 工具调用与流式 | 让开发/PM 执行一个读文件或命令的动作 | 角色时间轴出现工具调用/思考轨迹行（与 PM 轨迹行同款：标题/状态/详情，点击打开详情弹窗）；文本/思考流式增量实时显示，turn 结束后聚合为完整消息气泡 |
-| T-A13 | 对话与轨迹合并展示 | PM 标签页观察一次带工具调用的聊天；在 PM/开发/测试标签间切换 | 三个标签页共用同一套对话与轨迹合并流，不再有独立的「轨迹」页签；工具动作、阶段与系统事件按时间交错出现在对话流中，点击轨迹行仍能打开详情弹窗；PM 上翻可加载更早轨迹，新消息/动作到达时停在底部则自动跟随；开发/测试窗口中的框架指令、角色规则、思考、工具调用也以同款轨迹行展示 |
+| T-A12 | 工具调用与流式 | 让开发/PM 执行一个读文件或命令的动作（可含多次 tool_call_update） | 该轮只出现**一个默认收起**的折叠块（块头显示「已完成，用时 X」；运行中为「执行中…」）；展开后可见「思考 · …」「执行命令/读取文件/调用工具 · …」等步骤；点击某条步骤再展开**内联详情**（完整思考正文 / 具体命令与输出）；同一工具调用按 `toolCallId` 合并为一条，不因多个 `tool_call_update` 重复铺行；文本/思考流式增量实时显示，turn 结束后聚合为完整消息气泡；最终回复在折叠块之外 |
+| T-A13 | 对话、折叠轮次与框架事件合并展示 | PM 标签页观察一次带工具调用的聊天；在 PM/开发/测试标签间切换 | 不再有独立的「轨迹」页签；**框架事件**（阶段标题、状态迁移、检查/验证/系统提示等，来自 `timeline.md`）不可折叠，按时间顺序直接交错显示在聊天流；**角色过程**（思考、工具调用、框架指令、角色规则、计划）收进对应轮次的折叠块，默认收起；用户/角色回复仍以气泡显示在折叠块之外；与 `chat.jsonl` event 行同文的框架事件只显示一次；PM 上翻可加载更早框架事件，新消息/动作到达时停在底部则自动跟随；开发/测试窗口同样合并框架事件，且其过程折叠来自各自 transcript |
+| T-A22 | 角色过程按轮折叠（三角色统一） | 在 PM / 开发 / 测试各自跑过至少一轮（含思考 + 多次工具调用）后分别打开对应标签 | 每轮一个折叠块，默认全部收起；块头显示「已完成，用时 X」（失败/取消时为「失败/已取消，用时 X」；未结束为「执行中…」）；展开后按顺序列出该轮步骤；每条有详情的步骤（思考、执行命令、框架指令、角色规则、计划）默认收起，点开在行内显示详情；切换会话/角色后所有折叠恢复默认收起 |
+| T-A23 | timeline 只存框架事件与旧数据兼容 | 查看 `<会话>/logs/timeline.md` 与 `GET /api/tasks/{id}/activity`；对旧 ACP 任务（timeline 里已有 `[pm]/[dev]/[test]` 动作行）执行同样检查与页面刷新 | 新跑的角色轮次不再向 `timeline.md` 写入思考/工具/计划/框架指令（只写 `sessions/<role>.jsonl`）；timeline 仅框架事件；`/activity` 与页面的框架事件计数只含框架事件（旧角色动作行与多行详情续行被忽略）；旧任务 `/activity` 不报错、角色过程仍可从 transcript 的折叠块看到；`chat.jsonl` 同文事件只显示一次 |
 | T-A14 | 聊天回复正常落盘 | 发送一条普通消息并等 PM 完成 | `sessions/pm.jsonl` 有完整 `agent` 文本与 `turn_end (end_turn)`；`chat.jsonl` 同时出现 `user` 与对应 `pm` 回复；界面显示回复，不出现「PM 没有回复这条消息」重试条 |
 | T-A15 | ACP 模型列表 | 设置面板分别对 `pi`、`codebuddy` 点「刷新模型列表」 | 后端通过 ACP `initialize` + `session/new` 返回模型（pi 来自 `configOptions.model`、codebuddy 来自 `models.availableModels`）；列表非空、不出现「未解析到任何模型」；选中模型后会话 `session/set_config_option` 或 `session/set_model` 成功 |
 | T-A16 | 三角色上下文用量 | 分别让 PM/开发/测试跑一轮后查看角色标签与各自会话窗口 | 标签与三个窗口共用头部工具栏均显示该角色 `上下文 used / size`（如 `20k / 256k`），随 `usage_update` 实时刷新；重启后端或刷新页面后用量仍可读（`sessions/<role>.usage.json`） |
@@ -42,20 +44,29 @@
 | T-A20 | 开发/测试窗口停止 | 开发或测试角色正在执行时，分别在角色窗口点输入区停止键/头部停止键，以及右栏执行者停止键 | 请求发送到对应角色的取消通道：开发整链的测试阶段也能被测试停止键终止（不误停其它阶段）；当前 ACP turn 以 `cancelled` 结束，`chat.jsonl` 出现「用户停止了开发/测试执行」，状态回到讨论态且不会继续下一阶段 |
 | T-A21 | 角色规则下发不抢答 | 新建任务或调用「新会话」后，在首次进入某角色窗口/首次发消息前观察该角色 session | 若 agent 不支持 `systemPrompt`，首条规则消息外层带「会话初始化，不是用户提问」，模型只回复确认；transcript 与界面只出现一次「角色规则」记录，不出现模型回复、思考或工具动作；该角色随后处理用户消息时只回答一次 |
 | T-E01 | 全链路端到端（聊天→开发→检查→交付） | 新建任务，发送一条可直接派开发的需求（明确无需文档与原型），等流程走到终态 | 全链路自动完成并到达 `delivered`：`sessions/pm.jsonl` 仅 1 条 `brief`，用户条目 `text` 等于原话；`sessions/dev.jsonl` 仅 1 条 `brief` 后接 `dev_implement` 轮；磁盘产出 `assign/ASSIGN.md`、`report/REPORT-1.md`、`report/REVIEW-1.md`（含 `CHECK: PASS`）、`report/DELIVERY.md` 与工作目录内实现文件；`chat.jsonl` 含交付汇报且无「PM 没有回复」；`logs/prompts.jsonl` 的 `template` 记录为 `pm_review` / `dev_implement` 等模板名且 `vars` 非空；`logs/` 不出现旧无头模式的 `<阶段>.jsonl` / `.prompt.md`；`state.json` 中 PM/开发会话 ID 为 ACP agent 返回的 `sessionId`，打回 0 次 |
-| T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置时完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`，不再重发 `brief` |
+| T-A24 | 同轮多个 PM 长任务不互相覆盖 | PM 在同一轮先调 `/control/plan` 再调 `/control/prototype`（或反序） | 第二个不同类型的长任务返回 409「上一项任务…已受理…请先结束本轮」，先受理的意图保留并在本轮聊天结束后执行；同类型重复登记仍以最后一次为准；提示词明确「同一轮只登记一个 PM 长任务、调用后立即结束本轮、不要 sleep/轮询」。验证：单测 `conflicting_pm_long_intents_are_kept_instead_of_overwritten`、`control_rule_serializes_pm_long_tasks` + E2E 现场（PM 只提交单一 `/plan` 并立即结束本轮；文档阶段随后执行） |
+| T-A25 | ACCEPTANCE 的 AC 条目兼容列表/表格/标题写法 | `ACCEPTANCE.md` 用 `- AC-n：`、表格行（`\| AC-n \| … \|`）、`## AC-n：` 或 `### AC-n：` 写验收项，执行文档校验 | 三种写法均能统计为 AC 条目（去重、按编号）；`validate_docs` 的 `ac_count > 0` 成立；TESTS 的 AC 引用断言可基于解析结果；同一文档混合写法不重复计数。验证：单测 `counts_unique_ac_numbers`、`parses_acceptance_items` 的标题断言 + E2E 文档阶段「三份文档齐备，AC 共 12 条」 |
+| T-A26 | 思考先于工具/计划落盘 | 跑一轮含思考 + 工具调用（`tool_call`/`tool_call_update`）的 dev/test 轮，查看 `sessions/<role>.jsonl` 顺序与折叠块展开顺序 | 思考在对应工具调用之前写入 transcript（工具到达前先 flush）；turn_end 不重复写；折叠块展开后「思考」位于其后的工具/计划之前；纯思考无工具时仍在最终 agent 之前。验证：单测 `flush_turn_buffers_writes_thought_before_agent`、`flush_pending_thought_writes_once_before_tools` + E2E dev 轮 transcript 实跑 |
+| T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置、或仅在设置库配了 CLI/模型时，完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`（本地 pi-acp 声明 resume 时走 `session/resume`），不再重发 `brief` |
 
 ## 结果记录表
 
 | 日期 | 环境 | 模型 | 结果 | 备注 |
 |---|---|---|---|---|
 | 2026-12-17 | Windows 本地临时实例；三角色均用 `pi`（`pi-acp` + node） | pi=`shangtang-lite/sensenova-6.8-flash-lite`（三角色同模型；`codebuddy` 因沙箱读不到本机登录态未参与本次实测） | T-E01、T-E02 通过；T-A 系列界面项待执行 | 实测发现并修复两处未切换 ACP 的残留：`test` 角色未单独配置时未继承开发的 ACP 启动命令而退回 PATH 的 `pi-acp`；自定义命令（如 `["node","…/pi-acp/dist/index.js"]`）被误判为属于其他 CLI 而丢弃 |
+| 2026-12-18 12:10–13:40 | 本地构建 `D:\project\pi-acp\dist`（`0.0.0-local`）；npm `pi-acp@0.0.36` 已卸载、PATH 无 `pi-acp`；会话 A/B/C | pi=`shangtang-lite/sensenova-6.8-flash-lite`；切 CodeBuddy 时 `deepseek-v4.1-flash` | T-E02 重测通过（会话 C `POST /control/retest`：test 继承开发本地命令并产出 `TEST-2.md` 4/4 PASS、`delivered`）；T-A01 doctor 通过；T-A02 新会话（会话 A `LOCAL-OK`）、T-A09 压缩（会话 C 109,575 tokens）、重启恢复（会话 B `session/resume` + `LOCAL-RESUME`）通过 | 修复 F16：设置库已有 `test` 行时 `config.test` 不再整体继承 dev，需按同 CLI 继承 dev 的 `command`（否则卸载 npm 后 test 回退 PATH `pi-acp` 失败）；本地构建 `resume=true`，重启恢复由 `session/load` 变为 `session/resume`（两者框架都支持） |
+| 2026-12-19 08:20–08:45 | 本地构建 `D:\project\pi-acp\dist`；后端新二进制；浏览器访问 8787；EKA2L1 任务 `task-27-20261218-112656`（旧 timeline 含多行 PM 思考） | 会话原有模型（sensenova-lite）；**本次实时模型调用受 pi provider 401（`unknown pool key`）阻塞，未产生新成功模型轮次** | T-A04/T-A12/T-A13/T-A22 通过（页面实测）：PM/开发折叠块默认收起、展开后 55/186 条步骤、思考与工具详情内联展开、最终回复在折叠块外；T-A23 通过：`/activity` 25 条且全为框架事件（`agent` 全空）、旧 `[pm]/[dev]` 动作行被忽略、`第 1 步已完成` 只显示一次、旧任务不再 panic；T-A01 doctor 通过 | 修复 F17（timeline 解析多行中文列表 panic 导致清单追问任务崩溃、`chatRunning` 残留、任务卡在 1/3）；角色过程改由 transcript 按轮折叠；旧 timeline 角色动作行读取时过滤；见 `docs/ACP迁移测试报告.md` 6.4 |
+| 2026-12-19 09:14–16:40 | 本地构建 `D:\project\pi-acp\dist`；后端新二进制（F18–F20）；全新宠物领养平台 `task-39-20261219-091728`（工作区 `pet-adoption-20261219`） | 三角色均 `pi` + `shangtang-lite/sensenova-6.8-flash-lite`（密钥已恢复；无 401/panic） | T-A22/T-A23 通过：三角色折叠默认收起、两级内联展开、工具按 toolCallId 合并、timeline 104 条框架事件 + 16 阶段标题、`/activity` 120 条全框架、无角色动作行；T-A24 通过：F18 单测覆盖同轮冲突 + E2E 现场 PM 只提交单一 `/plan`、立即结束本轮、文档阶段随后执行；T-A25 通过：AC 标题/列表/表格解析单测 + 文档阶段 AC=12；T-A26 通过：dev/test transcript 思考在对应工具前（实跑）；T-A01/T-E01/T-E02 通过（4/4 步、独立测试 34/34、交付） | 修复 F18（同轮 `/plan` 被 `/prototype` 覆盖 + 轮询自锁）、F19（`## AC-n` 标题不被解析）、F20（思考排在工具后）；另见 6 项产品/流程缺陷 D-01～D-06；详见 `docs/宠物领养平台-全流程验收测试报告.md` |
 
 ## 判定标准
 
-- T-A01~T-A21 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
+- T-A01~T-A26 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
 - 重点回归：T-A02/T-A03（不允许每轮重复注入固定提示词）、T-A05/T-A08（原生命令与新会话）、T-A10（旧任务不崩）。
 
 ## 已知边界
 
 - 沙箱/受限环境中 `codebuddy --acp` 可能因读不到本机登录态返回 `Authentication required`，以真实登录环境的结果为准。
-- pi 依赖第三方 ACP 适配器；适配器能力（是否支持 `systemPrompt`、是否上报 compaction 事件）随版本变化，按 initialize 实际能力降级即可。
+- pi 依赖 ACP 适配器（本机为本地构建 `D:\project\pi-acp\dist`，`pi-acp@0.0.0-local`）；适配器能力（`loadSession`/`resume`/`systemPrompt`/是否上报 compaction、是否宣告 `/compact`）随版本变化，按 initialize 实际能力降级即可。本地构建声明 `load=true resume=true` 但不发 `compaction_update`（压缩以文本通知），框架按文本识别；npm `0.0.36` 无 `resume`，走 `session/load`。
+- 角色过程（思考/工具/框架指令/计划）的唯一数据源是 `sessions/<role>.jsonl`；`logs/timeline.md` 只给框架事件。旧会话 timeline 里遗留的角色动作行（`[pm]/[dev]/[test]`）和多行详情续行会被 `/activity`、`event_count`、`recent_timeline` 过滤，不再显示也不再参与序号；旧对话仍能通过 transcript 的折叠块查看角色过程。
+- 运行中的流式思考/文本仍按既有 `session-events` 增量显示；一轮结束（`turn_end`）后进入该轮的折叠块。折叠状态是 UI 本地状态，切会话/角色恢复默认收起。
+- 本次（2026-12-19）实时模型调用受本机 pi provider 401（`unknown pool key`）阻塞；已用历史 transcript + 旧 timeline 完成 UI/接口回归，新轮次不再写角色动作到 timeline 由代码与单测覆盖。

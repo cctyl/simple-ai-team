@@ -63,6 +63,9 @@ const roleSessions = ref<Record<RoleKey, RoleSessionSnapshot | null>>({
   test: null,
 })
 const roleLoading = ref<Record<RoleKey, boolean>>({ pm: false, dev: false, test: false })
+/** 每个角色已收到的 SSE 事件计数：用于识别「拉快照期间又来了更新的事件」。 */
+const roleEventSeq: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
+const roleLoadRetry: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
 const roleLive = ref<Record<RoleKey, { text: string; thought: string }>>({
   pm: { text: '', thought: '' },
   dev: { text: '', thought: '' },
@@ -88,10 +91,21 @@ function roleUsageText(role: RoleKey): string {
 
 async function loadRoleSession(role: RoleKey, id = currentId.value ?? '') {
   if (!id || currentId.value !== id) return
+  const epoch = roleEventSeq[role]
   roleLoading.value = { ...roleLoading.value, [role]: true }
   try {
     const snapshot = await api.getRoleSession(id, role)
     if (currentId.value !== id) return
+    // 拉取期间该角色又来了 SSE 事件（status/entry/…）：这份快照可能比事件旧，
+    // 直接覆盖会把界面回退成「执行中」等旧状态；丢弃并短延迟重拉，直到与事件流一致。
+    if (roleEventSeq[role] !== epoch && roleLoadRetry[role] < 3) {
+      roleLoadRetry[role] += 1
+      window.setTimeout(() => {
+        if (currentId.value === id) void loadRoleSession(role, id)
+      }, 60)
+      return
+    }
+    roleLoadRetry[role] = 0
     roleSessions.value = { ...roleSessions.value, [role]: snapshot }
   } catch {
     /* 会话尚未建立时保持空态，等后续事件触发重试 */
@@ -139,6 +153,7 @@ function openSessionStream(id: string) {
     if (!event || event.taskId !== id) return
     if (!ROLE_ORDER.includes(event.role)) return
     const role = event.role
+    roleEventSeq[role] += 1
     const payload = event.payload ?? {}
     if (event.kind === 'delta') {
       const text = typeof payload.text === 'string' ? payload.text : ''
@@ -228,8 +243,9 @@ async function sendRoleMessage(role: RoleKey, text: string) {
   const id = currentId.value
   try {
     await api.sendRolePrompt(id, role, text)
-    // 事件流会在真正入队执行时补上用户消息；这里先拉一次快照把 queued 显示出来。
-    void loadRoleSession(role, id)
+    // 不在这里立刻拉快照：这一轮的入口/状态由 /session-events 实时推进。
+    // 之前这里拉的那个 GET 可能在 turn 结束（status=idle）之后才返回「running」的旧快照，
+    // 把界面卡在「执行中」直到手动刷新（极短回合如 /compact 报错时必现）。
   } catch (error) {
     notifyError(error)
   }

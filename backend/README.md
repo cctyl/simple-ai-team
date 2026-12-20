@@ -28,11 +28,11 @@ PM 判断自己做还是交给开发，框架通过 ACP（Agent Client Protocol�
 |---|---|
 | Rust | 1.85+（edition 2024） |
 | Node.js | 18.20+（pi / codebuddy 靠它跑，opencode 有独立二进制） |
-| `pi` | PM CLI；通过 ACP 适配器（如 `pi-acp`）接入 |
+| `pi` | PM CLI；通过本地 ACP 适配器 `D:\project\pi-acp\dist` 接入（`config.json` 的 `command` 指定；该目录需有 `package.json`/`package-lock.json` 与 `node_modules`；**不使用 npm 全局 `pi-acp`**） |
 | `codebuddy` | 开发 CLI，原生 `codebuddy --acp` |
 | `opencode` | 可选的第三家 CLI，原生 `opencode acp` |
 
-三个 CLI 装哪个用哪个：`cargo run -- doctor` 只检查当前配置里实际用到的那些（对 ACP 启动命令做 `initialize` 握手）。
+三个 CLI 装哪个用哪个：`cargo run -- doctor` 只检查当前配置里实际用到的那些（对 ACP 启动命令做 `initialize` 握手）。pi 的本地 `dist/index.js` 是未打包 ESM，缺 `node_modules` 时 ACP 握手会失败（stderr 可见 `ERR_MODULE_NOT_FOUND: Cannot find package '@agentclientprotocol/sdk'`）；`config.json` 未显式给 pi 写 `command` 时，后端也优先本地 `D:/project/pi-acp/dist/index.js`（存在时），否则才回落 PATH 的 `pi-acp`。
 
 ## 3. 启动
 
@@ -194,6 +194,16 @@ ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管
 
 `role` 为 `pm` / `dev` / `test`。PM 的日常聊天仍走 `POST /api/tasks/{id}/chat`（原样入队 PM 会话，回复落 `chat.jsonl` 并广播 `chat` 事件）。
 
+**数据边界（角色过程 vs 框架事件）**：角色的思考、工具调用、计划、框架指令只写入
+`sessions/<role>.jsonl`（ACP transcript），不再写入 `logs/timeline.md`；`timeline.md` 只记
+框架事件（阶段、状态迁移、检查/交付、启动/切换 agent、压缩回执、系统提示等）。
+`GET /api/tasks/{id}/activity` 与 SSE 的 `seq` 只对应框架事件；旧时间线里遗留的角色动作行
+（`[pm]` / `[dev]` / `[test]`）与多行详情续行在读取时被过滤，不再参与分页计数。
+前端三个角色页签统一：对话气泡按来源（PM 用 `chat.jsonl`，开发/测试用 transcript），
+角色过程按「轮」折叠成默认收起的块（块头显示「已完成，用时 X」），展开后每条思考/调用
+还可再展开详情；框架事件不可折叠、直接按时间顺序穿插。旧时间线中的角色动作行已由
+`/activity` 忽略，角色过程改由对应 transcript 提供。
+
 ### 只重跑测试（检查已 PASS）
 
 `POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS、
@@ -224,7 +234,7 @@ FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**�
 
 **提示词留档**：框架每次给 PM / 开发注入提示词，都在 `logs/prompts.jsonl` 追加一条
 （序号、时刻、角色、CLI、阶段、模板名、注入变量、渲染后全文）；单次存档仍在
-`logs/<阶段>.prompt.md`。网页「对话 / 轨迹」旁的「提示词」页签读整张表
+`logs/<阶段>.prompt.md`。网页聊天区的「提示词」页签读整张表
 （`GET /api/tasks/{id}/prompts`），可按角色、CLI、模板名与内容筛选，用于排查
 「agent 到底收到了什么」。记录从本版本起才有，旧会话该文件不存在属正常。
 
@@ -292,7 +302,8 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；
 `available_commands_update` 驱动前端的 `/` 命令面板；`session/request_permission` 自动批准并记入 transcript。
 `codebuddy`/`opencode` 的 `command` 显式配置时原样使用（需要自行带上 `--acp`/`acp` 等参数），
-缺省时由后端按 CLI 预设补齐。
+缺省时由后端按 CLI 预设补齐。测试角色没单独配 `command` 且与开发同 CLI 时继承开发的启动命令
+（设置库里的 `test` 行只存 CLI/模型，不存命令；否则 pi 的本地适配器路径只配在 pm/dev 上，测试会回落到 PATH 的 `pi-acp`）。
 
 模型列表（`GET /api/models`）同样通过 ACP 探测：`initialize` + `session/new` 后读取
 `configOptions` 中 `category=model` 的选项（pi-acp、opencode）或 `models.availableModels`

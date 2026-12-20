@@ -880,7 +880,12 @@ impl TaskWorkspace {
         Ok(token)
     }
 
-    /// 读取最近的动作时间线，给“开发中在线问答”提供当前进度。
+    /// 读取最近的框架事件时间线（阶段标题、调度器信息/警告/错误），给“开发中在线问答”
+    /// 提供当前进度。
+    ///
+    /// 角色动作（旧时间线里的 `[pm]`/`[dev]`/`[test]` 行）与多行详情续行一律跳过：
+    /// 角色过程只以 ACP transcript 为准，且续行里可能含有以 `- ` 开头的中文/英文
+    /// 列表项，不能原样塞进给 PM 的 recent 上下文。
     pub fn recent_timeline(&self, max_lines: usize) -> String {
         let path = self.logs_dir().join("timeline.md");
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -888,7 +893,10 @@ impl TaskWorkspace {
         };
         let lines: Vec<&str> = text
             .lines()
-            .filter(|line| !line.trim().is_empty())
+            .filter(|line| {
+                crate::timeline::parse_line(line, &self.task_id)
+                    .is_some_and(|event| event.is_framework_event())
+            })
             .collect();
         if lines.is_empty() {
             return "暂无进度记录。".to_string();
@@ -2346,7 +2354,7 @@ fn collect_files(
     }
 }
 
-/// 统计 ACCEPTANCE.md 里的 AC 编号条目（如 `- AC-3：...`）。
+/// 统计 ACCEPTANCE.md 里的 AC 编号条目（如 `- AC-3：...`，也接受 `## AC-3：...` 标题）。
 pub fn count_ac_items(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
@@ -2354,7 +2362,7 @@ pub fn count_ac_items(path: &Path) -> usize {
     let mut count = 0;
     let mut seen = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim_start_matches(['-', '*', '|', ' ', '\t']);
+        let trimmed = line.trim_start_matches(['-', '*', '|', '#', ' ', '\t']);
         if !trimmed.to_ascii_uppercase().starts_with("AC-") {
             continue;
         }
@@ -2379,7 +2387,7 @@ pub fn file_is_non_empty(path: &Path, min_bytes: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// 从验收标准里提取 `AC-<数字>` 条目，支持列表和表格两种写法。
+/// 从验收标准里提取 `AC-<数字>` 条目，支持列表、表格和 Markdown 标题三种写法。
 fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -2388,7 +2396,7 @@ fn parse_acceptance_items(path: &Path) -> Vec<AcceptanceItem> {
     for line in text.lines() {
         let trimmed = line
             .trim()
-            .trim_start_matches(['-', '*', '|', ' ', '\t'])
+            .trim_start_matches(['-', '*', '|', '#', ' ', '\t'])
             .trim();
         let upper = trimmed.to_ascii_uppercase();
         let Some(rest) = upper.strip_prefix("AC-") else {
@@ -2427,10 +2435,10 @@ mod tests {
         let file = dir.join("ACCEPTANCE.md");
         std::fs::write(
             &file,
-            "- AC-1：xxx\n- AC-2：yyy\n* AC-2：重复\n| AC-3 | zzz |\n无编号 AC 行\n",
+            "- AC-1：xxx\n- AC-2：yyy\n* AC-2：重复\n| AC-3 | zzz |\n## AC-4：标题写法\n### AC-5：三级标题\n## AC-4：重复标题\n无编号 AC 行\n",
         )
         .unwrap();
-        assert_eq!(count_ac_items(&file), 3);
+        assert_eq!(count_ac_items(&file), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3152,7 +3160,7 @@ mod tests {
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(
             root.join("docs/ACCEPTANCE.md"),
-            "- AC-1：输入为空时不能添加\n| AC-2 | 刷新后数据仍在 |\n* AC-2：重复\n",
+            "- AC-1：输入为空时不能添加\n| AC-2 | 刷新后数据仍在 |\n* AC-2：重复\n## AC-3：标题写法也要能解析\n",
         )
         .unwrap();
         let ws = TaskWorkspace {
@@ -3162,11 +3170,13 @@ mod tests {
             workspace_id: None,
         };
         let items = ws.acceptance_items();
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 3);
         assert_eq!(items[0].id, "AC-1");
         assert_eq!(items[0].text, "输入为空时不能添加");
         assert_eq!(items[1].id, "AC-2");
         assert_eq!(items[1].text, "刷新后数据仍在");
+        assert_eq!(items[2].id, "AC-3");
+        assert_eq!(items[2].text, "标题写法也要能解析");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3571,6 +3581,47 @@ mod tests {
         assert!(report.ok, "{:?}", report.problems);
         assert_eq!(report.tc_count, 2);
         assert_eq!(ws.parse_test_cases()[1].id, "TC-2");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归：`recent_timeline` 只返回框架事件的原始行；旧时间线里的角色动作行与
+    /// 多行详情续行（含以 `- ` 开头的中文/英文列表项）不能混进给 PM 的上下文。
+    #[test]
+    fn recent_timeline_keeps_only_framework_event_lines() {
+        let base = std::env::temp_dir().join(format!("ai-team-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = TaskWorkspace::create(&base, Some("test")).unwrap();
+        std::fs::write(
+            ws.timeline_path(),
+            "\
+# 任务时间线
+
+- 2026-12-18 12:00:00 [调度器] 会话已创建
+- 2026-12-18 12:00:01 [pm] 思考过程 ⟪Let me think.
+- 中文列表项：很长很长的一条续行，旧解析器会在这里 panic
+- English bullet continuation line
+Let me write it.⟫
+- 2026-12-18 12:00:02 [dev] 调用工具：读取 README.md
+
+## 阶段 2/3：开发实现
+
+- 2026-12-18 12:00:03 [调度器] 开发会话 ID 已记录：dev-1
+",
+        )
+        .unwrap();
+        let recent = ws.recent_timeline(2);
+        assert_eq!(
+            recent,
+            "## 阶段 2/3：开发实现\n- 2026-12-18 12:00:03 [调度器] 开发会话 ID 已记录：dev-1"
+        );
+        assert!(!recent.contains("思考过程"));
+        assert!(!recent.contains("中文列表项"));
+        assert!(!recent.contains("[pm]"));
+        assert!(!recent.contains("[dev]"));
+
+        // 缺失 timeline 时保持原有兜底文案。
+        let empty = TaskWorkspace::create(&base, Some("empty")).unwrap();
+        assert_eq!(empty.recent_timeline(5), "暂无进度记录。");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

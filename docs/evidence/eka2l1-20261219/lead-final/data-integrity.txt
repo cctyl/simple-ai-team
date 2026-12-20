@@ -1,0 +1,27 @@
+﻿== host date ==
+Sun Dec 20 05:33:22 CST 2026
+== ROM sha256 ==
+1b2e64be0caa2b5643b07d93f6d286faa8f372a3acf08da9db09eff8fa5fd307  /sdcard/EKA2L1/data/roms/rm-486/SYM.ROM
+== devices.yml ==
+RM-486:
+  platver: epoc93fp2
+  manufacturer: Nokia
+  firmcode: RM-486
+  model: N00
+  machine-uid: 536956370
+  isolated-drives: false
+== data dirs ==
+cache
+devices.yml
+drives
+j2me
+roms
+== package ==
+versionCode=12 minSdk=21 targetSdk=34
+versionName=0.1.0
+firstInstallTime=2026-11-14 19:27:21
+lastUpdateTime=2026-12-20 04:16:33
+== local final APK sha256 ==
+4251581322c3780a2d2d4602aa5c3bfae540cf8d3b3e6b62d6dd2d5152c423e6
+== baseline ROM sha256 ==
+1b2e64be0caa2b5643b07d93f6d286faa8f372a3acf08da9db09eff8fa5fd307

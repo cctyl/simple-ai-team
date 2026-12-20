@@ -1,0 +1,130 @@
+﻿=== device baseline @ 2026-12-19 21:0x ===
+ONEPLUS A3003
+9
+PQ3A.190505.002
+--- package ---
+--- display ---
+Physical size: 1080x1920
+Physical density: 420
+--- config ---
+bkg-path: ""
+font: ""
+log-read: false
+log-write: false
+log-ipc: false
+log-svc: false
+log-passed: false
+log-exports: false
+cpu: dynarmic
+device: 0
+language: 31
+emulator-language: -1
+enable-gdb-stub: false
+data-storage: data
+gdb-port: 24689
+internet-bluetooth-port: 35689
+enable-srv-rights: true
+enable-srv-sa: true
+enable-srv-drm: true
+fbs-enable-compression-queue: false
+enable-btrace: false
+stop-warn-touchscreen-disabled: false
+dump-imb-range-code: false
+hide-mouse-in-screen-space: false
+enable-nearest-neighbor-filter: true
+integer-scaling: true
+cpu-load-save: true
+mime-detection: true
+rtos-level: ""
+ui-new-style: true
+svg-icon-cache-reset: true
+imei: 540806859904945
+mmc-id: 00000000-00000000-00000000-00000000
+audio-master-volume: 100
+current-keybind-profile: default
+screen-buffer-sync: preferred
+report-mmfdev-underflow: false
+disable-display-content-scale: false
+device-display-name: EKA2L1
+midi-backend: tsf
+hsb-bank-path: resources/defaultbank.hsb
+sf2-bank-path: resources/defaultbank.sf2
+bt-central-server-url: btnetplay.12z1.com
+hosts:
+  {}
+background-image: ""
+background-image-opacity: 255
+background-image-keep-aspect: false
+screen-scale-ratio: 100
+enable-hw-gles1: true
+log-filter: "*:trace"
+hide-system-apps: true
+btnet-port-offset: 15000
+btnet-password: ""
+btnet-discovery-mode: 0
+enable-upnp: true
+extensive-logging: false
+ios-use-jit: false
+ios-performance-mode: balanced
+boot-startup-sequence: true
+boot-startup-entry: phone
+boot-fast-handoff: false
+internet-bluetooth-friends:
+  []
+--- android.yml / version ---
+grid-applist: true
+10a68b840
+--- devices ---
+RM-486:
+  platver: epoc93fp2
+  manufacturer: Nokia
+  firmcode: RM-486
+  model: N00
+  machine-uid: 536956370
+  isolated-drives: false
+--- data dirs ---
+total 28
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-16 07:36 .
+drwxrwx--x 8 root sdcard_rw 4096 2026-12-19 20:35 ..
+drwxrwx--x 3 root sdcard_rw 4096 2026-12-03 12:33 cache
+-rw-rw---- 1 root sdcard_rw  132 2026-12-19 20:35 devices.yml
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-03 12:33 drives
+drwxrwx--x 2 root sdcard_rw 4096 2026-12-03 12:33 j2me
+drwxrwx--x 3 root sdcard_rw 4096 2026-12-03 12:33 roms
+total 24
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-03 12:33 .
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-16 07:36 ..
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-03 12:33 c
+drwxrwx--x 6 root sdcard_rw 4096 2026-12-03 12:33 d
+drwxrwx--x 5 root sdcard_rw 4096 2026-12-11 16:15 e
+drwxrwx--x 3 root sdcard_rw 4096 2026-12-03 12:33 z
+total 164
+drwxrwx--x 41 root sdcard_rw 4096 2026-12-17 06:28 .
+drwxrwx--x  6 root sdcard_rw 4096 2026-12-03 12:33 ..
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-16 11:12 100012A5
+drwxrwx--x  3 root sdcard_rw 4096 2026-12-03 12:34 10003a3f
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:33 10003a5b
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-08 07:25 10003a73
+drwxrwx--x  3 root sdcard_rw 4096 2026-12-03 12:34 1000484b
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:36 100058F4
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-04 19:31 10005903
+drwxrwx--x  3 root sdcard_rw 4096 2026-12-03 12:34 10008D38
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-04 08:35 101F401D
+drwxrwx--x  3 root sdcard_rw 4096 2026-12-19 20:35 101F4CD2
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-08 20:53 101F85A0
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:34 101FFC31
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:34 101f51f2
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:33 101f6efa
+drwxrwx--x  3 root sdcard_rw 4096 2026-12-03 12:33 10202be9
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:34 1020383E
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 21:50 10206961
+drwxrwx--x  4 root sdcard_rw 4096 2026-12-03 12:34 10207254
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-16 11:12 102072C4
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-11 16:16 10281C96
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-05 09:20 10281CB5
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 23:53 10281E17
+drwxrwx--x  6 root sdcard_rw 4096 2026-12-03 12:35 10282475
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:34 10282F06
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-17 06:28 200002C0
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 12:34 200009F3
+drwxrwx--x  2 root sdcard_rw 4096 2026-12-03 23:53 200009F5

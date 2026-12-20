@@ -1691,7 +1691,7 @@ impl Runner {
         if let Some(err) = &result.error {
             // 输出被截断（length）说明会话的上下文/输出预算已经耗尽，续用只会再来一次：
             // 直接弃用该会话，下次派单从全新上下文开始。
-            let hint = if err.to_ascii_lowercase().contains("length") {
+            let hint = if is_output_truncated(err) {
                 self.state.start_new_dev_session();
                 "；已弃用当前开发会话，下次派单从新会话开始"
             } else {
@@ -2725,7 +2725,7 @@ impl Runner {
             return Ok(false);
         }
         if let Some(err) = &fix_result.error {
-            let hint = if err.to_ascii_lowercase().contains("length") {
+            let hint = if is_output_truncated(err) {
                 self.state.start_new_dev_session();
                 "；已弃用当前开发会话，下次派单从新会话开始"
             } else {
@@ -3075,6 +3075,16 @@ fn stage_event_text(from: StageStatus, to: StageStatus, reason: &str) -> Option<
 ///
 /// 用 `>=`：打满 `max` 次就停，不再发起第 `max + 1` 次派单。用户要的是
 /// 「第 3 次打回之后、准备第 4 次之前停」。
+/// 本轮是否因输出/上下文被截断：旧无头 pi 报 `length`，ACP 把同一情况映射成
+/// `stopReason: max_tokens` / `max_turn_requests`。命中时弃用开发会话，下次从新会话开始。
+fn is_output_truncated(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("length")
+        || lower.contains("max_tokens")
+        || lower.contains("max_turn_requests")
+        || lower.contains("max output")
+}
+
 fn reject_limit_reached(goal_active: bool, reject_count: u32, max: u32) -> bool {
     !goal_active && reject_count >= max
 }
@@ -3414,6 +3424,17 @@ mod tests {
         assert!(!rule.contains("可以说「已交给开发」"));
     }
 
+    /// 长任务时序：一轮只能挂一个 PM 长任务，调用后立即结束本轮（不能轮询自锁）；
+    /// 文档/原型完成不会自动续跑，避免 PM 又承诺「会自动跑」结果把任务停在讨论态。
+    #[test]
+    fn control_rule_serializes_pm_long_tasks() {
+        let rule = control_rule("http://127.0.0.1:8787", "t", "D", "T");
+        assert!(rule.contains("同一轮只登记一个 PM 长任务"));
+        assert!(rule.contains("不要 `sleep`、不要轮询"));
+        assert!(rule.contains("不会自动唤醒你"));
+        assert!(rule.contains("不会自动续跑"));
+    }
+
     /// 文档附件：三份、相对会话目录、指向 `docs_relative()` 选中的目录。
     ///
     /// 这条锁的是「文档写完必须给出可点按钮」这个契约——`announce_docs`
@@ -3535,5 +3556,17 @@ mod tests {
         assert!(with_files.text.contains("已写入 docs/"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_truncated_turns_from_headless_and_acp_reasons() {
+        // 旧无头 pi 报 length；ACP 把同一情况映射成 stopReason: max_tokens / max_turn_requests。
+        assert!(is_output_truncated(
+            "agent 以非正常原因结束本轮（stopReason: max_tokens）"
+        ));
+        assert!(is_output_truncated("stopReason: max_turn_requests"));
+        assert!(is_output_truncated("output length exceeded"));
+        assert!(!is_output_truncated("ACP agent 连接已关闭"));
+        assert!(!is_output_truncated("工具执行失败"));
     }
 }

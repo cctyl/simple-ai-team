@@ -346,7 +346,7 @@ fun AgentSheet(vm: AppViewModel, task: TaskDto, onDismiss: () -> Unit) {
                     name = "测试 · 独立验收",
                     subtitle = "默认跟随开发，可单独配置",
                     cli = task.testCli,
-                    model = "",
+                    model = task.testModel,
                     locked = task.agentsLocked,
                     expanded = expanded == "test",
                     busy = vm.actionBusy == "agent",
@@ -802,7 +802,14 @@ fun StopDialog(
         if (task.chatRunning) add("pm" to "停止 PM 回复")
         val job = task.job
         if (job != null) {
-            val target = if (job.agent == "dev" || job.agent == "test") "dev" else "pm"
+            // 停止目标按任务句柄的登记名分派：PM 阶段 → pm；开发整链（含链内测试阶段，
+            // 登记名仍是 dev）→ dev；独立测试/重测（登记名 test）→ test。都归到 dev
+            // 会让独立测试任务收到 409（后端 stop_labels 里 test 才是独立测试句柄）。
+            val target = when (job.agent) {
+                "dev" -> "dev"
+                "test" -> "test"
+                else -> "pm"
+            }
             add(target to "停止「${job.label}」")
         }
         if (isEmpty()) add("pm" to "停止 PM")

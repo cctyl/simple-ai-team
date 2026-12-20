@@ -3,7 +3,7 @@
 //! 会话 actor 负责：
 //! - 懒启动 agent 进程 + initialize + resume/load/new
 //! - 会话级 FIFO prompt 队列（同一 ACP session 一次只有一个 turn）
-//! - session/update 映射到 transcript 文件 + SSE 广播 + timeline 动作
+//! - session/update 映射到 transcript 文件 + SSE 广播（角色思考/工具/计划只进 transcript；timeline 只记录框架事件）
 //! - 角色规则（brief）只在新建会话时下发一次（systemPrompt 或首条内部消息），
 //!   压缩后/换会话/换 agent 时再补发一次。
 
@@ -149,7 +149,6 @@ impl Live {
 struct TurnCtx {
     stage: String,
     source: String,
-    reporter: Arc<Reporter>,
     final_text: String,
     thought_text: String,
     current_agent_id: Option<String>,
@@ -542,11 +541,9 @@ async fn run_worker(
                         l.needs_brief_refresh = false;
                         let brief = l.last_brief.clone();
                         if !brief.trim().is_empty() {
-                            let reporter = live_reporter(l);
                             let mut cancel_source: Option<String> = None;
                             if let Err(err) = refresh_brief_turn(
                                 l,
-                                &reporter,
                                 &shared,
                                 &events,
                                 &task_id,
@@ -610,12 +607,6 @@ async fn run_worker(
     }
 }
 
-fn live_reporter(live: &Live) -> Arc<Reporter> {
-    // reporter 只用于 transcript/时间线动作；在 refresh 场景用 console-only 兜底。
-    let _ = live;
-    Reporter::console_only()
-}
-
 async fn process_turn(
     live: &mut Option<Live>,
     job: PromptJob,
@@ -655,7 +646,6 @@ async fn process_turn(
     let mut cancel_source: Option<String> = None;
     let response = run_prompt_turn(
         live,
-        &job.reporter,
         shared,
         events,
         task_id,
@@ -826,16 +816,7 @@ async fn ensure_live(
     let live_ref = live.as_mut().unwrap();
     apply_model_if_needed(live_ref, job, shared, events, task_id, role).await;
     if !live_ref.brief_delivered && !job.brief.trim().is_empty() {
-        deliver_brief_via_prompt(
-            live_ref,
-            &job.brief,
-            &job.reporter,
-            shared,
-            events,
-            task_id,
-            role,
-        )
-        .await?;
+        deliver_brief_via_prompt(live_ref, &job.brief, shared, events, task_id, role).await?;
         live_ref.brief_delivered = true;
     }
     if live_ref.last_brief.is_empty() {
@@ -1438,33 +1419,69 @@ pub async fn probe_acp_agent(agent: &AgentConfig, cli: CliKind, cwd: &Path) -> R
     Ok(format!("ACP v{version} · {info}"))
 }
 
+/// 本机 pi ACP 适配器的本地构建。pi 没有内置 ACP 服务端，必须经适配器接入；
+/// 本地构建存在时优先于 PATH 上的 `pi-acp`，避免误用 npm 全局安装的旧版。
+/// 换机/CI 若没有该目录，则回落到 PATH 上的 `pi-acp`（与历史行为一致）。
+const LOCAL_PI_ACP_DIST: &str = "D:/project/pi-acp/dist/index.js";
+
+fn default_pi_acp_command() -> CommandSpec {
+    if std::path::Path::new(LOCAL_PI_ACP_DIST).is_file() {
+        CommandSpec::Many(vec!["node".to_string(), LOCAL_PI_ACP_DIST.to_string()])
+    } else {
+        CommandSpec::Single("pi-acp".to_string())
+    }
+}
+
 fn resolve_acp_command(
     agent: &AgentConfig,
     cli: CliKind,
 ) -> Result<(ResolvedCommand, Vec<String>)> {
-    let explicit = agent.command.is_some();
     let mut cfg = agent.clone();
-    if !explicit {
-        match cli {
-            CliKind::Codebuddy | CliKind::Opencode => {
+    // 只有「自定义命令」（如 ["node","…/pi-acp/dist/index.js"]）才算显式覆盖 ACP 启动方式。
+    // 旧配置常把 command 写成 CLI 本体（"pi" / "codebuddy"）：那不是 ACP 适配器，
+    // 照原样启动会跑成无头/交互 CLI、握手必失败。这种情况仍按 CLI 预设补齐
+    // （pi → pi-acp；codebuddy → --acp；opencode → acp），命令行里多写的参数保留。
+    let mut passthrough: Vec<String> = Vec::new();
+    if let Some(spec) = agent.command.as_ref() {
+        let parts = spec.parts();
+        if let Some(head) = parts.first() {
+            if CliKind::from_program(head.trim()).is_some() {
                 cfg.command = None;
-            }
-            CliKind::Pi => {
-                cfg.command = Some(CommandSpec::Single("pi-acp".to_string()));
+                passthrough = parts[1..].to_vec();
             }
         }
+    }
+    let explicit = cfg.command.is_some();
+    if !explicit && matches!(cli, CliKind::Pi) {
+        // pi 没有内置 ACP 服务端，必须经 pi-acp 适配器接入；本地构建优先。
+        cfg.command = Some(default_pi_acp_command());
     }
     let resolved = command::resolve(&cfg, cli)?;
     let mut args = Vec::new();
     if !explicit {
         match cli {
-            CliKind::Codebuddy => args.push("--acp".to_string()),
-            CliKind::Opencode => args.push("acp".to_string()),
+            CliKind::Codebuddy => {
+                if !passthrough.iter().any(|a| a == "--acp") {
+                    args.push("--acp".to_string());
+                }
+            }
+            CliKind::Opencode => {
+                if !passthrough.iter().any(|a| a == "acp") {
+                    args.push("acp".to_string());
+                }
+            }
             CliKind::Pi => {}
         }
     }
+    args.extend(passthrough);
     args.extend(agent.extra_args.iter().cloned());
     Ok((resolved, args))
+}
+
+/// doctor 用：返回实际会启动的 ACP 命令（含 CLI 预设补齐后的适配器与参数）。
+pub(crate) fn acp_command_preview(agent: &AgentConfig, cli: CliKind) -> Result<String> {
+    let (resolved, args) = resolve_acp_command(agent, cli)?;
+    Ok(command::describe(&resolved, &args))
 }
 
 async fn apply_model_if_needed(
@@ -1659,7 +1676,6 @@ async fn request_pump(
 async fn deliver_brief_via_prompt(
     live: &mut Live,
     brief: &str,
-    reporter: &Arc<Reporter>,
     shared: &Arc<Mutex<Shared>>,
     events: &broadcast::Sender<SessionEvent>,
     task_id: &str,
@@ -1668,7 +1684,6 @@ async fn deliver_brief_via_prompt(
     let mut cancel_source = None;
     let outcome = run_prompt_raw(
         live,
-        reporter,
         shared,
         events,
         task_id,
@@ -1690,7 +1705,6 @@ async fn deliver_brief_via_prompt(
 
 async fn refresh_brief_turn(
     live: &mut Live,
-    reporter: &Arc<Reporter>,
     shared: &Arc<Mutex<Shared>>,
     events: &broadcast::Sender<SessionEvent>,
     task_id: &str,
@@ -1700,7 +1714,6 @@ async fn refresh_brief_turn(
 ) -> Result<()> {
     run_prompt_raw(
         live,
-        reporter,
         shared,
         events,
         task_id,
@@ -1719,7 +1732,6 @@ async fn refresh_brief_turn(
 
 fn run_prompt_turn<'a>(
     live: &'a mut Live,
-    reporter: &'a Arc<Reporter>,
     shared: &'a Arc<Mutex<Shared>>,
     events: &'a broadcast::Sender<SessionEvent>,
     task_id: &'a str,
@@ -1735,7 +1747,6 @@ fn run_prompt_turn<'a>(
     Box::pin(async move {
         run_prompt_raw(
             live,
-            reporter,
             shared,
             events,
             task_id,
@@ -1755,7 +1766,6 @@ fn run_prompt_turn<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn run_prompt_raw(
     live: &mut Live,
-    reporter: &Arc<Reporter>,
     shared: &Arc<Mutex<Shared>>,
     events: &broadcast::Sender<SessionEvent>,
     task_id: &str,
@@ -1828,7 +1838,6 @@ async fn run_prompt_raw(
     let mut ctx = TurnCtx {
         stage: stage.to_string(),
         source: source.to_string(),
-        reporter: reporter.clone(),
         final_text: String::new(),
         thought_text: String::new(),
         current_agent_id: None,
@@ -1908,6 +1917,13 @@ async fn run_prompt_raw(
             }
         }
     };
+    // JSON-RPC 响应可能先于同批次里已到达的 session/update 被 select 选中：读线程按行
+    // 顺序投递，响应时刻通道里还排着的通知一定属于本轮（例如 /compact 的
+    // 「Compaction completed…」与 usage_update 紧挨着 end_turn 到达）。先排空再收尾，
+    // 否则最后一条回复文本/压缩事件会被静默丢掉。
+    while let Ok(note) = incoming.try_recv() {
+        handle_live_incoming(live, &mut ctx, note, shared, events, task_id, role);
+    }
     live.incoming = incoming;
 
     // 收尾：把本轮缓冲的文本/思考落盘为完整记录，并保留文本供上层落聊天回复。
@@ -2068,6 +2084,27 @@ fn handle_update(
             if text.is_empty() {
                 return;
             }
+            // pi-acp 0.0.36 不发送 ACP compaction_update：自动压缩以两条普通文本通知的形式
+            // 混在 agent_message_chunk 里；/compact 成功结果也是普通文本。
+            // 识别它们并标记本轮发生过压缩（用于补发角色规则与留档），自动压缩提示本身
+            // 不拼进回复正文；手动 /compact 的结果保留为命令输出。
+            if pi_auto_compaction_notice(&text) {
+                ctx.compaction_seen = true;
+                ctx.usage.compacted = true;
+                let entry = json!({
+                    "at": timestamp(),
+                    "role": role.id(),
+                    "type": "compaction",
+                    "text": text.trim(),
+                });
+                append_record(&task_dir, role, &entry);
+                emit(events, task_id, role, "entry", entry);
+                return;
+            }
+            if pi_manual_compaction_result(&text) {
+                ctx.compaction_seen = true;
+                ctx.usage.compacted = true;
+            }
             if let Some(prev) = ctx.current_agent_id.clone() {
                 if prev != msg_id && !ctx.final_text.is_empty() {
                     // 保留累积文本，消息分片继续拼入同一轮的 final_text。
@@ -2105,6 +2142,9 @@ fn handle_update(
         }
         "user_message_chunk" => {}
         "tool_call" => {
+            // 思考发生在工具调用之前；先把已累计的思考落盘，否则它会被拖到
+            // turn_end 才写，折叠块里就排到所有工具之后（时序颠倒）。
+            flush_pending_thought(&task_dir, ctx, events, task_id, role);
             let tool_call_id = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -2128,14 +2168,6 @@ fn handle_update(
             if !tool_call_id.is_empty() && !title.is_empty() {
                 ctx.tool_titles.insert(tool_call_id.clone(), title.clone());
             }
-            let detail = tool_detail(update);
-            let label = if title.trim().is_empty() {
-                format!("调用工具（{kind_name}）")
-            } else {
-                format!("调用工具：{}", title.trim())
-            };
-            ctx.reporter
-                .action_with_detail(role.id(), &label, detail.as_deref());
             let entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
@@ -2145,6 +2177,9 @@ fn handle_update(
                 "kind": kind_name,
                 "status": status,
                 "content": update.get("content").cloned(),
+                "rawInput": update.get("rawInput").cloned(),
+                "rawOutput": update.get("rawOutput").cloned(),
+                "locations": update.get("locations").cloned(),
             });
             append_record(&task_dir, role, &entry);
             emit(events, task_id, role, "entry", entry);
@@ -2166,10 +2201,6 @@ fn handle_update(
                 .map(str::to_string)
                 .or_else(|| ctx.tool_titles.get(&tool_call_id).cloned())
                 .unwrap_or_default();
-            if !status.is_empty() && !title.is_empty() {
-                let label = format!("{}：{}", tool_status_label(&status), title.trim());
-                ctx.reporter.action(role.id(), &label);
-            }
             let entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
@@ -2178,11 +2209,16 @@ fn handle_update(
                 "title": title,
                 "status": status,
                 "content": update.get("content").cloned(),
+                "rawInput": update.get("rawInput").cloned(),
+                "rawOutput": update.get("rawOutput").cloned(),
+                "locations": update.get("locations").cloned(),
             });
             append_record(&task_dir, role, &entry);
             emit(events, task_id, role, "entry", entry);
         }
         "plan" | "plan_update" | "plan_removed" => {
+            // 计划同样可能出现在思考之后、工具之前；保持按发生顺序记录。
+            flush_pending_thought(&task_dir, ctx, events, task_id, role);
             let entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
@@ -2354,6 +2390,43 @@ fn take_turn_text(final_text: &mut String, thought_text: &mut String) -> (String
     (std::mem::take(final_text), std::mem::take(thought_text))
 }
 
+fn write_thought_entry(
+    task_dir: &Path,
+    thought: &str,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let entry = json!({
+        "at": timestamp(),
+        "role": role.id(),
+        "type": "thought",
+        "text": thought.trim(),
+    });
+    append_record(task_dir, role, &entry);
+    emit(events, task_id, role, "entry", entry);
+}
+
+/// 把当前累计的思考立即写进 transcript 并清空缓冲。
+///
+/// 流式场景里思考会在工具调用之前结束：如果只在 turn_end 落盘，整轮思考就会排到
+/// 所有工具之后，折叠块里的「思考」看起来发生在执行命令之后。工具/计划事件到达
+/// 时先调用它，保证文件顺序与真实发生顺序一致。
+fn flush_pending_thought(
+    task_dir: &Path,
+    ctx: &mut TurnCtx,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let thought = std::mem::take(&mut ctx.thought_text);
+    ctx.current_thought_id = None;
+    if ctx.silent || thought.trim().is_empty() {
+        return;
+    }
+    write_thought_entry(task_dir, &thought, events, task_id, role);
+}
+
 fn flush_turn_buffers(
     task_dir: &Path,
     ctx: &mut TurnCtx,
@@ -2365,6 +2438,11 @@ fn flush_turn_buffers(
     if ctx.silent {
         return (String::new(), String::new());
     }
+    // 思考发生在回复之前：先落 thought 再落 agent，角色窗口按文件顺序映射时才不会
+    // 出现「思考排在回复之后」的时序颠倒。
+    if !thought_text.trim().is_empty() {
+        write_thought_entry(task_dir, &thought_text, events, task_id, role);
+    }
     if !final_text.trim().is_empty() {
         let entry = json!({
             "at": timestamp(),
@@ -2373,16 +2451,6 @@ fn flush_turn_buffers(
             "stage": ctx.stage,
             "source": ctx.source,
             "text": final_text.trim(),
-        });
-        append_record(&task_dir, role, &entry);
-        emit(events, task_id, role, "entry", entry);
-    }
-    if !thought_text.trim().is_empty() {
-        let entry = json!({
-            "at": timestamp(),
-            "role": role.id(),
-            "type": "thought",
-            "text": thought_text.trim(),
         });
         append_record(&task_dir, role, &entry);
         emit(events, task_id, role, "entry", entry);
@@ -2428,39 +2496,19 @@ fn content_text(content: Option<&Value>) -> String {
     }
 }
 
-fn tool_detail(update: &Value) -> Option<String> {
-    if let Some(title) = update.get("title").and_then(Value::as_str)
-        && !title.trim().is_empty()
-    {
-        // 标题已经进了 text；详情优先展示输入参数或内容。
-    }
-    if let Some(raw) = update.get("rawInput") {
-        let text = raw.to_string();
-        if text != "null" && !text.is_empty() {
-            return Some(truncate_detail(&text));
-        }
-    }
-    let content = update.get("content")?;
-    let text = content_text(Some(content));
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(truncate_detail(text.trim()))
-    }
+/// pi-acp 把 pi 的自动压缩开始/结束通知转成普通 `agent_message_chunk` 文本
+/// （`compaction_start/end` 在适配器里没有映射成 ACP compaction_update）。
+/// 识别这两条已知文案：不拼进回复正文，只记一条 compaction 轨迹并标记本轮压缩过。
+fn pi_auto_compaction_notice(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("Context nearing limit, running automatic compaction")
+        || trimmed.starts_with("Automatic compaction finished; context was summarized")
 }
 
-fn truncate_detail(text: &str) -> String {
-    crate::protocol::one_line(text, 600)
-}
-
-fn tool_status_label(status: &str) -> &'static str {
-    match status {
-        "in_progress" => "工具执行中",
-        "completed" => "工具完成",
-        "failed" => "工具失败",
-        "pending" => "工具等待",
-        _ => "工具状态",
-    }
+/// pi-acp 内置 `/compact` 成功时给的结果文本（`Compaction completed. …`）。
+/// 结果本身保留在回复里；同时标记本轮发生过压缩。
+fn pi_manual_compaction_result(text: &str) -> bool {
+    text.trim_start().starts_with("Compaction completed.")
 }
 
 fn compaction_text(update: &Value) -> String {
@@ -2578,11 +2626,9 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let (events, _) = broadcast::channel(8);
-        let reporter = Reporter::new(&dir).expect("创建 reporter");
         let mut ctx = TurnCtx {
             stage: "brief".to_string(),
             source: "system".to_string(),
-            reporter,
             final_text: "已了解".to_string(),
             thought_text: "想一下".to_string(),
             current_agent_id: None,
@@ -2601,6 +2647,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn test_turn_ctx(thought: &str, final_text: &str) -> TurnCtx {
+        TurnCtx {
+            stage: "chat".to_string(),
+            source: "user".to_string(),
+            final_text: final_text.to_string(),
+            thought_text: thought.to_string(),
+            current_agent_id: None,
+            current_thought_id: None,
+            tool_titles: HashMap::new(),
+            usage: ContextUsage::default(),
+            compaction_seen: false,
+            update_count: 0,
+            silent: false,
+        }
+    }
+
+    fn turn_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-team-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// 思考在回复之前落盘：折叠块里「思考」不会排在最终回复之后。
+    #[test]
+    fn flush_turn_buffers_writes_thought_before_agent() {
+        let dir = turn_temp_dir("thought-order");
+        let (events, _) = broadcast::channel(8);
+        let mut ctx = test_turn_ctx("先想一下", "这是回复");
+        let (text, thought) = flush_turn_buffers(&dir, &mut ctx, &events, "t1", AgentKind::Dev);
+        assert_eq!(text, "这是回复");
+        assert_eq!(thought, "先想一下");
+        let entries = SessionManager::read_transcript(&dir, AgentKind::Dev);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["type"], "thought");
+        assert_eq!(entries[0]["text"], "先想一下");
+        assert_eq!(entries[1]["type"], "agent");
+        assert_eq!(entries[1]["text"], "这是回复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工具调用前先 flush 思考：思考立即落盘且缓冲清空，回合结束不再重复写。
+    #[test]
+    fn flush_pending_thought_writes_once_before_tools() {
+        let dir = turn_temp_dir("thought-before-tool");
+        let (events, _) = broadcast::channel(8);
+        let mut ctx = test_turn_ctx("先看文件再决定", "");
+        flush_pending_thought(&dir, &mut ctx, &events, "t1", AgentKind::Dev);
+        assert!(ctx.thought_text.is_empty(), "思考缓冲应已清空");
+        assert!(ctx.current_thought_id.is_none());
+
+        // 模拟随后到达的工具调用；再走回合收尾时不应重复写 thought。
+        append_record(
+            &dir,
+            AgentKind::Dev,
+            &json!({"at":"2026-12-19 10:00:00","role":"dev","type":"tool_call","toolCallId":"c1","title":"read","kind":"read","status":"pending"}),
+        );
+        let (text, thought) = flush_turn_buffers(&dir, &mut ctx, &events, "t1", AgentKind::Dev);
+        assert!(text.is_empty());
+        assert!(thought.is_empty());
+        let entries = SessionManager::read_transcript(&dir, AgentKind::Dev);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["type"], "thought");
+        assert_eq!(entries[1]["type"], "tool_call");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn synthesizes_config_option_for_models_field() {
         let res = json!({
@@ -2614,5 +2733,82 @@ mod tests {
         assert_eq!(opt["category"], "model");
         assert_eq!(opt["currentValue"], "a");
         assert_eq!(opt["options"][0]["value"], "a");
+    }
+
+    #[test]
+    fn recognizes_pi_compaction_text_notices() {
+        // pi-acp 0.0.36 用普通文本通知代替 ACP compaction_update，这里按已知文案识别。
+        assert!(pi_auto_compaction_notice(
+            "Context nearing limit, running automatic compaction..."
+        ));
+        assert!(pi_auto_compaction_notice(
+            "Automatic compaction finished; context was summarized to continue the session."
+        ));
+        assert!(!pi_auto_compaction_notice("普通回复"));
+        assert!(!pi_auto_compaction_notice("Compaction completed."));
+        assert!(pi_manual_compaction_result(
+            "Compaction completed.\nTokens before: 161961\n\n## Goal"
+        ));
+        assert!(!pi_manual_compaction_result("Context nearing limit"));
+        assert!(!pi_manual_compaction_result("普通回复"));
+    }
+
+    #[test]
+    fn resolve_acp_command_treats_bare_cli_name_as_preset() {
+        // 旧配置把 command 写成 CLI 本体（pi/codebuddy）时，仍按 ACP 预设补齐：
+        // pi → pi-acp，codebuddy → --acp；自定义适配器命令保持原样。
+        let pi_cfg = AgentConfig {
+            cli: Some(CliKind::Pi),
+            command: Some(CommandSpec::Single("pi".to_string())),
+            ..AgentConfig::default()
+        };
+        // 本地 dist 存在时应解析为本地适配器；否则解析 PATH 的 pi-acp；两者都没有时
+        // 错误信息也必须指向 pi-acp（说明裸 `pi` 没有被当成 ACP 命令直接启动）。
+        match resolve_acp_command(&pi_cfg, CliKind::Pi) {
+            Ok((resolved, args)) => {
+                assert!(
+                    !args.iter().any(|a| a == "--mode"),
+                    "不应退回无头模式：{args:?}"
+                );
+                let cmd = resolved.display();
+                assert!(
+                    cmd.contains("pi-acp") || cmd.contains("index.js"),
+                    "裸 pi 应映射为 pi-acp 适配器：{cmd}"
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("pi-acp") && !msg.contains("`pi`（Pi）"),
+                    "裸 pi 应映射为 pi-acp 适配器，而不是 pi CLI 本体：{msg}"
+                );
+            }
+        }
+
+        let cb_cfg = AgentConfig {
+            cli: Some(CliKind::Codebuddy),
+            command: Some(CommandSpec::Single("codebuddy".to_string())),
+            ..AgentConfig::default()
+        };
+        let (_, cb_args) =
+            resolve_acp_command(&cb_cfg, CliKind::Codebuddy).expect("codebuddy 命令可解析");
+        assert!(
+            cb_args.iter().any(|a| a == "--acp"),
+            "应补 --acp：{cb_args:?}"
+        );
+
+        let custom = AgentConfig {
+            cli: Some(CliKind::Pi),
+            command: Some(CommandSpec::Many(vec![
+                "node".to_string(),
+                "D:/x/pi-acp/dist/index.js".to_string(),
+            ])),
+            ..AgentConfig::default()
+        };
+        let (resolved, args) = resolve_acp_command(&custom, CliKind::Pi).expect("自定义命令可解析");
+        assert!(
+            resolved.prefix_args.iter().any(|a| a.contains("index.js")),
+            "自定义命令应原样保留：{args:?}"
+        );
     }
 }

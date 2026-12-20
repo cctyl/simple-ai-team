@@ -12,7 +12,8 @@ pub struct ResolvedCommand {
     pub prefix_args: Vec<String>,
     /// 是否必须经 `cmd /C` 启动（Windows 下 .cmd/.bat 且无法解析出 JS 入口时）。
     pub needs_cmd_shell: bool,
-    /// 是否通过 npm 全局目录回退找到（doctor 会提示）。
+    /// 是否通过 npm 全局目录回退找到（保留作诊断字段；doctor 改为展示 ACP 命令预览）。
+    #[allow(dead_code)]
     pub via_fallback: bool,
 }
 

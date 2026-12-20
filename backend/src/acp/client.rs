@@ -90,7 +90,14 @@ impl Connection {
         let stdout = child.stdout.take().context("获取 ACP agent stdout 失败")?;
         let stderr = child.stderr.take().context("获取 ACP agent stderr 失败")?;
 
+        // 原始协议日志：请求与响应/通知都落盘（旧无头模式日志能看出每轮发了什么，
+        // ACP 换轨后只剩 agent→client 方向，测试无法从日志证明 session/prompt、
+        // set_config_option、session/cancel 真的发过）。stdout 与 stdin 两个任务共享同一句柄。
+        let log_file: Arc<Mutex<Option<std::fs::File>>> =
+            Arc::new(Mutex::new(std::fs::File::create(log_path).ok()));
+
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let log_for_stdin = log_file.clone();
         tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = stdin_rx.recv().await {
@@ -104,6 +111,13 @@ impl Connection {
                 }
                 if stdin.flush().await.is_err() {
                     break;
+                }
+                if let Ok(mut guard) = log_for_stdin.lock() {
+                    if let Some(file) = guard.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(file, "{line}");
+                        let _ = file.flush();
+                    }
                 }
             }
             let _ = stdin.shutdown().await;
@@ -121,10 +135,9 @@ impl Connection {
 
         // stdout 读取：响应配对 + agent→client 请求自动应答 + 通知转发。
         let inner_for_stdout = inner.clone();
-        let log_path = log_path.to_path_buf();
+        let log_for_stdout = log_file.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            let mut log = std::fs::File::create(&log_path).ok();
             let mut buf: Vec<u8> = Vec::with_capacity(8192);
             loop {
                 buf.clear();
@@ -137,10 +150,12 @@ impl Connection {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(file) = log.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
+                if let Ok(mut guard) = log_for_stdout.lock() {
+                    if let Some(file) = guard.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(file, "{line}");
+                        let _ = file.flush();
+                    }
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(line) else {
                     continue;

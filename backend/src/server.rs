@@ -504,7 +504,9 @@ impl AppState {
             .clone()
     }
 
-    /// 登记 PM 的意图；重复登记以最新一次为准。
+    /// 登记 PM 的意图；同类型重复登记以最新一次为准（例如同一轮内修正文档目标）。
+    /// 不同类型的 PM 长任务（文档/原型/重测）不允许互相覆盖，由 `register_intent`
+    /// 提前返回 409，避免「/plan 已受理却被同轮 /prototype 静默顶掉」。
     #[allow(clippy::too_many_arguments)]
     fn set_intent(
         &self,
@@ -536,6 +538,11 @@ impl AppState {
     /// 取出意图（取出即清空，保证只执行一次）。
     fn take_intent(&self, id: &str) -> Option<Intent> {
         self.intents.lock().ok()?.remove(id)
+    }
+
+    /// 当前挂起（已受理、尚未执行）的意图类型；没有则 None。
+    fn pending_intent_kind(&self, id: &str) -> Option<IntentKind> {
+        self.intents.lock().ok()?.get(id).map(|intent| intent.kind)
     }
 
     /// 记下「这一代开发任务即将被换单替掉」。
@@ -2588,10 +2595,29 @@ async fn role_session_config(
     let (Some(config_id), Some(value)) = (req.config_id, req.value) else {
         return Err(ApiError::bad_request("需要 configId + value 或 modeId"));
     };
+    let model_value = if config_id == "model" {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let res = SessionManager::global()
         .set_config(&id, kind, &config_id, value)
         .await
         .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
+    // 头部模型下拉改的是 live 会话；把选中的模型同步回台账，保持「本会话的模型」弹层、
+    // 任务接口与新会话/重启后的模型口径一致（此前只有弹层改模型会写 state）。
+    if let Some(model) = model_value {
+        let ws = open_ws(&app, &id)?;
+        let _ = TaskState::patch_agents(&ws.state_path(), |disk| match kind {
+            crate::agent::AgentKind::Pm => disk.pm_model = Some(model.clone()),
+            crate::agent::AgentKind::Dev => disk.dev_model = Some(model.clone()),
+            crate::agent::AgentKind::Test => disk.test_model = Some(model.clone()),
+        });
+    }
     Ok(Json(json!({ "ok": true, "result": res })))
 }
 
@@ -3079,6 +3105,16 @@ async fn stop_task(
         .ok()
         .and_then(|state| state.job.map(|job| job.agent));
     if !app.signal_stop_targeted(&id, "user", &target, stage_agent.as_deref()) {
+        // 角色窗口里手动发起的开发/测试 turn 没有长任务句柄，遥测面板的停止键
+        // 也要能停：回退到与 /sessions/{role}/cancel 相同的 ACP session/cancel 通道。
+        let kind = match target.as_str() {
+            "dev" => crate::agent::AgentKind::Dev,
+            "test" => crate::agent::AgentKind::Test,
+            _ => crate::agent::AgentKind::Pm,
+        };
+        if SessionManager::global().cancel(&id, kind) {
+            return Ok(StatusCode::ACCEPTED);
+        }
         return Err(ApiError::conflict(match target.as_str() {
             "dev" => "开发当前没有在执行",
             "test" => "测试当前没有在执行",
@@ -3534,7 +3570,7 @@ fn default_activity_limit() -> usize {
 
 /// 轨迹分页结果。
 ///
-/// `total` 是整条时间线上的事件**总数**（不是行数，也不受本页大小影响），
+/// `total` 是整条时间线上的**框架事件**总数（不是行数，也不受本页大小影响），
 /// 前端用它显示「轨迹 N 条」，因此这个数字只增不减；`offset` 是本页首条
 /// 事件在整条时间线里的绝对序号，前端据此向上 / 向下翻页。
 #[derive(Debug, Serialize)]
@@ -3545,8 +3581,11 @@ struct ActivityPage {
     events: Vec<crate::timeline::TimelineEvent>,
 }
 
-/// 从 logs/timeline.md 回放历史动作（页面刷新后仍能看 AI 做了什么）。
+/// 从 logs/timeline.md 回放历史框架事件（页面刷新后仍能看阶段与调度器动作）。
 ///
+/// 只返回框架事件（`agent` 为 `None`）：角色思考/工具调用已不再写时间线，
+/// 旧时间线里遗留的 `[pm]`/`[dev]`/`[test]` 动作行和多行详情续行在这里被跳过；
+/// `total`/`offset` 与 SSE 的 `seq` 只数框架事件，两边保持同一坐标系。
 /// 按**事件**而不是按行分页：时间线里有空行与阶段标题的装饰行，按行截断会
 /// 让「最后 300 行」只对应二百多条事件，前端看到的轨迹条数就会莫名其妙地
 /// 比实际少一截。
@@ -3559,8 +3598,10 @@ async fn activity_history(
     let raw = std::fs::read_to_string(ws.timeline_path()).unwrap_or_default();
     let mut all = Vec::new();
     for line in raw.lines() {
-        if let Some(mut event) = crate::timeline::parse_line(line, &id) {
-            // 序号就是它在时间线里的下标，与 SSE 上的 `seq` 同一坐标系。
+        if let Some(mut event) = crate::timeline::parse_line(line, &id)
+            && event.is_framework_event()
+        {
+            // 序号就是它在框架事件里的下标，与 SSE 上的 `seq` 同一坐标系。
             event.seq = Some(all.len() as u64);
             all.push(event);
         }
@@ -3965,13 +4006,42 @@ async fn control_status(
     }))
 }
 
+/// PM 侧长任务的中文名，用于 409 冲突提示。
+fn intent_label(kind: IntentKind) -> &'static str {
+    match kind {
+        IntentKind::Dev => "派发开发",
+        IntentKind::Plan => "整理文档",
+        IntentKind::Prototype => "画原型",
+        IntentKind::Test => "独立测试",
+    }
+}
+
+/// 同一轮聊天里，PM 侧长任务（文档/原型/重测）只能挂起一个。
+///
+/// `/plan`、`/prototype` 都必须在 PM 本轮回复结束后才执行；如果 PM 在同一轮里
+/// 先后登记两个不同类型的意图，旧实现是单槽 last-wins，前者会被静默覆盖
+/// （实测：`/plan` 被 `/prototype` 顶掉，文档阶段整段消失）。这里让冲突方返回
+/// 409，保留先受理的那个；同类型重复登记仍允许覆盖（PM 在本轮内修正目标）。
+fn conflicting_pm_intent(existing: Option<IntentKind>, incoming: IntentKind) -> Option<IntentKind> {
+    let existing = existing?;
+    let both_pm_long = matches!(
+        existing,
+        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test
+    ) && matches!(
+        incoming,
+        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test
+    );
+    (both_pm_long && existing != incoming).then_some(existing)
+}
+
 /// 校验并登记意图。
 ///
 /// 派单规则（设计文档「派单立即生效 / 最后说了算」）：
 /// - `/dev`：**一律受理即启动**，不等 PM 把话说完。开发空闲时直接拉起；
 ///   开发正在跑时「受理即替换」——停旧、换任务书、立刻重启，零 409。
-/// - `/plan`、`/prototype`：PM 侧长任务，必须等当前聊天轮次结束（释放 PM
-///   串行锁）后才启动，登记意图由 `send_chat` 收尾接管。
+/// - `/plan`、`/prototype`、`/retest`：PM 侧长任务，必须等当前聊天轮次结束
+///   （释放 PM 串行锁）后才启动，登记意图由 `send_chat` 收尾接管；同一轮里
+///   不同类型只能挂起一个，后来者 409，避免旧意图被静默覆盖。
 #[allow(clippy::too_many_arguments)]
 fn register_intent(
     app: &Arc<AppState>,
@@ -4034,7 +4104,18 @@ fn register_intent(
         .to_string();
     let reason = reason.to_string();
 
-    // last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
+    // 同一轮只能挂起一个不同类型的 PM 长任务：先受理的保留，后来者 409。
+    // 必须在 set_intent 之前判断，否则旧意图已经被覆盖，回滚不回来。
+    if let Some(existing) = conflicting_pm_intent(app.pending_intent_kind(id), kind) {
+        return Err(ApiError::conflict(format!(
+            "上一项任务「{}」已受理、将在本轮聊天结束后执行，不能在同一轮再提交「{}」；请先结束本轮，等「{}」完成后再提交下一项",
+            intent_label(existing),
+            intent_label(kind),
+            intent_label(existing)
+        )));
+    }
+
+    // 同类型 last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
     app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session, step);
 
     if kind == IntentKind::Dev {
@@ -5418,6 +5499,38 @@ mod tests {
             })
             .collect();
         assert!(build_plan_steps(too_many).is_err());
+    }
+
+    /// 同一轮里 PM 先 /plan 再 /prototype 时，不能静默丢掉先受理的 /plan。
+    #[test]
+    fn conflicting_pm_long_intents_are_kept_instead_of_overwritten() {
+        use IntentKind::*;
+        assert_eq!(
+            conflicting_pm_intent(Some(Plan), Prototype),
+            Some(Plan),
+            "文档已受理时再画原型应 409，保留文档"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(Prototype), Plan),
+            Some(Prototype),
+            "原型已受理时再整理文档应 409，保留原型"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(Test), Prototype),
+            Some(Test),
+            "重测已受理时不能再画原型"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(Plan), Plan),
+            None,
+            "同一轮重复登记同类意图仍允许覆盖"
+        );
+        assert_eq!(conflicting_pm_intent(None, Prototype), None);
+        assert_eq!(
+            conflicting_pm_intent(Some(Dev), Plan),
+            None,
+            "/dev 受理即启动，不占挂起槽，不应挡住后续 PM 长任务"
+        );
     }
 
     /// PM 压缩只看「PM 自己闲不闲」：开发长任务在跑时应该放行。

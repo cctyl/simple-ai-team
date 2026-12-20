@@ -368,7 +368,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             actionBusy = "stop"
             try {
                 api.stop(id, target)
-                notice = if (target == "dev") "已请求停止开发，当前这一轮会安全终止" else "已请求停止 PM"
+                notice = when (target) {
+                    "dev" -> "已请求停止开发，当前这一轮会安全终止"
+                    "test" -> "已请求停止测试，当前这一轮会安全终止"
+                    else -> "已请求停止 PM"
+                }
                 refreshTaskSnapshot(id)
             } catch (e: Exception) {
                 notice = messageOf(e)
@@ -380,7 +384,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 停止按钮要停谁：先看正在跑的长任务属于谁，其次看 PM 是否在回复。 */
     fun suggestedStopTarget(): String = when (selectedTask?.job?.agent) {
-        "dev", "test" -> "dev"
+        "dev" -> "dev"
+        "test" -> "test"
         else -> "pm"
     }
 

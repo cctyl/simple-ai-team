@@ -1,7 +1,6 @@
 //! 环境自检：不消耗模型额度，只验证命令能否启动、目录能否写。
 
-use crate::agent::command;
-use crate::config::{AgentConfig, CliKind, LoadedConfig};
+use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::timeline::Reporter;
 use anyhow::Result;
 use std::path::Path;
@@ -34,14 +33,19 @@ pub async fn run(
 
     let agents = [
         (
-            loaded.config.pm.cli_kind(CliKind::Pi),
+            loaded.config.pm.cli_kind(Role::Pm.default_cli()),
             "PM",
             &loaded.config.pm,
         ),
         (
-            loaded.config.dev.cli_kind(CliKind::Codebuddy),
+            loaded.config.dev.cli_kind(Role::Dev.default_cli()),
             "开发",
             &loaded.config.dev,
+        ),
+        (
+            loaded.config.test.cli_kind(Role::Test.default_cli()),
+            "测试",
+            &loaded.config.test,
         ),
     ];
 
@@ -121,20 +125,14 @@ async fn check_agent(reporter: &Reporter, cli: CliKind, name: &str, cfg: &AgentC
             .unwrap_or("未配置（使用 CLI 默认模型）")
     ));
 
-    let resolved = match command::resolve(cfg, cli) {
-        Ok(resolved) => resolved,
+    // 展示实际会启动的 ACP 命令（含 pi → pi-acp、codebuddy → --acp 的预设补齐），
+    // 与握手/运行时用同一个解析函数，避免「显示 pi、实际跑 pi-acp」的误导。
+    match crate::acp::session::acp_command_preview(cfg, cli) {
+        Ok(preview) => reporter.info(&format!("启动命令（ACP）：{preview}")),
         Err(err) => {
             reporter.error(&format!("{name} 不可用：{err}"));
             return false;
         }
-    };
-
-    reporter.info(&format!("启动命令：{}", resolved.display()));
-    if resolved.via_fallback {
-        reporter.warn("该命令不在 PATH 中，已通过 npm 全局目录回退找到（不影响使用）");
-    }
-    if resolved.needs_cmd_shell {
-        reporter.warn("该命令将通过 cmd /C 启动");
     }
 
     match crate::acp::probe_acp_agent(cfg, cli, &std::env::current_dir().unwrap_or_default()).await

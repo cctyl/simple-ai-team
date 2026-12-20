@@ -1925,6 +1925,192 @@ body.panel-resizing {
   font-weight: 600;
 }
 
+/* 一轮角色过程折叠块：默认收起，展开后逐条步骤可再展开详情 */
+
+.row.r-turn .cont {
+  padding-bottom: 8px;
+}
+
+.turn-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 6px 3px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.turn-toggle:hover {
+  background: var(--bg-soft);
+}
+
+.turn-toggle:hover .turn-summary,
+.turn-toggle:focus-visible .turn-summary {
+  color: var(--fg);
+}
+
+.turn-toggle:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+
+.turn-chev {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1;
+  /* 外层按轮折叠：收起时向下（▾），展开时向上（▴）。 */
+  transform: rotate(90deg);
+  transition: transform 0.12s ease;
+}
+
+.turn-chev.open {
+  transform: rotate(-90deg);
+}
+
+/* 内层步骤：收起时向右（›），展开时向下（▾）。 */
+.turn-chev.small {
+  width: 10px;
+  height: 10px;
+  font-size: 11px;
+  transform: rotate(0deg);
+}
+
+.turn-chev.small.open {
+  transform: rotate(90deg);
+}
+
+.turn-summary {
+  min-width: 0;
+  color: var(--muted-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.4;
+}
+
+.row.r-turn.running .turn-summary {
+  color: var(--accent);
+}
+
+.row.r-turn.failed .turn-summary {
+  color: #991b1b;
+}
+
+.row.r-turn.cancelled .turn-summary {
+  color: var(--warn);
+}
+
+.turn-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 5px 0 0 5px;
+  padding-left: 10px;
+  border-left: 1px dashed var(--border);
+}
+
+.turn-step {
+  min-width: 0;
+}
+
+.turn-step-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  text-align: left;
+  cursor: pointer;
+}
+
+.turn-step-head:hover {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+
+.turn-step-head:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+
+.turn-step-head.plain {
+  cursor: default;
+}
+
+.turn-step-head.plain:hover {
+  background: transparent;
+  color: var(--muted-fg);
+}
+
+.turn-step-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.turn-step-dot {
+  flex: none;
+  width: 4px;
+  height: 4px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+
+.turn-step-detail-wrap {
+  margin: 2px 0 7px 16px;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid var(--border);
+}
+
+.turn-step-detail-label {
+  margin-bottom: 3px;
+  color: var(--faint);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.turn-step-detail {
+  max-height: 340px;
+  margin: 0;
+  padding: 7px 9px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bg-soft);
+  color: var(--muted-fg);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.turn-step.thought .turn-step-head {
+  font-family: inherit;
+  font-size: 11px;
+  font-style: italic;
+}
+
 .avatar.evt-dot.pm i {
   background: var(--pm);
 }

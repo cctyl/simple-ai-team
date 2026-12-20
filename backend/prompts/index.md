@@ -33,7 +33,7 @@
 | 模板 | 用途 | 占位符 | 使用时机 |
 |---|---|---|---|
 | `brief_frame.md` | 角色规则以普通提示词下发时的外层说明：声明这是会话初始化规则、不是用户提问，要求不要调用工具或执行任务，只回复确认 | `BRIEF` | agent 不支持 `systemPrompt`（如 pi-acp）时包在 `brief_pm` / `brief_dev` / `brief_test` 外层；该轮模型输出与工具动作静默，不进 transcript/界面 |
-| `control_rule.md` | PM 控制接口完整说明（嵌入在 `brief_pm` 中） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 渲染进 `brief_pm` 的 `CONTROL_RULE` |
+| `control_rule.md` | PM 控制接口完整说明（嵌入在 `brief_pm` 中；含「同一轮一个 PM 长任务、调用后立即结束本轮、文档/原型不会自动续跑」时序硬规则） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 渲染进 `brief_pm` 的 `CONTROL_RULE` |
 | `background_rule.md` | 长跑进程托管规则 | `EXEC_BASE` `TOKEN` | 渲染进 `brief_pm` / `brief_dev` / `brief_test` 的 `BACKGROUND_RULE` |
 | `skill_brief.md` / `skill_brief_none.md` | 技能清单段（有/空） | `SKILL_LIST` / 无 | 渲染进各 `brief_*` 的 `SKILL_BRIEF` |
 | `history_replay.md` | 切换 PM agent / 轮换会话后的一次性历史回放（与用户新消息一起发送） | `HISTORY` `MESSAGE` | 仅 `pm_full_replay` 为真的那一轮聊天；发完即清标记 |

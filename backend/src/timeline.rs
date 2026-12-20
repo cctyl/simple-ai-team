@@ -17,17 +17,17 @@ use tokio::sync::broadcast;
 pub struct TimelineEvent {
     pub task_id: String,
     pub at: String,
-    /// stage / info / warn / error / action / chat / sync / event
+    /// stage / info / warn / error / action（仅旧时间线兼容）/ chat / sync / event
     pub kind: String,
     pub agent: Option<String>,
     pub text: String,
     /// 该事件在 `timeline.md` 里的绝对序号（从 0 起）。
     ///
-    /// 只有真正落进时间线的阶段/信息/警告/错误/动作才有：`sync`、`chat` 这类
-    /// 纯信号没有序号。前端据此把它们排除在轨迹条数之外，也用它定位分页窗口。
+    /// 只有真正落进时间线的框架事件（阶段/信息/警告/错误）才有：`sync`、`chat`
+    /// 这类纯信号没有序号。前端据此把它们排除在轨迹条数之外，也用它定位分页窗口。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
-    /// 弹窗里补看的完整内容（目前只有工具调用的原始命令）。
+    /// 弹窗里补看的完整内容（旧时间线里工具调用的原始命令）。
     ///
     /// 行内只留一句人话标题，长命令放这里：混进 `text` 就会被撑满、把标题挤没，
     /// 直接丢掉又会让排查失败的现场没了依据。
@@ -35,8 +35,20 @@ pub struct TimelineEvent {
     pub detail: Option<String>,
 }
 
-/// 详情在两处格式里的分隔标记：`timeline.md` 事件行尾、解析时按最后一个切分。
+impl TimelineEvent {
+    /// 是否框架事件：阶段标题与调度器信息/警告/错误（`agent` 为 `None`）。
+    ///
+    /// 角色动作（旧时间线里的 `[pm]` / `[dev]` / `[test]` 行）不算：角色过程只以
+    /// ACP transcript 为准，`/activity`、`recent_timeline`、`event_count` 一律只认
+    /// 框架事件，保证 SSE 序号与分页下标仍对得上旧时间线。
+    pub fn is_framework_event(&self) -> bool {
+        self.agent.is_none()
+    }
+}
+
+/// 详情在两处格式里的分隔标记：旧时间线角色动作行尾、解析时按最后一个切分。
 ///
+/// 角色动作已不再写入时间线，这里只用于兼容旧 `timeline.md` 的解析。
 /// 用成对的书名括号而不是 `|`、`;` 之类：命令里本来就带引号、括号和竖线，
 /// 挑一个不可能出现在命令行里的符号，才不会把命令切坏。
 const DETAIL_OPEN: &str = " ⟪";
@@ -53,13 +65,63 @@ fn split_detail(body: &str) -> (&str, Option<&str>) {
     (body[..start].trim_end(), Some(detail.trim()))
 }
 
-/// 解析 `timeline.md` 的一行，返回 `None` 表示这行不是事件（文件头、空行等）。
+/// 严格解析事件行前缀 `- YYYY-MM-DD HH:MM:SS `，返回 `(HH:MM:SS, 正文)`。
 ///
-/// 与写入端一一对应：`## 标题` 是 stage，`- 时间 [标签] 正文` 是其余事件。
+/// 只接受零填充的 ASCII 数字、固定分隔符与合法日期时间；先按字节校验形状再切片，
+/// 时间戳区间全是 ASCII，切点必然落在字符边界上。旧时间线里多行思考详情的续行
+/// （以 `- ` 开头的中文/英文列表项、普通正文行等）与空行都不会匹配，更不会 panic。
+fn parse_event_prefix(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("- ")?;
+    let bytes = rest.as_bytes();
+    // 至少要有 `YYYY-MM-DD HH:MM:SS `（20 字节）加非空正文。
+    if bytes.len() <= 20 {
+        return None;
+    }
+    let digits = |start: usize, end: usize| {
+        bytes
+            .get(start..end)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    let shape_ok = bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b' ';
+    if !shape_ok
+        || !digits(0, 4)
+        || !digits(5, 7)
+        || !digits(8, 10)
+        || !digits(11, 13)
+        || !digits(14, 16)
+        || !digits(17, 19)
+    {
+        return None;
+    }
+    // 形状已经保证 0..19 全是 ASCII，再交给 chrono 校验真实日期时间。
+    if chrono::NaiveDateTime::parse_from_str(&rest[..19], "%Y-%m-%d %H:%M:%S").is_err() {
+        return None;
+    }
+    let body = &rest[20..];
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some((&rest[11..19], body))
+}
+
+/// 解析 `timeline.md` 的一行，返回 `None` 表示这行不是事件。
+///
+/// 与写入端一一对应：`## 标题` 是 stage，`- YYYY-MM-DD HH:MM:SS [标签] 正文`
+/// 是其余事件；文件头、空行、多行详情的续行（含以 `- ` 开头的中文/英文列表项）
+/// 都返回 `None`。旧时间线里的角色动作行仍按 `action` 解析出来，由读取侧用
+/// [`TimelineEvent::is_framework_event`] 过滤，保证旧数据不报错也不串进轨迹。
 /// 序号计数与 Web 分页都依赖这条对应关系，改写入格式时必须同步改这里。
 pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
     let line = line.trim_end();
     if let Some(title) = line.strip_prefix("## ") {
+        if title.trim().is_empty() {
+            return None;
+        }
         return Some(TimelineEvent {
             task_id: task_id.to_string(),
             at: "—".to_string(),
@@ -70,12 +132,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
             detail: None,
         });
     }
-    let rest = line.strip_prefix("- ")?;
-    if rest.len() < 20 {
-        return None;
-    }
-    let at = rest[11..19].to_string();
-    let body = &rest[20..];
+    let (at, body) = parse_event_prefix(line)?;
     let (tag, body) = match body.strip_prefix('[').and_then(|s| s.split_once("] ")) {
         Some((tag, text)) => (tag, text),
         None => ("调度器", body),
@@ -89,7 +146,7 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
     let (text, detail) = split_detail(body);
     Some(TimelineEvent {
         task_id: task_id.to_string(),
-        at,
+        at: at.to_string(),
         kind: kind.to_string(),
         agent,
         text: text.to_string(),
@@ -98,13 +155,16 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
     })
 }
 
-/// `timeline.md` 里的事件条数（注意不是行数：空行与文件头不算）。
+/// `timeline.md` 里的**框架事件**条数（阶段/信息/警告/错误）。
+///
+/// 角色动作行（旧时间线遗留）、多行详情续行、空行与文件头都不算。这个数同时
+/// 用作 SSE 序号基数与 `/activity` 的绝对下标坐标系，两边都只数框架事件。
 pub fn event_count(path: &Path) -> u64 {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
     };
     text.lines()
-        .filter(|line| parse_line(line, "").is_some())
+        .filter(|line| parse_line(line, "").is_some_and(|event| event.is_framework_event()))
         .count() as u64
 }
 
@@ -183,7 +243,7 @@ pub struct Reporter {
     console: bool,
     bus: Option<Arc<EventBus>>,
     task_id: Option<String>,
-    /// 建立 reporter 时磁盘上已有的事件数：只在首次登记发号器时用作起点，
+    /// 建立 reporter 时磁盘上已有的框架事件数：只在首次登记发号器时用作起点，
     /// 保证 SSE 里的 `seq` 与 `/activity` 分页的偏移量是同一个坐标系。
     seq_base: u64,
 }
@@ -209,7 +269,7 @@ impl Reporter {
         let timeline_path = logs_dir.join("timeline.md");
         let scheduler_path = logs_dir.join("scheduler.log");
         let fresh = !timeline_path.exists();
-        // 序号必须接着磁盘上已有的事件数走：同一会话会反复新建 reporter
+        // 序号必须接着磁盘上已有的框架事件数走：同一会话会反复新建 reporter
         // （每一轮聊天 / 每个阶段一个），从 0 重来会让 SSE 的 seq 与分页偏移错位。
         let seq_base = event_count(&timeline_path);
         let timeline = OpenOptions::new()
@@ -333,33 +393,10 @@ impl Reporter {
         self.emit("error", None, msg, None);
     }
 
-    /// agent 的动作流水（读取文件、写代码、跑命令……）。
-    ///
-    /// `agent` 只能是英文 id（`pm` / `dev`）：事件流与 `timeline.md` 一律存英文，
-    /// 中文标签由前端映射，避免同一字段两套写法。
-    pub fn action(&self, agent: &str, text: &str) {
-        self.action_with_detail(agent, text, None);
-    }
-
-    /// 带补充内容的动作：`text` 是轨迹上那一行，`detail` 只进详情弹窗。
-    ///
-    /// `detail` 会以 `⟪…⟫` 缀在 `timeline.md` 的事件行尾（同一行，不新增行），
-    /// 这样刷新页面后 `/activity` 反解析出来的内容与实时 SSE 完全一致。
-    pub fn action_with_detail(&self, agent: &str, text: &str, detail: Option<&str>) {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let extra = detail
-            .map(str::trim)
-            .filter(|detail| !detail.is_empty())
-            .map(|detail| format!("{DETAIL_OPEN}{detail}{DETAIL_CLOSE}"))
-            .unwrap_or_default();
-        let line = format!("{text}{extra}");
-        self.console_line(&format!("[{agent}] {line}"));
-        self.record(
-            &format!("- {now} [{agent}] {line}\n"),
-            &format!("[{now}] [{agent}] {line}\n"),
-        );
-        self.emit("action", Some(agent), text, detail);
-    }
+    // 角色（PM/开发/测试）的思考与工具调用不再写 timeline.md：角色过程只以
+    // ACP transcript（sessions/<role>.jsonl）为准。时间线只保留上面的阶段标题与
+    // 调度器信息/警告/错误这些框架事件；旧时间线里遗留的 [pm]/[dev]/[test] 动作行
+    // 由读取侧过滤（见 [`TimelineEvent::is_framework_event`]），解析仍兼容。
 
     /// 对话文件（`chat.jsonl`）刚被追加了一条消息。
     ///
@@ -440,32 +477,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 合法事件行的输出形状保持不变：`at` 是 `HH:MM:SS`，stage 的 `at` 为 `—`。
+    #[test]
+    fn parses_framework_events_with_stable_shape() {
+        let stage = parse_line("## 阶段 2/3：开发实现", "task-1").expect("阶段标题应解析");
+        assert_eq!(stage.at, "—");
+        assert_eq!(stage.kind, "stage");
+        assert!(stage.agent.is_none());
+        assert_eq!(stage.text, "阶段 2/3：开发实现");
+        assert!(stage.is_framework_event());
+
+        let info = parse_line(
+            "- 2026-12-18 12:30:11 [调度器] 派工单已写入：assign/ASSIGN.md",
+            "task-1",
+        )
+        .expect("信息行应解析");
+        assert_eq!(info.at, "12:30:11");
+        assert_eq!(info.kind, "info");
+        assert!(info.agent.is_none());
+        assert_eq!(info.text, "派工单已写入：assign/ASSIGN.md");
+        assert!(info.detail.is_none());
+        assert!(info.is_framework_event());
+
+        let warn = parse_line("- 2026-12-18 12:30:12 [警告] 模型不在可选列表", "task-1")
+            .expect("警告行应解析");
+        assert_eq!(warn.at, "12:30:12");
+        assert_eq!(warn.kind, "warn");
+        assert!(warn.agent.is_none());
+        assert!(warn.is_framework_event());
+
+        let err = parse_line(
+            "- 2026-12-18 12:30:13 [错误] ACP agent 连接已关闭",
+            "task-1",
+        )
+        .expect("错误行应解析");
+        assert_eq!(err.kind, "error");
+        assert!(err.is_framework_event());
+
+        // 文件头、空行、畸形前缀、非法时间都不是事件。
+        assert!(parse_line("# 任务时间线", "task-1").is_none());
+        assert!(parse_line("", "task-1").is_none());
+        assert!(parse_line("- 2026-12-18 12:30:14", "task-1").is_none());
+        assert!(parse_line("- 2026-12-18 12:30:14 ", "task-1").is_none());
+        assert!(parse_line("- 2026-12-18 12:30:14[调度器] 缺空格", "task-1").is_none());
+        assert!(parse_line("- 2026-13-40 25:61:61 [调度器] 非法时间", "task-1").is_none());
+        assert!(parse_line("- ２０２６-12-18 12:30:14 [调度器] 全角数字", "task-1").is_none());
+    }
+
+    /// 旧时间线里的角色动作行仍可解析（供兼容），但不属于框架事件；行尾详情照旧拆回。
+    #[test]
+    fn legacy_role_actions_parse_but_are_not_framework_events() {
+        let command = "cd \"F:/Project/demo\" && grep -n \"(x|y)\" sdk/GCCE.mk | head -20";
+        let line = format!(
+            "- 2026-12-18 12:30:11 [dev] 查 GCCE 配置 {DETAIL_OPEN}{command}{DETAIL_CLOSE}"
+        );
+        let event = parse_line(&line, "task-2").expect("旧动作行应能解析");
+        assert_eq!(event.at, "12:30:11");
+        assert_eq!(event.kind, "action");
+        assert_eq!(event.agent.as_deref(), Some("dev"));
+        assert!(!event.is_framework_event());
+        assert_eq!(event.text, "查 GCCE 配置");
+        assert_eq!(event.detail.as_deref(), Some(command));
+
+        let plain = parse_line(
+            "- 2026-12-18 12:30:12 [pm] 调用工具：读取 README.md",
+            "task-2",
+        )
+        .expect("旧动作行应能解析");
+        assert_eq!(plain.kind, "action");
+        assert_eq!(plain.agent.as_deref(), Some("pm"));
+        assert!(plain.detail.is_none(), "没有详情的事件不能凭空多出一块");
+        assert!(!plain.is_framework_event());
+    }
+
+    /// 回归：旧时间线把 PM 思考（多行）写进 `timeline.md`，续行里有以 `- ` 开头的
+    /// 中文/英文列表项。旧解析器按字节硬切 `rest[11..19]`，遇到多字节字符直接 panic。
+    /// 现在这些续行一律返回 `None`，任何一行都不能 panic，也不能被算成事件。
+    #[test]
+    fn bullets_and_multiline_details_never_parse_as_events() {
+        let lines = [
+            // 这一行长度远超 20 字节，且第 11 字节落在汉字中间：旧代码会 panic。
+            "- 中文列表项：这就是多行思考详情里的第一条要点，长度远超二十字节",
+            "- English list item that is long enough to trigger old slicing logic",
+            "Key facts:",
+            "Let me write it.⟫",
+            "  - 缩进的中文列表项：同样不能被当成事件",
+            "- ２０２６-12-18 12:30:14 [调度器] 全角数字时间戳",
+        ];
+        for line in lines {
+            assert!(
+                parse_line(line, "task-1").is_none(),
+                "续行/列表项不应被解析成事件：{line}"
+            );
+        }
+    }
+
+    /// 多行详情：首行仍是旧角色动作（能解析出来但不属于框架事件），后续续行一律
+    /// `None`；详情结束后的下一条框架事件仍能正常解析。
+    #[test]
+    fn multiline_action_detail_continuations_are_not_events() {
+        let raw = "\
+- 2026-12-18 12:30:11 [pm] 思考过程 ⟪Let me read the delivery-related files.
+Let me check README for run instructions and confirm.
+
+Key facts:
+- Deliverable: GET /api/version public endpoint returning {\"version\":\"1.0.0\"}, README API table row
+- 中文列表项：多行思考详情里的第一条要点，长度远超二十字节
+- English list item that is long enough to trigger old slicing logic
+Let me write it.⟫
+- 2026-12-18 12:35:45 [调度器] PM 上下文已压缩：Compaction completed.
+";
+        let lines: Vec<&str> = raw.lines().collect();
+        let parsed: Vec<Option<TimelineEvent>> = lines
+            .iter()
+            .map(|line| parse_line(line, "task-1"))
+            .collect();
+        let first = parsed[0]
+            .as_ref()
+            .expect("首行是带时间戳的旧角色动作，仍可解析");
+        assert_eq!(first.kind, "action");
+        assert_eq!(first.agent.as_deref(), Some("pm"));
+        assert!(!first.is_framework_event());
+        for (offset, event) in parsed[1..8].iter().enumerate() {
+            let line_no = offset + 2;
+            assert!(
+                event.is_none(),
+                "第 {line_no} 行是多行详情续行，不应被解析成事件：{}",
+                lines[offset + 1]
+            );
+        }
+        let last = parsed[8]
+            .as_ref()
+            .expect("详情结束后的下一条框架事件应正常解析");
+        assert_eq!(last.kind, "info");
+        assert_eq!(last.at, "12:35:45");
+        assert!(last.is_framework_event());
+    }
+
+    /// `event_count` 只数框架事件：SSE 的 `seq_base` 与 `/activity` 的 `total`/`offset`
+    /// 必须同一坐标系，旧时间线里的角色动作行和多行续行不能把序号顶歪。
+    #[test]
+    fn event_count_counts_only_framework_events() {
+        let dir = temp_dir("count");
+        let path = dir.join("timeline.md");
+        let raw = "\
+# 任务时间线
+
+- 2026-12-18 12:00:00 [调度器] 会话已创建
+
+## 阶段 2/3：开发实现
+
+- 2026-12-18 12:00:01 [警告] 模型不在可选列表
+- 2026-12-18 12:00:02 [错误] ACP agent 连接已关闭
+- 2026-12-18 12:00:03 [pm] 思考过程 ⟪Let me think.
+- 中文列表项：多行思考详情里的第一条要点，长度远超二十字节
+- English list item that is long enough to trigger old slicing logic
+Let me write it.⟫
+- 2026-12-18 12:00:04 [dev] 调用工具：读取 README.md
+- 2026-12-18 12:00:05 [调度器] 开发会话 ID 已记录：dev-1
+";
+        std::fs::write(&path, raw).unwrap();
+        // 框架事件：创建信息、阶段标题、警告、错误、开发会话 ID = 5 条。
+        assert_eq!(event_count(&path), 5);
+        let framework: Vec<TimelineEvent> = raw
+            .lines()
+            .filter_map(|line| parse_line(line, "task-7"))
+            .filter(TimelineEvent::is_framework_event)
+            .collect();
+        assert_eq!(framework.len(), 5);
+        assert_eq!(
+            framework
+                .iter()
+                .map(|event| event.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec!["info", "stage", "warn", "error", "info"]
+        );
+        assert!(framework.iter().all(|event| event.agent.is_none()));
+
+        // 只有角色动作行、没有框架事件时计数为 0，旧动作行不能顶出序号。
+        let action_only = dir.join("actions.md");
+        std::fs::write(
+            &action_only,
+            "- 2026-12-18 12:00:03 [dev] 调用工具：读取 README.md\n",
+        )
+        .unwrap();
+        assert_eq!(event_count(&action_only), 0);
+        // 文件不存在时按 0 处理。
+        assert_eq!(event_count(&dir.join("missing.md")), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：轨迹条数必须能对上「SSE 事件的 seq」与「/activity 的绝对下标」。
     ///
     /// 同一会话会反复新建 reporter（每轮聊天、每个阶段各一个），序号必须接着
-    /// 磁盘上已有的事件数继续；从 0 重来会让前端把旧事件当成新事件重复计数。
+    /// 磁盘上已有的**框架事件**数继续；旧时间线里的角色动作行与多行续行不能
+    /// 参与计数，否则新事件的 seq 会比 `/activity` 的下标多出一截。
     #[test]
     fn timeline_seq_continues_from_file_and_counts_events() {
         let dir = temp_dir("seq");
+        let path = dir.join("timeline.md");
+        // 预置一份旧时间线：两条框架事件 + 一条带多行详情的角色动作。
+        std::fs::write(
+            &path,
+            "\
+# 任务时间线
+
+- 2026-12-18 12:00:00 [调度器] 旧信息
+- 2026-12-18 12:00:01 [pm] 思考过程 ⟪第一行
+- 中文列表项：多行思考详情里的第一条要点，长度远超二十字节
+- English list item that is long enough to trigger old slicing logic
+⟫
+- 2026-12-18 12:00:02 [警告] 旧警告
+",
+        )
+        .unwrap();
+        assert_eq!(event_count(&path), 2, "旧时间线只数框架事件");
+
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let reporter = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
-
         reporter.stage("阶段一");
         reporter.info("一条信息");
-        reporter.action("dev", "读取文件 README.md");
+        // 已有 2 条框架事件：新事件从 2 开始，和 /activity 的绝对下标一致。
+        let seqs: Vec<Option<u64>> = (0..2).map(|_| rx.try_recv().unwrap().seq).collect();
+        assert_eq!(seqs, vec![Some(2), Some(3)]);
+        assert_eq!(event_count(&path), 4);
 
-        let seqs: Vec<Option<u64>> = (0..3).map(|_| rx.try_recv().unwrap().seq).collect();
-        assert_eq!(seqs, vec![Some(0), Some(1), Some(2)]);
-
-        let path = dir.join("timeline.md");
-        assert_eq!(event_count(&path), 3, "空行与文件头不该被算成事件");
-
-        // 新 reporter 接着文件里的序号继续，不能从 0 重来。
+        // 新 reporter 接着文件里的框架事件数继续，不能从 0 重来，也不能把旧动作行算进去。
         let second = Reporter::with_bus(&dir, "task-9", bus.clone()).unwrap();
         second.info("第二轮");
-        assert_eq!(rx.try_recv().unwrap().seq, Some(3));
-        assert_eq!(event_count(&path), 4);
+        assert_eq!(rx.try_recv().unwrap().seq, Some(4));
+        assert_eq!(event_count(&path), 5);
 
         // 并发场景：后台长任务与 PM 聊天各持一个 reporter，发号器挂在总线上，
         // 两条流交错写入也不能发出重复序号（否则前端会把后一条当回放丢掉）。
@@ -474,38 +717,8 @@ mod tests {
         chat.info("聊天侧动作");
         job.info("任务侧动作");
         let interleaved: Vec<Option<u64>> = (0..2).map(|_| rx.try_recv().unwrap().seq).collect();
-        assert_eq!(interleaved, vec![Some(4), Some(5)]);
-        assert_eq!(event_count(&path), 6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 详情（原始命令）写在同一条事件的行尾，刷新后 `/activity` 必须原样拆回来：
-    /// 既不能多出一个事件把轨迹条数顶歪，也不能把命令弄丢或切坏。
-    #[test]
-    fn action_detail_round_trips_within_one_event() {
-        let dir = temp_dir("detail");
-        let bus = EventBus::new();
-        let reporter = Reporter::with_bus(&dir, "task-2", bus.clone()).unwrap();
-
-        let command = "cd \"F:/Project/demo\" && grep -n \"(x|y)\" sdk/GCCE.mk | head -20";
-        reporter.action_with_detail("dev", "查 GCCE 配置", Some(command));
-        reporter.action("dev", "普通的动作");
-
-        let path = dir.join("timeline.md");
-        assert_eq!(event_count(&path), 2, "带详情的一条仍然只算一个事件");
-
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let events: Vec<TimelineEvent> = raw
-            .lines()
-            .filter_map(|line| parse_line(line, "task-2"))
-            .collect();
-        assert_eq!(events.len(), 2);
-
-        assert_eq!(events[0].text, "查 GCCE 配置");
-        assert_eq!(events[0].detail.as_deref(), Some(command));
-        assert_eq!(events[1].text, "普通的动作");
-        assert!(events[1].detail.is_none(), "没有详情的事件不能凭空多出一块");
+        assert_eq!(interleaved, vec![Some(5), Some(6)]);
+        assert_eq!(event_count(&path), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
