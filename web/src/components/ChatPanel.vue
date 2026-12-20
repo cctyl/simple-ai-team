@@ -617,6 +617,21 @@ function clockOf(at: string): string {
   return at.match(/\d{2}:\d{2}:\d{2}/)?.[0] ?? '00:00:00'
 }
 
+/** 取带日期的本地时间 `YYYY-MM-DD HH:MM:SS`；只有时刻或 `—` 时返回空串。 */
+function fullStampOf(at: string): string {
+  const match = at.match(/(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/)
+  return match ? `${match[1]} ${match[2]}` : ''
+}
+
+/**
+ * 合并流排序键：优先完整日期时间，缺日期（旧数据或占位）时退回时刻。
+ * 跨午夜的会话必须按完整时间排，不能只比 `HH:MM:SS`，否则次日凌晨会被排到
+ * 前一天晚上之前（底部停在旧消息，PM 的交付汇报被埋进中间）。
+ */
+function sortStampOf(at: string): string {
+  return fullStampOf(at) || clockOf(at)
+}
+
 /** 会话内图片地址：缩略图与大图预览都走这个接口。 */
 function imageUrl(path: string): string {
   const id = props.task?.id ?? ''
@@ -647,7 +662,7 @@ function previewUrl(file: string): string {
 interface TraceRow {
   key: string
   time: string
-  /** 用于和聊天消息一起排序的时刻（HH:MM:SS）。 */
+  /** 用于和聊天消息一起排序的完整时间戳（`YYYY-MM-DD HH:MM:SS`）。 */
   stamp: string
   /** 行内那一句话：工具调用有描述时就是描述。 */
   text: string
@@ -669,7 +684,7 @@ interface TurnRow {
   key: string
   agent: RoleKey
   time: string
-  /** 排序用时刻（HH:MM:SS），取这一轮开始的时间。 */
+  /** 排序用完整时间戳（`YYYY-MM-DD HH:MM:SS`），取这一轮开始的时间。 */
   stamp: string
   state: TurnState
   summary: string
@@ -772,18 +787,18 @@ function agentLabel(agent: TraceRow['agent']): string {
 }
 
 const traceRows = computed<TraceRow[]>(() => {
-  // 阶段大标题在 timeline.md 里没有时刻（at 为「—」）；沿用上一条事件的时刻，
-  // 让它在合并后的对话流里仍停在正确的位置。
-  let lastClock = '00:00:00'
+  // 阶段大标题在 timeline.md 里没有时刻（at 为「—」）；沿用上一条事件的完整时刻，
+  // 让它跨天也能在合并流里停在正确的位置。
+  let lastStamp = sortStampOf(props.task?.createdAt ?? '')
   return props.events.map((event, index) => {
-    const clock = clockOf(event.at)
-    if (/\d{2}:\d{2}:\d{2}/.test(event.at)) lastClock = clock
+    const full = fullStampOf(event.at)
+    if (full) lastStamp = full
     return {
       // 绝对序号做 key：向上翻页后旧行的下标会整体后移，按 index 建 key 会让
       // 整段重新渲染，滚动位置也就跟着丢了。
       key: `s${props.traceStart + index}`,
       time: fmtTime(event.at),
-      stamp: /\d{2}:\d{2}:\d{2}/.test(event.at) ? clock : lastClock,
+      stamp: full || lastStamp,
       text: event.text,
       detail: event.detail ?? null,
       agent: eventRole(event),
@@ -997,7 +1012,7 @@ const roleFeed = computed<RoleFeedData>(() => {
       key,
       role: 'sys',
       time: fmtTime(at),
-      stamp: clockOf(at),
+      stamp: sortStampOf(at),
       text: trimmed,
       files: [],
       images: [],
@@ -1025,7 +1040,7 @@ const roleFeed = computed<RoleFeedData>(() => {
       key: `turn:${turns.length}:${turn.startAt}`,
       agent,
       time: turn.time,
-      stamp: clockOf(turn.startAt),
+      stamp: sortStampOf(turn.startAt),
       state,
       summary: turnSummary(state, turn.startAt, endAt),
       steps: turn.steps,
@@ -1046,7 +1061,7 @@ const roleFeed = computed<RoleFeedData>(() => {
   entries.forEach((entry, index) => {
     const at = typeof entry.at === 'string' ? entry.at : ''
     const time = fmtTime(at)
-    const stamp = clockOf(at)
+    const stamp = sortStampOf(at)
     const key = `r${index}-${at}`
     const type = typeof entry.type === 'string' ? entry.type : ''
     const text = entryTextOf(entry)
@@ -1273,7 +1288,7 @@ const chatRows = computed<ChatRow[]>(() => {
       key: `m${index}-${message.at}`,
       role: (message.role === 'event' ? 'sys' : message.role) as ChatRowRole,
       time: fmtTime(message.at),
-      stamp: message.at,
+      stamp: sortStampOf(message.at),
       text: message.text,
       files: message.files ?? [],
       images: message.images ?? [],
@@ -1288,7 +1303,7 @@ const chatRows = computed<ChatRow[]>(() => {
  * - 与对话事件（chat.jsonl 的 event 行）完全同文的系统事件只留对话里那条，避免重复。
  */
 const feedRows = computed<FeedItem[]>(() => {
-  const items: { feed: FeedItem; clock: string; order: number }[] = []
+  const items: { feed: FeedItem; sortKey: string; order: number }[] = []
   let order = 0
   // 与 chat.jsonl 同文的框架事件只显示一次（保留 chat 里那条）；
   // 开发/测试窗口没有 chat.jsonl 事件行时，只有 timeline 那份，不会误去重。
@@ -1305,27 +1320,21 @@ const feedRows = computed<FeedItem[]>(() => {
     chatRows.value.forEach((row) => {
       items.push({
         feed: { key: `c:${row.key}`, kind: 'chat', row },
-        clock: clockOf(row.stamp),
+        sortKey: sortStampOf(row.stamp),
         order: order++,
       })
     })
     roleFeed.value.turns.forEach((turn) => {
       items.push({
         feed: { key: `t:${turn.key}`, kind: 'turn', row: turn },
-        clock: turn.stamp,
+        sortKey: sortStampOf(turn.stamp),
         order: order++,
       })
     })
   } else {
     // 开发/测试：气泡 + 折叠轮次来自 transcript；框架事件同样从 timeline 直接穿插。
     roleFeed.value.feed.forEach((feed) => {
-      const clock =
-        feed.kind === 'chat'
-          ? clockOf(feed.row.stamp)
-          : feed.kind === 'turn'
-            ? feed.row.stamp
-            : clockOf(feed.row.stamp)
-      items.push({ feed, clock, order: order++ })
+      items.push({ feed, sortKey: sortStampOf(feed.row.stamp), order: order++ })
     })
   }
 
@@ -1340,11 +1349,11 @@ const feedRows = computed<FeedItem[]>(() => {
     }
     items.push({
       feed: { key: `t:${row.key}`, kind: 'trace', row },
-      clock: row.stamp,
+      sortKey: sortStampOf(row.stamp),
       order: order++,
     })
   })
-  items.sort((a, b) => a.clock.localeCompare(b.clock) || a.order - b.order)
+  items.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.order - b.order)
   return items.map((item) => item.feed)
 })
 

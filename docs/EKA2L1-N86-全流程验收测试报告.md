@@ -375,6 +375,14 @@
 - 独立测试角色主要依据既有截图/日志 + 1 次冷启动，未重跑 13 项；在“收口口径+证据边界”下是合理的，但独立测试的“独立复跑”程度有限；TEST-1 已如实写明证据版本边界。
 - 交付摘要 `DELIVERY.md` 中“打回次数：0”仅统计最终清单轮次（重排后 rejectCount 清零），**不代表全过程无打回**；实际 REVIEW-2/3/4 不通过、反思 1 次。报告/读者应以 REVIEW 历史为准，建议 DELIVERY 保留历史打回数或注明口径。
 
+### 8.12 交付后发现并修复：跨午夜合并流排序导致 PM 总结“看不见”
+
+- 现象（lead 复核时发现，用户截图）：滚动条已在最底部，但右侧「我发过的话」坐标条当前项停在中间，PM 交付总结看不到，看起来像“没滚到底”。实际滚动条确实在渲染内容的底部，但底部是前一天 21:20 的回复，不是最新消息。
+- 根因：会话跨午夜（12-19 20:46 创建，12-20 05:20 交付）。前端把 `chat.jsonl` 与 `timeline.md` 合并成一条流时只按 `HH:MM:SS` 排序；次日 00:00–05:20 被排到前一天 21:xx 之前，最晚时刻 21:20 成了底部。PM 总结实际已写入 `chat.jsonl`（`2026-12-20 05:20:36`）并在 DOM 中；坐标条按 `chat.jsonl` 顺序显示，当前态又取自 DOM 底部，二者矛盾。`/activity` 返回的 `at` 也只有 `HH:MM:SS`，丢失日期。
+- 修复：`TimelineEvent.at` 改为完整 `YYYY-MM-DD HH:MM:SS`（历史 `timeline.md` 解析与实时 SSE 一致）；前端合并流按完整时间排序，阶段标题沿用上一条完整时刻；Android 轨迹时间改用 `TimeFmt.clock()` 显示。新增 timeline 单测 2 条与 `T-V05`。
+- 验证：`cargo test` 208 通过、`npm run build` 通过、Android `compileDebugKotlin` 通过；重启后 `task-27-20261219-204602` 底部为 05:20 总结、坐标条第 9 条高亮、滚动条在底部；点第 8 条 /「回到最新」/ 切同日会话 / 切回均正常；无 console error。证据：`docs/evidence/chat-cross-day-20261220/`。
+- 边界：本轮未重建 Android APK；旧包仍按旧 `event.at` 直接显示，连新后端会在轨迹页显示完整日期，重新构建安装后恢复为 `HH:MM`。本次只修展示排序，不改任务数据/状态。
+
 ## 9. 遗留与风险
 
 ### 9.1 19 项非卡死异常（未复测，原状）
@@ -411,7 +419,7 @@
 - **最终 APK 证据边界**：43/46/47 仅在修复集 APK 通过；19 项未复测；24/28/09/38/45 失败证据主要来自修复集 APK（lead 复验 24/28）。完整回归需重跑。
 - **诊断代码**：`TASK27_DIAG_ENABLED=false`，但 epoc.cpp 等仍有大量历史诊断/条件分支（+3343 行）；可能影响性能/可读性/未来合并。
 - **交付摘要打回数**：`DELIVERY.md` 写“打回 0 次”是重排后计数；全过程实际 3 次不通过+1 次反思；见 §8.11。
-- **框架**：AC/TC 同步缺口（§8.8）、注入式用户消息（§8.9）、追问绕过用户确认（§8.1）、时间盒靠用户（§8.7）；均未在 simple-ai-team 修改；本报告仅观察与建议。
+- **框架**：AC/TC 同步缺口（§8.8）、注入式用户消息（§8.9）、追问绕过用户确认（§8.1）、时间盒靠用户（§8.7）；均未在 simple-ai-team 修改；本报告仅观察与建议。交付后发现并已修复的跨午夜合并流排序问题见 §8.12。
 
 ## 10. 证据索引
 
@@ -427,6 +435,7 @@
 | 最终报告/检查/测试/交付 | `report/FINAL.md`、`report/REPORT-5/6.md`、`report/REVIEW-5/6.md`、`report/TEST-1.md`、`report/DELIVERY.md`、`docs/ACCEPTANCE.md`、`docs/TESTS.md`、`docs/HANDOFF.md` |
 | 框架反思/用户口吻注入 | `chat.jsonl` 04:42:02 `role=user, injected=true`；`REVIEW-4.md` 决策依据；`lead-notes.md` §7 |
 | 统一测试用例 | `docs/testcases/EKA2L1-N86-全流程验收-测试用例.md`（新增专项）；`docs/testcases/测试用例清单.md`（AA 组 + 专项索引） |
+| 交付后 UI 排序修复（跨午夜） | `docs/evidence/chat-cross-day-20261220/`（`lead-notes.md`、`before-user-screenshot.png`、`before-repro-1204.png`、`after-fix-1204.png`、`after-fix-1920.png`、`before/after-activity-sample.json`） |
 
 ## 11. 附：模型、会话与关键命令
 

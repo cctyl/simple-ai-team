@@ -1460,7 +1460,7 @@ private fun TraceRow(event: ActivityEventDto, onDetail: (ActivityEventDto) -> Un
                     Spacer(Modifier.width(6.dp))
                 }
                 Text(
-                    text = event.at,
+                    text = TimeFmt.clock(event.at),
                     fontSize = 9.5.sp,
                     color = colors.textTertiary,
                 )
@@ -1525,7 +1525,7 @@ private fun EventDetailSheet(event: ActivityEventDto, onDismiss: () -> Unit) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("事件详情", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = colors.text)
                     Text(
-                        listOfNotNull(agentLabel(event.agent), event.at).joinToString(" · "),
+                        listOfNotNull(agentLabel(event.agent), TimeFmt.clock(event.at)).joinToString(" · "),
                         fontSize = 10.5.sp,
                         color = colors.textTertiary,
                     )

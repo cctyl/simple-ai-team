@@ -16,6 +16,8 @@ use tokio::sync::broadcast;
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEvent {
     pub task_id: String,
+    /// 本地时间戳：事件为 `YYYY-MM-DD HH:MM:SS`（与 `chat.jsonl` 同格式，前端可跨天排序），
+    /// 从时间线解析出的阶段标题没有时刻，固定为 `—`（由前端沿用上一条事件的时刻）。
     pub at: String,
     /// stage / info / warn / error / action（仅旧时间线兼容）/ chat / sync / event
     pub kind: String,
@@ -65,11 +67,15 @@ fn split_detail(body: &str) -> (&str, Option<&str>) {
     (body[..start].trim_end(), Some(detail.trim()))
 }
 
-/// 严格解析事件行前缀 `- YYYY-MM-DD HH:MM:SS `，返回 `(HH:MM:SS, 正文)`。
+/// 严格解析事件行前缀 `- YYYY-MM-DD HH:MM:SS `，返回 `(YYYY-MM-DD HH:MM:SS, 正文)`。
 ///
 /// 只接受零填充的 ASCII 数字、固定分隔符与合法日期时间；先按字节校验形状再切片，
 /// 时间戳区间全是 ASCII，切点必然落在字符边界上。旧时间线里多行思考详情的续行
 /// （以 `- ` 开头的中文/英文列表项、普通正文行等）与空行都不会匹配，更不会 panic。
+///
+/// 必须保留日期：同一会话可能跨午夜（例如 20:46 创建、次日 05:20 交付），前端把
+/// 聊天记录与时间线合并成一条流时要按完整时间排序；只给时刻会让次日凌晨的消息排到
+/// 前一天晚上之前。
 fn parse_event_prefix(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix("- ")?;
     let bytes = rest.as_bytes();
@@ -106,7 +112,7 @@ fn parse_event_prefix(line: &str) -> Option<(&str, &str)> {
     if body.trim().is_empty() {
         return None;
     }
-    Some((&rest[11..19], body))
+    Some((&rest[..19], body))
 }
 
 /// 解析 `timeline.md` 的一行，返回 `None` 表示这行不是事件。
@@ -315,7 +321,7 @@ impl Reporter {
         };
         bus.publish(TimelineEvent {
             task_id: task_id.clone(),
-            at: Local::now().format("%H:%M:%S").to_string(),
+            at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: kind.to_string(),
             agent: agent.map(str::to_string),
             text: text.to_string(),
@@ -414,7 +420,7 @@ impl Reporter {
         };
         bus.publish(TimelineEvent {
             task_id: task_id.clone(),
-            at: Local::now().format("%H:%M:%S").to_string(),
+            at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: "sync".to_string(),
             agent: None,
             text: "对话已更新".to_string(),
@@ -477,7 +483,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 合法事件行的输出形状保持不变：`at` 是 `HH:MM:SS`，stage 的 `at` 为 `—`。
+    /// 合法事件行的输出形状：`at` 保留完整日期时间（跨天排序用），stage 的 `at` 为 `—`。
     #[test]
     fn parses_framework_events_with_stable_shape() {
         let stage = parse_line("## 阶段 2/3：开发实现", "task-1").expect("阶段标题应解析");
@@ -492,7 +498,7 @@ mod tests {
             "task-1",
         )
         .expect("信息行应解析");
-        assert_eq!(info.at, "12:30:11");
+        assert_eq!(info.at, "2026-12-18 12:30:11");
         assert_eq!(info.kind, "info");
         assert!(info.agent.is_none());
         assert_eq!(info.text, "派工单已写入：assign/ASSIGN.md");
@@ -501,7 +507,7 @@ mod tests {
 
         let warn = parse_line("- 2026-12-18 12:30:12 [警告] 模型不在可选列表", "task-1")
             .expect("警告行应解析");
-        assert_eq!(warn.at, "12:30:12");
+        assert_eq!(warn.at, "2026-12-18 12:30:12");
         assert_eq!(warn.kind, "warn");
         assert!(warn.agent.is_none());
         assert!(warn.is_framework_event());
@@ -524,6 +530,48 @@ mod tests {
         assert!(parse_line("- ２０２６-12-18 12:30:14 [调度器] 全角数字", "task-1").is_none());
     }
 
+    /// 回归：跨午夜的会话必须保留日期，否则前端按时刻合并时会把次日 05:20 排到
+    /// 前一天 21:20 之前，底部停在旧消息、PM 交付汇报被埋进中间。
+    #[test]
+    fn event_timestamps_keep_date_for_cross_midnight_ordering() {
+        let evening = parse_line("- 2026-12-19 21:20:00 [调度器] 开发开始实现", "task-1")
+            .expect("晚间事件应解析");
+        let after_midnight = parse_line("- 2026-12-20 05:20:36 [调度器] 交付摘要", "task-1")
+            .expect("次日凌晨事件应解析");
+        assert_eq!(evening.at, "2026-12-19 21:20:00");
+        assert_eq!(after_midnight.at, "2026-12-20 05:20:36");
+        assert!(
+            evening.at < after_midnight.at,
+            "跨天必须按完整日期时间排序，而不是只比时刻"
+        );
+    }
+
+    /// 实时 SSE 事件与 `/activity` 历史事件必须同一格式：都带完整日期，前端才能把
+    /// 实时追加的新消息和重读出来的旧消息排进同一个跨天时间轴。
+    #[test]
+    fn live_events_use_full_date_timestamps() {
+        let dir = temp_dir("live-at");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let reporter = Reporter::with_bus(&dir, "task-1", bus.clone()).unwrap();
+        reporter.info("实时信息");
+        let live = rx.try_recv().expect("必须收到实时事件");
+        assert_eq!(live.at.len(), 19, "实时事件应带完整日期：{}", live.at);
+        assert_eq!(&live.at[4..5], "-", "日期部分应为 YYYY-MM-DD：{}", live.at);
+        assert_eq!(&live.at[10..11], " ", "日期与时刻之间应有空格：{}", live.at);
+
+        // 写进文件再读回来，时刻必须与实时事件一致（只是阶段标题保持 `—`）。
+        let raw = std::fs::read_to_string(dir.join("timeline.md")).unwrap();
+        let line = raw
+            .lines()
+            .find(|line| line.contains("实时信息"))
+            .expect("信息应已写入 timeline.md");
+        let parsed = parse_line(line, "task-1").expect("刚写入的事件应能读回");
+        assert_eq!(parsed.at, live.at);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 旧时间线里的角色动作行仍可解析（供兼容），但不属于框架事件；行尾详情照旧拆回。
     #[test]
     fn legacy_role_actions_parse_but_are_not_framework_events() {
@@ -532,7 +580,7 @@ mod tests {
             "- 2026-12-18 12:30:11 [dev] 查 GCCE 配置 {DETAIL_OPEN}{command}{DETAIL_CLOSE}"
         );
         let event = parse_line(&line, "task-2").expect("旧动作行应能解析");
-        assert_eq!(event.at, "12:30:11");
+        assert_eq!(event.at, "2026-12-18 12:30:11");
         assert_eq!(event.kind, "action");
         assert_eq!(event.agent.as_deref(), Some("dev"));
         assert!(!event.is_framework_event());
@@ -610,7 +658,7 @@ Let me write it.⟫
             .as_ref()
             .expect("详情结束后的下一条框架事件应正常解析");
         assert_eq!(last.kind, "info");
-        assert_eq!(last.at, "12:35:45");
+        assert_eq!(last.at, "2026-12-18 12:35:45");
         assert!(last.is_framework_event());
     }
 

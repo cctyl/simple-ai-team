@@ -344,7 +344,7 @@ impl AppState {
     fn publish_chat_event(&self, id: &str, text: String) {
         self.bus.publish(TimelineEvent {
             task_id: id.to_string(),
-            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: "chat".to_string(),
             agent: Some("pm".to_string()),
             text,
@@ -361,7 +361,7 @@ impl AppState {
     fn publish_sync_event(&self, id: &str) {
         self.bus.publish(TimelineEvent {
             task_id: id.to_string(),
-            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: "sync".to_string(),
             agent: None,
             text: "对话已更新".to_string(),
@@ -399,7 +399,7 @@ impl AppState {
     fn publish_notice(&self, id: &str, text: String) {
         self.bus.publish(TimelineEvent {
             task_id: id.to_string(),
-            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: "info".to_string(),
             agent: None,
             text,
@@ -471,7 +471,7 @@ impl AppState {
         };
         self.bus.publish(TimelineEvent {
             task_id: id.to_string(),
-            at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             kind: "info".to_string(),
             agent: None,
             text: format!("已受理{by}的停止请求（{target}），进程正在安全终止"),
@@ -4133,7 +4133,7 @@ fn register_intent(
             app.publish_sync_event(id);
             app.bus.publish(crate::timeline::TimelineEvent {
                 task_id: id.to_string(),
-                at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 kind: "event".to_string(),
                 agent: Some("pm".to_string()),
                 text: text.to_string(),

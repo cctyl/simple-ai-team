@@ -7,7 +7,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 
-/** 后端时间都是本地时间字符串（`yyyy-MM-dd HH:mm:ss`）；时间线事件只有 `HH:mm:ss`。 */
+/** 后端时间都是本地时间字符串（`yyyy-MM-dd HH:mm:ss`）；时间线阶段标题的 `—` 无时刻。 */
 object TimeFmt {
     private val full = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val dateOnly = DateTimeFormatter.ofPattern("yyyy-MM-dd")
