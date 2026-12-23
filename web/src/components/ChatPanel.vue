@@ -2,12 +2,15 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   api,
-  type ActivityEvent,
   type ChatDraftImage,
   type ChatMessage,
   type PromptRecord,
+  type RoleBubble,
+  type RoleFeedState,
   type RoleKey,
   type RoleSessionSnapshot,
+  type RoleStep,
+  type RoleTurn,
   type SlashCommand,
   type Task,
 } from '../api'
@@ -15,12 +18,13 @@ import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
 import SessionAgents from './SessionAgents.vue'
+import TurnSteps from './TurnSteps.vue'
 
 const props = defineProps<{
   task: Task | null
   /** 当前窗口对应的角色：PM / 开发 / 测试共用这一套界面，只是数据源不同。 */
   role?: RoleKey
-  /** 当前角色的 ACP 会话快照（状态、命令、配置、模式、用量、transcript）。 */
+  /** 当前角色的 ACP 会话快照（状态、命令、配置、模式、用量）。 */
   snapshot?: RoleSessionSnapshot | null
   /** 角色会话快照拉取中。 */
   roleLoading?: boolean
@@ -28,14 +32,11 @@ const props = defineProps<{
   liveText?: string
   liveThought?: string
   messages: ChatMessage[]
-  /** 动作流水的当前窗口（后端按绝对序号分段取回，不是整条时间线）。 */
-  events: ActivityEvent[]
-  /** 整条时间线的事件总数：面板上的「轨迹 N 条」只增不减。 */
-  traceTotal: number
-  /** `events[0]` 在整条时间线里的绝对序号。 */
-  traceStart: number
-  /** 轨迹正在翻页（挡住滚动期间的重复请求）。 */
-  traceLoading: boolean
+  /**
+   * 角色窗口数据：按轮折叠的轨迹 + 气泡（服务端已把时间线事件并入轮次步骤），
+   * App 层负责加载、增量合并与单轮步骤的按需展开。
+   */
+  feed?: RoleFeedState | null
   /**
    * 提示词注入记录整表：框架每次给 PM / 开发注入提示词的完整档案。
    * 切到「提示词」页签时由上层重拉，这里只做展示与本地筛选。
@@ -84,11 +85,12 @@ const emit = defineEmits<{
   newSession: []
   /** 目标模式已开启：交给上层刷新会话快照。 */
   goalStarted: []
-  /** 轨迹向上 / 向下滚动换页：交给上层按绝对序号补一页。 */
-  traceOlder: []
-  traceNewer: []
-  /** 「回到最新」时窗口不在尾部：让上层直接取最后一页。 */
-  traceLatest: []
+  /** 展开某轮时默认拉取最后一页 50 条步骤。 */
+  ensureTurnSteps: [turnId: string]
+  /** 翻步骤页：按 offset 取那一页 50 条。 */
+  loadTurnSteps: [payload: { turnId: string; offset: number }]
+  /** 向上翻更早的轮次（窗口还没读到 transcript 开头）。 */
+  loadOlderTurns: []
   /** 切到「提示词」页签：交给上层重拉注入记录整表（记录只增不减）。 */
   loadPrompts: []
 }>()
@@ -464,13 +466,13 @@ const compactDisabled = computed(() => {
     return !(
       props.task.devSessionId ||
       snapshot.value?.connected ||
-      (snapshot.value?.transcript?.length ?? 0) > 0
+      (props.feed?.feed.turns.length ?? 0) > 0
     )
   }
   return !(
     props.task.testSessionId ||
     snapshot.value?.connected ||
-    (snapshot.value?.transcript?.length ?? 0) > 0
+    (props.feed?.feed.turns.length ?? 0) > 0
   )
 })
 const compactTitle = computed(() => {
@@ -672,28 +674,46 @@ interface TraceRow {
   kind: string
   /** 详情弹窗里第二段的标题：命令 / 思考内容 / 完整指令…… */
   detailLabel?: string
+  /** 有没有可取的详情（工具 rawInput/rawOutput、思考正文等）。 */
+  hasDetail?: boolean
+  /** 详情条目的 transcript 偏移：点开时按需回读。 */
+  offsets?: number[]
+  /** 按需加载的详情是否被后端截断（64KB 上限）。 */
+  detailTruncated?: boolean
 }
 
 type TurnState = 'running' | 'done' | 'failed' | 'cancelled'
 
 /**
- * 一轮角色执行：把这一轮里的思考、工具调用、框架指令等收进一个默认折叠的块。
- * 块头显示「已完成，用时 X」；展开后每一条步骤还可以再展开看详情。
+ * 一轮角色执行：把这一轮里的思考、工具调用、框架指令等收进一个块。
+ * 运行中的这一轮默认展开步骤列表（每步一行），结束后折叠成「已完成，用时 X」；
+ * 点某一步那一行才展开这一步的详情。
  */
 interface TurnRow {
   key: string
   agent: RoleKey
   time: string
-  /** 排序用完整时间戳（`YYYY-MM-DD HH:MM:SS`），取这一轮开始的时间。 */
+  /** 排序用完整时间戳（`YYYY-MM-DD HH:MM:SS`）：完成后取结束时间，让整轮轨迹落在收尾位置。 */
   stamp: string
+  startAt: string
+  endAt?: string
   state: TurnState
   summary: string
   steps: TraceRow[]
+  /** 运行中步骤原地更新时递增，驱动步骤窗口刷新（折叠时不需要渲染）。 */
+  version: number
+  /** 该轮有 tool/thought 步骤需要按页向 /steps 取（不是一次拿整轮）。 */
+  stepRemote?: boolean
+  stepOffset?: number
+  stepTotal?: number
+  stepsLoading?: boolean
+  stepError?: string | null
 }
 
-/** 折叠状态的 key 都带轮次/条目定位，切会话或切角色时清空，默认全部收起。 */
+/** 折叠状态的 key 都带轮次/条目定位，切会话或切角色时清空；运行中的轮次会自动展开。 */
 const openTurns = reactive<Record<string, boolean>>({})
-const openSteps = reactive<Record<string, boolean>>({})
+/** 上一帧每轮的状态：只用来判断「刚进入 running / 刚从 running 结束」。 */
+const turnSeenStates = new Map<string, TurnState>()
 
 function isTurnOpen(key: string): boolean {
   return Boolean(openTurns[key])
@@ -701,24 +721,30 @@ function isTurnOpen(key: string): boolean {
 
 function toggleTurn(key: string): void {
   openTurns[key] = !openTurns[key]
+  maybeEnsureTurnSteps(key)
 }
 
-function stepOpenKey(turnKey: string, step: TraceRow): string {
-  return `${turnKey}::${step.key}`
-}
-
-function isStepOpen(turnKey: string, step: TraceRow): boolean {
-  return Boolean(openSteps[stepOpenKey(turnKey, step)])
-}
-
-function toggleStep(turnKey: string, step: TraceRow): void {
-  const key = stepOpenKey(turnKey, step)
-  openSteps[key] = !openSteps[key]
+/** 展开的这一轮需要步骤页（有 tool/thought）但还没有窗口：让上层拉最后一页 50 条。 */
+function maybeEnsureTurnSteps(key: string): void {
+  if (!openTurns[key]) return
+  const state = props.feed
+  const turn = state?.feed.turns.find((item) => item.id === key)
+  if (!state || !turn || turn.stepCount <= turn.steps.length) return
+  const win = state.stepWindows[key]
+  if (win?.loading || win?.error) return
+  if (!win) {
+    emit('ensureTurnSteps', key)
+    return
+  }
+  // 运行中轮次步数增长且当前停留在末尾：自动刷新最后一页。
+  if (win.total !== turn.stepCount && win.offset + win.steps.length >= win.total) {
+    emit('ensureTurnSteps', key)
+  }
 }
 
 function clearOpenState(): void {
   for (const key of Object.keys(openTurns)) delete openTurns[key]
-  for (const key of Object.keys(openSteps)) delete openSteps[key]
+  turnSeenStates.clear()
 }
 
 /** 轨迹行只占一行，完整内容在弹窗里看（命令、文件路径常常很长）。 */
@@ -744,9 +770,32 @@ function kindLabel(kind: string): string {
   return KIND_LABEL[kind] ?? kind
 }
 
+const traceDetailLoading = ref(false)
+
 function openTrace(row: TraceRow) {
   traceDetail.value = row
   copied.value = false
+  void maybeFetchStepDetail(row)
+}
+
+/** 工具/思考步骤的详情不带在列表里：点开时按条目偏移回读原文。 */
+async function maybeFetchStepDetail(row: TraceRow): Promise<void> {
+  const id = props.task?.id
+  if (!id || row.detail || !row.hasDetail || !row.offsets?.length) return
+  traceDetailLoading.value = true
+  try {
+    const res = await api.getRoleStepDetail(id, roleKey.value, row.offsets)
+    if (traceDetail.value === row) {
+      row.detail = res.text || '（无详情内容）'
+      row.detailTruncated = res.truncated
+    }
+  } catch (error) {
+    if (traceDetail.value === row) {
+      row.detail = `详情加载失败：${error instanceof Error ? error.message : String(error)}`
+    }
+  } finally {
+    traceDetailLoading.value = false
+  }
 }
 
 function closeTrace() {
@@ -774,519 +823,92 @@ async function copyTrace() {
  * 其余事件为空（框架发起，如派工单写入、拉起子进程），显示成中性的「框架」，
  * 不再兜底归给 PM。旧 `timeline.md` 回放里可能还是中文「开发」，一并兼容。
  */
-function eventRole(event: { agent?: string | null }): 'pm' | 'dev' | 'test' | 'frame' {
-  const raw = (event.agent ?? '').trim().toLowerCase()
-  if (raw === 'dev' || raw === '开发') return 'dev'
-  if (raw === 'test' || raw === '测试') return 'test'
-  if (raw === 'pm') return 'pm'
-  return 'frame'
-}
-
 function agentLabel(agent: TraceRow['agent']): string {
   return agent === 'dev' ? 'DEV' : agent === 'test' ? 'TEST' : agent === 'pm' ? 'PM' : 'SYS'
 }
 
-const traceRows = computed<TraceRow[]>(() => {
-  // 阶段大标题在 timeline.md 里没有时刻（at 为「—」）；沿用上一条事件的完整时刻，
-  // 让它跨天也能在合并流里停在正确的位置。
-  let lastStamp = sortStampOf(props.task?.createdAt ?? '')
-  return props.events.map((event, index) => {
-    const full = fullStampOf(event.at)
-    if (full) lastStamp = full
-    return {
-      // 绝对序号做 key：向上翻页后旧行的下标会整体后移，按 index 建 key 会让
-      // 整段重新渲染，滚动位置也就跟着丢了。
-      key: `s${props.traceStart + index}`,
-      time: fmtTime(event.at),
-      stamp: full || lastStamp,
-      text: event.text,
-      detail: event.detail ?? null,
-      agent: eventRole(event),
-      kind: event.kind,
-    }
-  })
-})
-
 type FeedItem =
   | { key: string; kind: 'chat'; row: ChatRow }
   | { key: string; kind: 'turn'; row: TurnRow }
-  | { key: string; kind: 'trace'; row: TraceRow }
-
-function entryTextOf(entry: Record<string, unknown>): string {
-  return typeof entry.text === 'string' ? entry.text : ''
-}
-
-function planEntriesOf(entry: Record<string, unknown>): Array<Record<string, unknown>> {
-  const raw = entry.entries
-  return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : []
-}
-
-function toolContentTextOf(entry: Record<string, unknown>): string {
-  const content = entry.content
-  if (!content) return ''
-  const collect = (value: unknown): string => {
-    if (typeof value === 'string') return value
-    if (Array.isArray(value)) return value.map(collect).join('\n')
-    if (value && typeof value === 'object') {
-      const obj = value as Record<string, unknown>
-      if (typeof obj.text === 'string') return obj.text
-      if (obj.content !== undefined) return collect(obj.content)
-      return JSON.stringify(obj)
-    }
-    return ''
-  }
-  return collect(content).trim()
-}
-
-function briefLine(text: string, max = 90): string {
-  const line =
-    text
-      .split('\n')
-      .map((item) => item.trim())
-      .find(Boolean) ?? ''
-  return line.length > max ? `${line.slice(0, max)}…` : line
-}
-
-/** 解析 `YYYY-MM-DD HH:MM:SS`（本地时间）；拿不到返回 0。 */
-function stampMs(at: string): number {
-  const m = at.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/)
-  if (!m) return 0
-  return new Date(
-    Number(m[1]),
-    Number(m[2]) - 1,
-    Number(m[3]),
-    Number(m[4]),
-    Number(m[5]),
-    Number(m[6]),
-  ).getTime()
-}
-
-/** 12 分 49 秒 / 1 小时 23 分 9 秒。 */
-function formatElapsed(startAt: string, endAt: string): string {
-  const start = stampMs(startAt)
-  const end = stampMs(endAt)
-  if (!start || !end || end < start) return ''
-  let sec = Math.round((end - start) / 1000)
-  const h = Math.floor(sec / 3600)
-  sec -= h * 3600
-  const m = Math.floor(sec / 60)
-  sec -= m * 60
-  if (h > 0) return `${h} 小时 ${m} 分 ${sec} 秒`
-  if (m > 0) return `${m} 分 ${sec} 秒`
-  return `${sec} 秒`
-}
-
-function turnSummary(state: TurnState, startAt: string, endAt?: string): string {
-  const elapsed = endAt ? formatElapsed(startAt, endAt) : ''
-  const suffix = elapsed ? `，用时 ${elapsed}` : ''
-  if (state === 'done') return `已完成${suffix}`
-  if (state === 'failed') return `失败${suffix}`
-  if (state === 'cancelled') return `已取消${suffix}`
-  return '执行中…'
-}
-
-/** 工具步骤的动词：bash/execute 类说「执行命令」，读写类说对应动作。 */
-function toolActionName(kind: string): string {
-  switch (kind) {
-    case 'execute':
-      return '执行命令'
-    case 'read':
-      return '读取文件'
-    case 'write':
-      return '写入文件'
-    case 'edit':
-      return '编辑文件'
-    default:
-      return '调用工具'
-  }
-}
-
-function toolStepText(title: string, kind: string, status: string): string {
-  const head = toolActionName(kind)
-  const summary = title ? ` · ${briefLine(title, 60)}` : ''
-  const tail =
-    status === 'failed'
-      ? '（失败）'
-      : status === 'in_progress'
-        ? '（执行中）'
-        : status === 'pending'
-          ? '（等待中）'
-          : ''
-  return `${head}${summary}${tail}`
-}
 
 /**
- * 工具步骤的一行摘要：ACP 的 `title` 常常只是工具名（read/write/bash），
- * 这时优先用 rawInput 里的路径/命令，避免出现「读取文件 · read」这种没信息量的行。
+ * 后端 `/turns` 已经把时间线事件、框架指令、压缩通知等并入轮次步骤；
+ * 这里只做三件薄事：把 DTO 轮次映射成行对象、按时间把气泡和轮次排成一条流、
+ * 运行中的轮次固定贴底（新步骤持续追加，不被中途的事件顶上去）。
  */
-function toolSummaryOf(meta: {
-  title: string
-  kind: string
-  path: string
-  command: string
-}): string {
-  const title = meta.title.trim()
-  const generic =
-    !title ||
-    title === meta.kind ||
-    title === 'bash' ||
-    title === 'read' ||
-    title === 'write' ||
-    title === 'edit'
-  if (!generic) return title
-  if (meta.kind === 'execute' && meta.command.trim()) return meta.command.trim()
-  if (meta.path.trim()) return meta.path.trim().split(/[\\/]/).pop() || meta.path.trim()
-  return ''
+function stepDetailLabel(kind: string): string {
+  if (kind === 'thought') return '思考内容'
+  if (kind === 'tool') return '工具详情'
+  if (kind === 'command') return '完整指令'
+  if (kind === 'brief') return '角色规则正文'
+  if (kind === 'plan') return '计划条目'
+  return '系统事件'
 }
 
-interface RoleFeedData {
-  feed: FeedItem[]
-  chat: ChatRow[]
-  turns: TurnRow[]
+/** 服务端的步骤 DTO → 轨迹行：详情按需取（offsets 回读），内联 detail 只带事件。 */
+function stepRow(step: RoleStep): TraceRow {
+  return {
+    key: step.id,
+    time: fmtTime(step.at),
+    stamp: sortStampOf(step.at),
+    text: step.text,
+    detail: step.detail ?? null,
+    detailLabel: stepDetailLabel(step.kind),
+    agent: (['pm', 'dev', 'test', 'frame'].includes(step.agent) ? step.agent : 'frame') as TraceRow['agent'],
+    kind: step.kind,
+    hasDetail: step.hasDetail,
+    offsets: step.offsets ?? [],
+  }
 }
 
-/**
- * 角色窗口的数据源（三角色统一）：
- *
- * - 对话：用户 / 角色回复 → 气泡。开发、测试来自 ACP transcript；PM 的气泡来自
- *   chat.jsonl（这里只负责 PM 的折叠过程，不重复产出 PM 的用户/回复气泡）。
- * - 角色过程：思考、工具调用、框架指令、角色规则、执行计划 → 按「轮」收进一个
- *   TurnRow，默认折叠；工具调用按 toolCallId 合并，一次调用只占一行。
- * - 会话事件（会话建立/恢复、通知、压缩、失败/取消）→ 直接的系统行，不折叠。
- */
-const roleFeed = computed<RoleFeedData>(() => {
-  const feed: FeedItem[] = []
-  const chat: ChatRow[] = []
-  const turns: TurnRow[] = []
-  const entries = (snapshot.value?.transcript ?? []) as Array<Record<string, unknown>>
-  const agent = roleKey.value
+/** 服务端轮次 DTO → 折叠轮行；有 tool/thought 的轮次只带当前 50 条步骤页。 */
+function turnRow(turn: RoleTurn): TurnRow {
+  const state = props.feed
+  const endAt = turn.endAt || turn.startAt
+  const remote = turn.stepCount > turn.steps.length
+  const win = state?.stepWindows[turn.id]
+  return {
+    key: turn.id,
+    agent: roleKey.value,
+    time: fmtTime(endAt),
+    stamp: sortStampOf(endAt),
+    startAt: turn.startAt,
+    endAt: turn.endAt ?? undefined,
+    state: turn.state as TurnState,
+    summary: turn.summary,
+    steps: remote ? (win?.steps ?? []).map(stepRow) : turn.steps.map(stepRow),
+    version: turn.stepCount,
+    stepRemote: remote,
+    stepOffset: remote ? (win?.offset ?? 0) : 0,
+    stepTotal: remote ? Math.max(win?.total ?? 0, turn.stepCount) : turn.stepCount,
+    stepsLoading: remote ? (win?.loading ?? false) : false,
+    stepError: remote ? (win?.error ?? null) : null,
+  }
+}
 
-  // pi-acp 把 rawInput/rawOutput 分散在 tool_call_update 里（tool_call 本身常常没有），
-  // 先按 toolCallId 汇总，合并后的工具步骤都能拿到完整命令/输出。
-  const toolRaw = new Map<string, string[]>()
-  for (const e of entries) {
-    if (e.type !== 'tool_call' && e.type !== 'tool_call_update') continue
-    const tid = typeof e.toolCallId === 'string' ? e.toolCallId : ''
-    if (!tid) continue
-    const acc = toolRaw.get(tid) ?? []
-    for (const field of ['rawInput', 'rawOutput'] as const) {
-      const value = e[field]
-      if (value === undefined || value === null || value === '') continue
-      const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
-      if (text && !acc.includes(text)) acc.push(text)
-    }
-    toolRaw.set(tid, acc)
-  }
-  const toolDetailOf = (entry: Record<string, unknown>): string => {
-    const contentDetail = toolContentTextOf(entry)
-    const tid = typeof entry.toolCallId === 'string' ? entry.toolCallId : ''
-    const rawDetail = (tid ? toolRaw.get(tid) : undefined)?.join('\n') ?? ''
-    // terminal 占位不是有效详情；有 rawInput/rawOutput 时优先给真实命令/路径/输出。
-    if (contentDetail && !/"terminalId"/.test(contentDetail)) return contentDetail
-    return rawDetail || contentDetail
-  }
-
-  interface TurnBuild {
-    startAt: string
-    time: string
-    steps: TraceRow[]
-    toolIndex: Map<string, TraceRow>
-  }
-  let current: TurnBuild | null = null
-  // brief 通常先于本轮 user 提示出现：先挂起，等这一轮开始时放进折叠块。
-  let pendingSteps: TraceRow[] = []
-  // 工具步骤的标题/类型/状态/路径/命令会分散在 tool_call 与后续 update 里，单独记一份。
-  const stepMeta = new WeakMap<
-    TraceRow,
-    { title: string; kind: string; status: string; path: string; command: string }
-  >()
-
-  const pushChat = (row: ChatRow) => {
-    chat.push(row)
-    feed.push({ key: `c:${row.key}`, kind: 'chat', row })
-  }
-  const pushSys = (value: string, key: string, at: string) => {
-    const trimmed = value.trim()
-    if (!trimmed) return
-    pushChat({
-      key,
-      role: 'sys',
-      time: fmtTime(at),
-      stamp: sortStampOf(at),
-      text: trimmed,
-      files: [],
-      images: [],
-    })
-  }
-  const ensureTurn = (at: string): TurnBuild => {
-    if (!current) {
-      current = { startAt: at, time: fmtTime(at), steps: [], toolIndex: new Map() }
-      if (pendingSteps.length) {
-        current.steps.push(...pendingSteps)
-        pendingSteps = []
-      }
-    }
-    return current
-  }
-  const addStep = (step: TraceRow, at: string) => {
-    ensureTurn(at).steps.push(step)
-  }
-  const finishTurn = (endAt: string | undefined, state: TurnState) => {
-    if (!current) return
-    const turn = current
-    current = null
-    if (!turn.steps.length) return
-    const row: TurnRow = {
-      key: `turn:${turns.length}:${turn.startAt}`,
-      agent,
-      time: turn.time,
-      stamp: sortStampOf(turn.startAt),
-      state,
-      summary: turnSummary(state, turn.startAt, endAt),
-      steps: turn.steps,
-    }
-    turns.push(row)
-    feed.push({ key: `t:${row.key}`, kind: 'turn', row })
-  }
-  const startTurnAt = (at: string, prompt?: TraceRow) => {
-    if (current) finishTurn(at, 'done')
-    current = { startAt: at, time: fmtTime(at), steps: [], toolIndex: new Map() }
-    if (pendingSteps.length) {
-      current.steps.push(...pendingSteps)
-      pendingSteps = []
-    }
-    if (prompt) current.steps.push(prompt)
-  }
-
-  entries.forEach((entry, index) => {
-    const at = typeof entry.at === 'string' ? entry.at : ''
-    const time = fmtTime(at)
-    const stamp = sortStampOf(at)
-    const key = `r${index}-${at}`
-    const type = typeof entry.type === 'string' ? entry.type : ''
-    const text = entryTextOf(entry)
-
-    switch (type) {
-      case 'session_start':
-      case 'session_resumed': {
-        // PM 页签的「启动/恢复」由 timeline 里的框架事件展示，这里只给开发/测试补一行。
-        if (!isPm.value) {
-          pushSys(
-            type === 'session_start'
-              ? `会话已建立${
-                  typeof entry.cli === 'string' && entry.cli ? `（${entry.cli}）` : ''
-                }`
-              : '会话已恢复',
-            key,
-            at,
-          )
-        }
-        return
-      }
-      case 'brief': {
-        const step: TraceRow = {
-          key: `brief:${index}-${at}`,
-          time,
-          stamp,
-          text: `角色规则（会话开始时下发一次）${briefLine(text) ? ` · ${briefLine(text)}` : ''}`,
-          detail: text,
-          detailLabel: '角色规则正文',
-          agent: 'frame',
-          kind: 'brief',
-        }
-        if (current) current.steps.push(step)
-        else pendingSteps.push(step)
-        return
-      }
-      case 'user': {
-        const source = typeof entry.source === 'string' ? entry.source : ''
-        const stage = typeof entry.stage === 'string' ? entry.stage : ''
-        if (source === 'framework' || source === 'system') {
-          const prompt: TraceRow = {
-            key: `prompt:${index}-${at}`,
-            time,
-            stamp,
-            text: `框架指令${stage ? ` · ${stage}` : ''}`,
-            detail: text,
-            detailLabel: '完整指令',
-            agent: 'frame',
-            kind: 'command',
-          }
-          startTurnAt(at, prompt)
-          return
-        }
-        // 用户消息：开发/测试窗口直接显示气泡；PM 的气泡来自 chat.jsonl，这里只开一轮。
-        if (!isPm.value) {
-          pushChat({
-            key,
-            role: 'user',
-            time,
-            stamp,
-            text,
-            files: [],
-            images: [],
-            stage: stage && stage !== 'manual' ? stage : undefined,
-          })
-        }
-        startTurnAt(at)
-        return
-      }
-      case 'agent': {
-        // PM 的最终回复由 chat.jsonl 提供，避免和 transcript 重复；开发/测试直接显示气泡。
-        if (!isPm.value) {
-          pushChat({
-            key,
-            role: agent,
-            time,
-            stamp,
-            text,
-            files: [],
-            images: [],
-            stage: typeof entry.stage === 'string' ? entry.stage : undefined,
-          })
-        }
-        return
-      }
-      case 'thought': {
-        const trimmed = text.trim()
-        if (!trimmed) return
-        addStep(
-          {
-            key: `thought:${index}-${at}`,
-            time,
-            stamp,
-            text: `思考 · ${briefLine(trimmed, 60)}`,
-            detail: trimmed,
-            detailLabel: '思考内容',
-            agent,
-            kind: 'thought',
-          },
-          at,
-        )
-        return
-      }
-      case 'tool_call':
-      case 'tool_call_update': {
-        const tid = typeof entry.toolCallId === 'string' ? entry.toolCallId : ''
-        const mapKey = tid || `idx-${index}`
-        const title = typeof entry.title === 'string' ? entry.title.trim() : ''
-        const kindName = typeof entry.kind === 'string' ? entry.kind : ''
-        const status = typeof entry.status === 'string' ? entry.status : ''
-        const detail = toolDetailOf(entry)
-        const build = ensureTurn(at)
-        let step = build.toolIndex.get(mapKey)
-        if (!step) {
-          step = {
-            key: `tool:${mapKey}`,
-            time,
-            stamp,
-            text: '',
-            detail: null,
-            detailLabel: '工具详情',
-            agent,
-            kind: 'tool',
-          }
-          build.toolIndex.set(mapKey, step)
-          build.steps.push(step)
-        }
-        const meta = stepMeta.get(step) ?? {
-          title: '',
-          kind: '',
-          status: '',
-          path: '',
-          command: '',
-        }
-        if (title) meta.title = title
-        if (kindName) meta.kind = kindName
-        if (status) meta.status = status
-        const raw = entry.rawInput
-        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          const input = raw as Record<string, unknown>
-          if (typeof input.path === 'string' && input.path.trim()) meta.path = input.path
-          if (typeof input.command === 'string' && input.command.trim()) {
-            meta.command = input.command
-          }
-        }
-        if (!meta.kind) {
-          if (title === 'bash') meta.kind = 'execute'
-          else if (title === 'read') meta.kind = 'read'
-          else if (title === 'write') meta.kind = 'write'
-          else if (title === 'edit') meta.kind = 'edit'
-          else if (meta.command) meta.kind = 'execute'
-        }
-        stepMeta.set(step, meta)
-        step.text = toolStepText(toolSummaryOf(meta), meta.kind, meta.status)
-        if (detail) step.detail = detail
-        return
-      }
-      case 'plan':
-      case 'plan_update':
-      case 'plan_removed': {
-        const items = planEntriesOf(entry)
-        const done = items.filter((item) => item.status === 'completed').length
-        const detail = items
-          .map(
-            (item) =>
-              `[${String(item.status ?? 'pending')}] ${String(item.content ?? item.title ?? '')}`,
-          )
-          .join('\n')
-        addStep(
-          {
-            key: `plan:${index}-${at}`,
-            time,
-            stamp,
-            text:
-              type === 'plan_removed'
-                ? '执行计划已移除'
-                : `执行计划 · ${done}/${items.length} 完成`,
-            detail: detail || null,
-            detailLabel: '计划条目',
-            agent,
-            kind: 'plan',
-          },
-          at,
-        )
-        return
-      }
-      case 'turn_end': {
-        const error = typeof entry.error === 'string' ? entry.error : ''
-        const cancelled = Boolean(entry.cancelled)
-        const stopReason = typeof entry.stopReason === 'string' ? entry.stopReason : ''
-        const state: TurnState = error ? 'failed' : cancelled ? 'cancelled' : 'done'
-        if (!isPm.value) {
-          if (error) pushSys(`本轮失败：${error}`, key, at)
-          else if (cancelled) pushSys('本轮已取消', key, at)
-          else if (stopReason && stopReason !== 'end_turn') {
-            pushSys(`本轮结束（${stopReason}）`, key, at)
-          }
-        }
-        finishTurn(at, state)
-        return
-      }
-      case 'notice':
-        pushSys(text, key, at)
-        return
-      default: {
-        if (type.startsWith('compaction')) {
-          pushSys(text.trim() ? `上下文已压缩：${briefLine(text, 120)}` : '上下文已压缩', key, at)
-        }
-      }
-    }
-  })
-
-  // 还没等到 turn_end 的轮次（正在执行 / 异常中断的 transcript）：作为「执行中…」展示。
-  if (current) finishTurn(undefined, 'running')
-
-  return { feed, chat, turns }
-})
+const turnRows = computed<TurnRow[]>(() => (props.feed?.feed.turns ?? []).map(turnRow))
 
 const chatRows = computed<ChatRow[]>(() => {
-  if (!isPm.value) return roleFeed.value.chat
+  if (!isPm.value) {
+    // 开发/测试：气泡来自 transcript 的 user/agent 条目（服务端随 /turns 一并返回）。
+    return (props.feed?.feed.bubbles ?? []).map((bubble: RoleBubble) => ({
+      key: `b:${bubble.id}`,
+      role: bubble.role === 'user' ? 'user' : (roleKey.value as ChatRowRole),
+      time: fmtTime(bubble.at),
+      stamp: sortStampOf(bubble.at),
+      text: bubble.text,
+      files: [],
+      images: [],
+      stage: bubble.stage ?? undefined,
+    }))
+  }
+  // PM：气泡来自 chat.jsonl；event 行已由服务端并入轮次轨迹，这里不再重复显示。
   return props.messages
+    .filter((message) => message.role !== 'event')
     .filter((message) => message.text.trim() || (message.images?.length ?? 0) > 0)
     .map((message, index) => ({
       key: `m${index}-${message.at}`,
-      role: (message.role === 'event' ? 'sys' : message.role) as ChatRowRole,
+      role: message.role as ChatRowRole,
       time: fmtTime(message.at),
       stamp: sortStampOf(message.at),
       text: message.text,
@@ -1295,67 +917,84 @@ const chatRows = computed<ChatRow[]>(() => {
     }))
 })
 
-/**
- * 对话、折叠轮次与框架事件合并成一条流：
- * - 用户消息 / 角色回复：PM 来自 chat.jsonl，开发/测试来自 ACP transcript；
- * - 角色过程（思考、工具调用、框架指令）：按轮折叠的 TurnRow，来自 ACP transcript；
- * - 框架事件（timeline 的 info/warn/error/stage 等）：不可折叠，按时间顺序直接穿插；
- * - 与对话事件（chat.jsonl 的 event 行）完全同文的系统事件只留对话里那条，避免重复。
- */
 const feedRows = computed<FeedItem[]>(() => {
   const items: { feed: FeedItem; sortKey: string; order: number }[] = []
   let order = 0
-  // 与 chat.jsonl 同文的框架事件只显示一次（保留 chat 里那条）；
-  // 开发/测试窗口没有 chat.jsonl 事件行时，只有 timeline 那份，不会误去重。
-  const sysSource = isPm.value ? chatRows.value : roleFeed.value.chat
-  const sysTexts = new Set(
-    sysSource
-      .filter((row) => row.role === 'sys')
-      .map((row) => row.text.trim())
-      .filter(Boolean),
-  )
-
-  if (isPm.value) {
-    // PM：对话气泡来自 chat.jsonl，过程折叠来自 PM transcript，框架事件来自 timeline。
-    chatRows.value.forEach((row) => {
-      items.push({
-        feed: { key: `c:${row.key}`, kind: 'chat', row },
-        sortKey: sortStampOf(row.stamp),
-        order: order++,
-      })
-    })
-    roleFeed.value.turns.forEach((turn) => {
-      items.push({
-        feed: { key: `t:${turn.key}`, kind: 'turn', row: turn },
-        sortKey: sortStampOf(turn.stamp),
-        order: order++,
-      })
-    })
-  } else {
-    // 开发/测试：气泡 + 折叠轮次来自 transcript；框架事件同样从 timeline 直接穿插。
-    roleFeed.value.feed.forEach((feed) => {
-      items.push({ feed, sortKey: sortStampOf(feed.row.stamp), order: order++ })
-    })
-  }
-
-  traceRows.value.forEach((row) => {
-    if (row.kind === 'sync' || row.kind === 'chat') return
-    const text = row.text.trim()
-    if (
-      sysTexts.has(text) &&
-      (row.kind === 'info' || row.kind === 'warn' || row.kind === 'error')
-    ) {
-      return
-    }
+  chatRows.value.forEach((row) => {
     items.push({
-      feed: { key: `t:${row.key}`, kind: 'trace', row },
+      feed: { key: `c:${row.key}`, kind: 'chat', row },
+      sortKey: sortStampOf(row.stamp),
+      order: order++,
+    })
+  })
+  turnRows.value.forEach((row) => {
+    items.push({
+      feed: { key: `t:${row.key}`, kind: 'turn', row },
       sortKey: sortStampOf(row.stamp),
       order: order++,
     })
   })
   items.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.order - b.order)
+  // 运行中的这一轮永远贴在时间线最下面：新步骤不断往下追加，不会被这期间产生的
+  // 压缩/框架事件顶到上面（否则底部只剩「正在处理…」占位，看不到最新轨迹）。
+  const liveTurns = items.filter(
+    (item) => item.feed.kind === 'turn' && item.feed.row.state === 'running',
+  )
+  if (liveTurns.length) {
+    const rest = items.filter(
+      (item) => !(item.feed.kind === 'turn' && item.feed.row.state === 'running'),
+    )
+    return [...rest, ...liveTurns].map((item) => item.feed)
+  }
   return items.map((item) => item.feed)
 })
+
+/** 页面上是否已经有运行中的轮次块（有的话底部不再显示「正在处理…」占位）。 */
+const hasRunningTurn = computed(() =>
+  feedRows.value.some((item) => item.kind === 'turn' && item.row.state === 'running'),
+)
+
+/**
+ * 轮次展开策略：
+ * - 一轮刚进入 running：自动展开步骤列表（每步一行），新步骤持续追加；
+ * - 同一轮运行中用户手动收起/展开不被覆盖；
+ * - 这一轮结束（done / failed / cancelled）：自动折叠成一行摘要；
+ * - 切换任务/角色时清空记录，重新判断。
+ */
+const turnStateSignature = computed(() => {
+  const parts: string[] = []
+  for (const item of feedRows.value) {
+    if (item.kind === 'turn') parts.push(`${item.row.key}:${item.row.state}`)
+  }
+  return `${props.task?.id ?? ''}:${roleKey.value}|${parts.join('|')}`
+})
+let turnStateScope = ''
+watch(
+  turnStateSignature,
+  () => {
+    const scope = `${props.task?.id ?? ''}:${roleKey.value}`
+    if (scope !== turnStateScope) {
+      turnStateScope = scope
+      turnSeenStates.clear()
+    }
+    for (const item of feedRows.value) {
+      if (item.kind !== 'turn') continue
+      const key = item.row.key
+      const state = item.row.state
+      const prev = turnSeenStates.get(key)
+      if (state === 'running') {
+        if (prev !== 'running') openTurns[key] = true
+        maybeEnsureTurnSteps(key)
+      } else if (prev === 'running') {
+        // 这一轮已经结束，动作内容折叠起来，只留摘要；最终回复在折叠块外面。
+        openTurns[key] = false
+      }
+      turnSeenStates.set(key, state)
+    }
+  },
+  // 切换角色/任务时 viewKey watcher 会先清空折叠状态；等它跑完再自动展开运行中的轮次。
+  { immediate: true, flush: 'post' },
+)
 
 const tab = ref<'chat' | 'prompt'>('chat')
 const counts = computed(() => ({
@@ -1416,13 +1055,6 @@ const flowCurrent = computed(() => {
   const job = props.task.job?.label ? ` · ${props.task.job.label}` : ''
   return `${props.task.statusLabel}${job}`
 })
-/** 上方还有更早的框架事件可翻（三角色共用同一份 timeline 分页）。 */
-const traceHasOlder = computed(() => props.traceStart > 0)
-/** 下方还有更新的框架事件可翻。 */
-const traceHasNewer = computed(
-  () => props.traceStart + props.events.length < props.traceTotal,
-)
-
 /* ---------- 提示词页签：注入记录的本地筛选、展开与复制 ---------- */
 
 const promptRole = ref<'all' | 'pm' | 'dev' | 'test'>('all')
@@ -1828,43 +1460,17 @@ function restoreTraceAnchor() {
 }
 
 /** 请求一页；超时兜底清掉标记，别让一次失败的请求把后续实时事件当成翻页。 */
-function requestPage(dir: 'older' | 'newer') {
-  if (props.traceLoading) return
-  pendingPage = dir
+/** 滚到顶部时预取更早的轮次；翻页前记住锚点行，加载完把阅读位置对回去。 */
+function maybePageTrace(el: HTMLElement) {
+  const state = props.feed
+  if (!state || state.loadingOlder || !state.feed.hasMore) return
+  if (el.scrollTop > TOP_GAP) return
+  pendingPage = 'older'
   window.setTimeout(() => {
-    if (pendingPage === dir) pendingPage = null
+    if (pendingPage === 'older') pendingPage = null
   }, 5000)
-  // 向上插、向下追加同时从另一头丢数据，两种情况都可能让视口内容整体位移。
   captureTraceAnchor()
-  if (dir === 'older') emit('traceOlder')
-  else emit('traceNewer')
-}
-
-function maybePageTrace(el: HTMLElement, atBottom: boolean) {
-  if (props.traceLoading) return
-  if (el.scrollTop <= TOP_GAP) {
-    if (traceHasOlder.value) requestPage('older')
-    return
-  }
-  if (atBottom && traceHasNewer.value) requestPage('newer')
-}
-
-/**
- * 「回到最新」：窗口本身就不在尾部时，先让上层取最后一页再滚到底。
- *
- * 只在本窗口里滚到底是不够的——最新的那些行根本还没加载进内存。
- */
-function jumpToLatest() {
-  if (tab.value === 'chat' && traceHasNewer.value) {
-    if (props.traceLoading) return
-    pendingPage = 'latest'
-    window.setTimeout(() => {
-      if (pendingPage === 'latest') pendingPage = null
-    }, 5000)
-    emit('traceLatest')
-    return
-  }
-  scrollToLatest()
+  emit('loadOlderTurns')
 }
 
 function onStreamScroll() {
@@ -1877,7 +1483,7 @@ function onStreamScroll() {
   else savedTop[kind] = el.scrollTop
   if (kind === 'chat') {
     syncActiveMark()
-    maybePageTrace(el, atBottom)
+    maybePageTrace(el)
   }
 }
 
@@ -1889,54 +1495,37 @@ watch(
     follow('chat', Math.max(0, length - (previous ?? 0)))
   },
 )
-// 角色 transcript 新增条目（折叠轮次/气泡）或流式增量到达时同样跟随末尾。
+// 角色窗口新内容到达时跟随末尾；增量轮询只在当前页签。
 watch(
   () => [
-    snapshot.value?.transcript?.length ?? 0,
+    props.feed?.feed.turns.map((turn) => turn.steps.length).join(',') ?? '',
+    props.feed?.feed.bubbles.length ?? 0,
     props.liveText ?? '',
     props.liveThought ?? '',
   ],
   (next, previous) => {
     const before = previous ?? []
-    const entriesAdded = Number(next[0] ?? 0) - Number(before[0] ?? 0)
+    const stepsChanged = String(next[0] ?? '') !== String(before[0] ?? '')
+    const bubblesAdded = Number(next[1] ?? 0) - Number(before[1] ?? 0)
     // PM 页签不直接渲染流式增量（由 chat.jsonl / 轮次折叠承接），别把增量算成新行。
     const liveAdded =
       !isPm.value &&
-      (String(next[1] ?? '').length > String(before[1] ?? '').length ||
-        String(next[2] ?? '').length > String(before[2] ?? '').length)
-    const added = entriesAdded + (liveAdded ? 1 : 0)
+      (String(next[2] ?? '').length > String(before[2] ?? '').length ||
+        String(next[3] ?? '').length > String(before[3] ?? '').length)
+    const added = (stepsChanged ? 1 : 0) + Math.max(0, bubblesAdded) + (liveAdded ? 1 : 0)
     if (added > 0) follow('chat', added)
   },
 )
 /**
- * 轨迹窗口换了内容：实时追加要跟随；分页则不动阅读位置。
- *
- * 向后翻（向上滚）还要把锚点行对回原来的屏幕位置——新数据插在上面，
+ * 向上翻页加载了更早的轮次：把锚点行对回原来的屏幕位置——新数据插在上面，
  * 不补偿的话视口会直接跳到几百行以前。
  */
 watch(
-  () => props.events,
-  (next, previous) => {
-    const prevList = previous ?? []
-    const added = next.length - prevList.length
-    if (pendingPage) {
-      const dir = pendingPage
+  () => props.feed?.feed.windowStart ?? 0,
+  () => {
+    if (pendingPage === 'older') {
       pendingPage = null
-      if (dir === 'latest') scrollToLatest('chat')
-      else restoreTraceAnchor()
-      return
-    }
-    if (added > 0) {
-      follow('chat', added)
-      return
-    }
-    // 满窗口时的实时追加：尾部多一条、头部少一条，长度不变但仍算新事件。
-    if (added === 0 && next.length && prevList.length) {
-      const prevLast = prevList[prevList.length - 1]?.seq
-      const last = next[next.length - 1]?.seq
-      if (typeof prevLast === 'number' && typeof last === 'number' && last > prevLast) {
-        follow('chat', last - prevLast)
-      }
+      restoreTraceAnchor()
     }
   },
 )
@@ -2305,9 +1894,69 @@ function onKeydown(event: KeyboardEvent) {
 
         <!-- 对话与轨迹合并成一条流：用户消息、角色回复、工具动作与系统事件按时间交错 -->
         <template v-else>
+          <div
+            v-if="roleLoading && !feed"
+            class="chat-skeleton"
+            aria-busy="true"
+            aria-label="正在加载会话记录"
+          >
+            <div class="sk-row sk-user">
+              <div class="sk-bubble sk-short"></div>
+            </div>
+            <div class="sk-trajectory">
+              <div class="sk-turn-head">
+                <span class="sk-dot"></span>
+                <span class="sk-bar sk-w-30"></span>
+              </div>
+              <div class="sk-steps">
+                <div class="sk-step">
+                  <span class="sk-dot"></span>
+                  <span class="sk-bar sk-w-80"></span>
+                </div>
+                <div class="sk-step">
+                  <span class="sk-dot"></span>
+                  <span class="sk-bar sk-w-60"></span>
+                </div>
+                <div class="sk-step">
+                  <span class="sk-dot"></span>
+                  <span class="sk-bar sk-w-70"></span>
+                </div>
+              </div>
+            </div>
+            <div class="sk-row sk-assistant">
+              <span class="sk-avatar"></span>
+              <div class="sk-msg">
+                <span class="sk-bar sk-w-20 sk-meta"></span>
+                <div class="sk-bubble">
+                  <span class="sk-bar sk-w-90"></span>
+                  <span class="sk-bar sk-w-75"></span>
+                </div>
+              </div>
+            </div>
+            <div class="sk-row sk-user">
+              <div class="sk-bubble sk-mid"></div>
+            </div>
+            <div class="sk-row sk-assistant">
+              <span class="sk-avatar"></span>
+              <div class="sk-msg">
+                <span class="sk-bar sk-w-20 sk-meta"></span>
+                <div class="sk-bubble">
+                  <span class="sk-bar sk-w-85"></span>
+                  <span class="sk-bar sk-w-55"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <template v-else>
+          <div
+            v-if="feed && feed.feed.hasMore"
+            class="role-loading-banner subtle"
+          >
+            <i></i>记录较大，已只加载最近一段轮次；滚到顶部可加载更早的历史
+          </div>
           <div v-if="!feedRows.length" class="placeholder">
             <template v-if="isPm">
-              <h2>和项目经理聊聊你的需求</h2>
+              <h2>{{ roleLoading ? '正在加载 PM 会话…' : '和项目经理聊聊你的需求' }}</h2>
               <p>例如：做一个单文件网页版待办清单，双击就能用，数据存本地。</p>
               <p class="hint">聊清楚后直接说「开始做吧」，需要改代码时 PM 会交给开发。</p>
             </template>
@@ -2319,13 +1968,13 @@ function onKeydown(event: KeyboardEvent) {
           </div>
 
           <button
-            v-if="traceHasOlder"
+            v-if="feed && feed.feed.hasMore"
             type="button"
             class="trace-more"
-            :disabled="traceLoading"
-            @click="requestPage('older')"
+            :disabled="feed.loadingOlder"
+            @click="emit('loadOlderTurns')"
           >
-            {{ traceLoading ? '正在加载更早的轨迹…' : '向上滚动加载更早的轨迹' }}
+            {{ feed.loadingOlder ? '正在加载更早的轮次…' : '加载更早的轮次' }}
           </button>
 
           <template v-for="item in feedRows" :key="item.key">
@@ -2449,7 +2098,7 @@ function onKeydown(event: KeyboardEvent) {
               </div>
             </template>
 
-            <!-- 角色过程：一轮一折叠，默认收起；展开后每条思考/调用还可再展开详情 -->
+            <!-- 角色过程：运行中展开；AI 给出最终答复 / 本轮结束后自动折叠成摘要 -->
             <div
               v-else-if="item.kind === 'turn'"
               class="row r-turn"
@@ -2469,82 +2118,86 @@ function onKeydown(event: KeyboardEvent) {
                   @click="toggleTurn(item.row.key)"
                 >
                   <span class="turn-chev" :class="{ open: isTurnOpen(item.row.key) }" aria-hidden="true">›</span>
+                  <span class="turn-status">{{ item.row.state === 'running' ? '执行中' : item.row.state === 'failed' ? '失败' : item.row.state === 'cancelled' ? '已取消' : '已完成' }}</span>
                   <span class="turn-summary">{{ item.row.summary }}</span>
+                  <span class="turn-hint">{{ isTurnOpen(item.row.key) ? '点击收起' : '点击展开' }}</span>
                 </button>
-                <div v-if="isTurnOpen(item.row.key)" class="turn-steps">
-                  <div
-                    v-for="step in item.row.steps"
-                    :key="step.key"
-                    class="turn-step"
-                    :class="[step.kind, step.agent]"
+                <div
+                  v-if="isTurnOpen(item.row.key) && item.row.stepError"
+                  class="turn-steps-loading"
+                >
+                  加载步骤失败：{{ item.row.stepError }}
+                  <button
+                    type="button"
+                    class="turn-step-page-btn"
+                    @click="emit('loadTurnSteps', { turnId: item.row.key, offset: item.row.stepOffset ?? 0 })"
                   >
+                    重试
+                  </button>
+                </div>
+                <div
+                  v-else-if="isTurnOpen(item.row.key) && item.row.stepsLoading && !item.row.steps.length"
+                  class="turn-steps-loading"
+                >
+                  正在加载这一页步骤…
+                </div>
+                <div
+                  v-if="
+                    isTurnOpen(item.row.key) &&
+                    item.row.stepRemote &&
+                    !item.row.stepError &&
+                    (item.row.stepTotal ?? 0) > 0
+                  "
+                  class="turn-steps-pager"
+                >
+                  <span>
+                    第 {{ (item.row.stepOffset ?? 0) + (item.row.steps.length ? 1 : 0) }}–{{
+                      (item.row.stepOffset ?? 0) + item.row.steps.length
+                    }}
+                    / 共 {{ item.row.stepTotal }} 步（仅渲染 {{ item.row.steps.length }} 条）
+                  </span>
+                  <span v-if="item.row.stepsLoading" class="turn-steps-pager-loading">正在加载这一页步骤…</span>
+                  <span v-else class="turn-steps-pager-actions">
                     <button
-                      v-if="step.detail"
+                      v-if="(item.row.stepOffset ?? 0) > 0"
                       type="button"
-                      class="turn-step-head"
-                      :aria-expanded="isStepOpen(item.row.key, step)"
-                      @click="toggleStep(item.row.key, step)"
+                      class="turn-step-page-btn"
+                      @click="emit('loadTurnSteps', { turnId: item.row.key, offset: Math.max(0, (item.row.stepOffset ?? 0) - 50) })"
                     >
-                      <span
-                        class="turn-chev small"
-                        :class="{ open: isStepOpen(item.row.key, step) }"
-                        aria-hidden="true"
-                      >›</span>
-                      <span class="turn-step-text">{{ step.text }}</span>
+                      ‹ 更早 50 步
                     </button>
-                    <div v-else class="turn-step-head plain">
-                      <span class="turn-step-dot" aria-hidden="true"></span>
-                      <span class="turn-step-text">{{ step.text }}</span>
-                    </div>
-                    <div
-                      v-if="step.detail && isStepOpen(item.row.key, step)"
-                      class="turn-step-detail-wrap"
+                    <button
+                      v-if="
+                        (item.row.stepOffset ?? 0) < Math.max(0, (item.row.stepTotal ?? 0) - 50) &&
+                        (item.row.stepOffset ?? 0) + item.row.steps.length < (item.row.stepTotal ?? 0)
+                      "
+                      type="button"
+                      class="turn-step-page-btn"
+                      @click="
+                        emit('loadTurnSteps', {
+                          turnId: item.row.key,
+                          offset: Math.min(
+                            Math.max(0, (item.row.stepTotal ?? 0) - 50),
+                            (item.row.stepOffset ?? 0) + 50,
+                          ),
+                        })
+                      "
                     >
-                      <div class="turn-step-detail-label">{{ step.detailLabel || '详情' }}</div>
-                      <pre class="turn-step-detail">{{ step.detail }}</pre>
-                    </div>
-                  </div>
+                      更新 50 步 ›
+                    </button>
+                  </span>
                 </div>
+                <TurnSteps
+                  v-if="isTurnOpen(item.row.key) && item.row.steps.length"
+                  :steps="item.row.steps"
+                  :version="item.row.version"
+                  :running="item.row.state === 'running'"
+                  @open="openTrace"
+                />
               </div>
             </div>
 
-            <!-- 框架事件（阶段 / 系统通知 / 警告）：不可折叠，和聊天交错直接展示，点开看详情 -->
-            <div
-              v-else
-              class="row r-trace"
-              :class="[item.row.kind, { fail: item.row.text.includes('失败') }]"
-              :data-key="item.row.key"
-              role="button"
-              tabindex="0"
-              :title="`${item.row.time} · 点击查看这条轨迹的完整内容`"
-              @click="openTrace(item.row)"
-              @keydown.enter.prevent="openTrace(item.row)"
-              @keydown.space.prevent="openTrace(item.row)"
-            >
-              <span class="gut">{{ item.row.time }}</span>
-              <span class="spine">
-                <span class="avatar evt-dot" :class="item.row.agent === 'frame' ? item.row.kind : item.row.agent"><i></i></span>
-              </span>
-              <div class="cont">
-                <div class="row-head">
-                  <span class="trace-agent" :class="item.row.agent">{{ agentLabel(item.row.agent) }}</span>
-                  <span class="tag">{{ kindLabel(item.row.kind) }}</span>
-                  <time>{{ item.row.time }}</time>
-                </div>
-                <div class="trace-inline-text">{{ item.row.text }}</div>
-              </div>
-            </div>
           </template>
-
-          <button
-            v-if="traceHasNewer"
-            type="button"
-            class="trace-more"
-            :disabled="traceLoading"
-            @click="requestPage('newer')"
-          >
-            {{ traceLoading ? '正在加载更新的轨迹…' : '向下滚动加载更新的轨迹' }}
-          </button>
 
           <!-- 角色会话实时输出（开发 / 测试）：与 PM 回复使用同一套时间轴和气泡 -->
           <template v-if="!isPm">
@@ -2579,7 +2232,7 @@ function onKeydown(event: KeyboardEvent) {
               </div>
             </div>
             <div
-              v-if="roleRunning && !(liveText ?? '').trim() && !(liveThought ?? '').trim()"
+              v-if="roleRunning && !hasRunningTurn && !(liveText ?? '').trim() && !(liveThought ?? '').trim()"
               class="row"
               :class="`r-${roleKey}`"
             >
@@ -2622,6 +2275,7 @@ function onKeydown(event: KeyboardEvent) {
               重试 PM 回复
             </button>
           </div>
+          </template>
         </template>
       </div>
 
@@ -2666,7 +2320,7 @@ function onKeydown(event: KeyboardEvent) {
         v-if="task && !currentPinned"
         type="button"
         class="to-bottom"
-        @click="jumpToLatest()"
+        @click="scrollToLatest('chat')"
       >
         <svg viewBox="0 0 24 24" class="i"><path d="M12 5v13M6 12l6 6 6-6" /></svg>
         <span>回到最新</span>
@@ -2698,11 +2352,15 @@ function onKeydown(event: KeyboardEvent) {
           </div>
         </header>
         <div class="trace-modal-body">
-          <template v-if="traceDetail.detail">
+          <div v-if="traceDetailLoading" class="trace-modal-loading">正在加载完整内容…</div>
+          <template v-else-if="traceDetail.detail">
             <p class="trace-modal-label">描述</p>
             <pre class="trace-modal-human">{{ traceDetail.text }}</pre>
             <p class="trace-modal-label">{{ traceDetail.detailLabel ?? '命令' }}</p>
             <pre>{{ traceDetail.detail }}</pre>
+            <p v-if="traceDetail.detailTruncated" class="trace-modal-truncated">
+              内容过长，已截断至 64KB
+            </p>
           </template>
           <pre v-else>{{ traceDetail.text }}</pre>
         </div>

@@ -257,6 +257,82 @@ export interface RoleSessionSnapshot {
   queued: number
   error?: string | null
   transcript: Record<string, unknown>[]
+  /** 分段加载模式：full=整份；tail=末尾 N 条；live=旧后端下由本次实时事件拼出。 */
+  transcriptMode?: 'full' | 'tail' | 'live' | string
+  /** 是否还有更早的记录没有随本次响应下发。 */
+  transcriptTruncated?: boolean
+}
+
+/** 角色窗口的一步：思考 / 工具调用 / 框架指令 / 执行计划 / 系统事件（一行摘要）。 */
+export interface RoleStep {
+  id: string
+  at: string
+  kind: string
+  agent: string
+  text: string
+  /** 内联详情（框架事件本就小，直接带；工具详情走 getRoleStepDetail）。 */
+  detail?: string | null
+  /** 详情条目在 transcript 文件里的字节偏移，按需取详情时用。 */
+  offsets?: number[]
+  hasDetail: boolean
+}
+
+/** 一轮连续的角色执行（user/框架指令 → turn_end），折叠时只显示 summary。 */
+export interface RoleTurn {
+  id: string
+  state: 'running' | 'done' | 'failed' | 'cancelled' | string
+  startAt: string
+  endAt?: string | null
+  startOffset: number
+  endOffset: number
+  summary: string
+  /** 步骤总数（含未随列表下发的 tool/thought）：折叠行的步数以它为准。 */
+  stepCount: number
+  steps: RoleStep[]
+  /** afterOffset 增量窗口的常态：步骤被窗口起点截断，客户端要合并进既有轮。 */
+  truncated?: boolean
+}
+
+/** 开发/测试窗口的用户与角色气泡（PM 的气泡来自 chat.jsonl，走既有 /chat）。 */
+export interface RoleBubble {
+  id: string
+  role: string
+  at: string
+  stage?: string | null
+  text: string
+  truncated?: boolean
+}
+
+/** 角色窗口一屏数据：按轮折叠的轨迹 + 气泡 + 增量游标。 */
+export interface RoleFeed {
+  turns: RoleTurn[]
+  bubbles: RoleBubble[]
+  /** 窗口内最大条目偏移：下一次增量轮询的 afterOffset。 */
+  endOffset: number
+  /** 窗口内最小条目偏移：向上翻更早轮次的 beforeOffset。 */
+  windowStart: number
+  /** 是否已读到 transcript 开头（false 表示还有更早的轮次没进窗口）。 */
+  reachedStart: boolean
+  /** 还有没有更早的轮次可翻页（窗口没到文件头，或返回前被 limit 截断）。 */
+  hasMore: boolean
+}
+
+/** 一轮步骤的一页（默认 50 条）：展开/翻页时才向 /steps 取这一页。 */
+export interface RoleStepWindow {
+  offset: number
+  total: number
+  steps: RoleStep[]
+  loading: boolean
+  error?: string | null
+}
+
+/** 角色窗口在 App 层的完整状态：feed 数据 + 每轮步骤的分页窗口。 */
+export interface RoleFeedState {
+  feed: RoleFeed
+  /** 正在向上翻更早的轮次。 */
+  loadingOlder: boolean
+  /** 每轮当前展示的步骤页（按 turnId 存，默认 50 条一页）。 */
+  stepWindows: Record<string, RoleStepWindow>
 }
 
 /** 角色会话 SSE 事件（delta / entry / status / commands / config / usage / compaction）。 */
@@ -640,9 +716,45 @@ export const api = {
     }
     return (await res.json()) as UploadedImage
   },
-  /** 角色 ACP 会话快照与 transcript（pm / dev / test）。 */
+  /** 角色 ACP 会话快照 + 全量 transcript（调试用；界面走 meta + turns）。 */
   getRoleSession: (id: string, role: RoleKey) =>
     request<RoleSessionSnapshot>(`/tasks/${id}/sessions/${role}`),
+  /** 角色会话轻量快照：连接状态/会话 ID/命令/配置/用量，不带 transcript。 */
+  getRoleSessionMeta: (id: string, role: RoleKey) =>
+    request<RoleSessionSnapshot>(`/tasks/${id}/sessions/${role}/meta`),
+  /** 角色窗口轮次列表：首屏/翻页/增量（afterOffset 只回新增部分，客户端按 id 合并）。 */
+  getRoleTurns: (
+    id: string,
+    role: RoleKey,
+    opts: { limit?: number; afterOffset?: number; beforeOffset?: number } = {},
+  ) => {
+    const params = new URLSearchParams()
+    if (opts.limit) params.set('limit', String(opts.limit))
+    if (opts.afterOffset !== undefined) params.set('afterOffset', String(opts.afterOffset))
+    if (opts.beforeOffset !== undefined) params.set('beforeOffset', String(opts.beforeOffset))
+    const query = params.toString()
+    return request<RoleFeed>(`/tasks/${id}/sessions/${role}/turns${query ? `?${query}` : ''}`)
+  },
+  /** 展开单轮/翻步骤页：只取该轮的一页步骤（默认 50 条）。 */
+  getRoleTurnSteps: (
+    id: string,
+    role: RoleKey,
+    turnId: string,
+    offset?: number,
+    limit = 50,
+  ) => {
+    const query = new URLSearchParams({
+      turn: turnId,
+      limit: String(limit),
+    })
+    if (offset !== undefined) query.set('offset', String(offset))
+    return request<RoleTurn>(`/tasks/${id}/sessions/${role}/steps?${query.toString()}`)
+  },
+  /** 单个步骤的完整详情（工具 rawInput/rawOutput、思考正文、计划条目）。 */
+  getRoleStepDetail: (id: string, role: RoleKey, offsets: number[]) =>
+    request<{ text: string; truncated: boolean }>(
+      `/tasks/${id}/sessions/${role}/step?offsets=${offsets.join(',')}`,
+    ),
   /** 向角色会话原样发送一条用户消息（dev / test 会话窗口用；PM 仍走 /chat）。 */
   sendRolePrompt: (id: string, role: RoleKey, message: string) =>
     request<{ started: boolean }>(`/tasks/${id}/sessions/${role}/prompt`, {

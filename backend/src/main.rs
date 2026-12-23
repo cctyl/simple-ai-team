@@ -19,6 +19,7 @@ mod skills;
 mod state;
 mod store;
 mod timeline;
+mod turns;
 mod workspace;
 
 use anyhow::{Context, Result, bail};

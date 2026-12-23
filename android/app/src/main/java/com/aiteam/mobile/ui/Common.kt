@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.SmartToy
@@ -286,12 +287,17 @@ fun Pill(
 }
 
 @Composable
-fun StageStepper(task: TaskDto, modifier: Modifier = Modifier) {
+fun StageStepper(
+    task: TaskDto,
+    modifier: Modifier = Modifier,
+    onOpenPlan: (() -> Unit)? = null,
+) {
     val colors = AiTeamTheme.colors
     val current = stageIndexOf(task.status)
     val running = taskRunning(task)
     val tone = taskTone(task, colors)
-    val planLabel = planProgressLabel(task)
+    val plan = task.plan
+    val planSteps = plan?.steps.orEmpty()
     val failed = task.lastError != null && !running
     val detail = statusLine(task)
     val showDetail = running || failed || task.status == "delivered"
@@ -330,9 +336,42 @@ fun StageStepper(task: TaskDto, modifier: Modifier = Modifier) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (planLabel != null) {
+            if (plan != null && planSteps.isNotEmpty()) {
                 Spacer(Modifier.width(6.dp))
-                Text(planLabel, fontSize = 10.5.sp, color = colors.primary)
+                val doneCount = planSteps.count { it.status == "done" }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = colors.softBlue,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = onOpenPlan != null) { onOpenPlan?.invoke() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 7.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Checklist,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            "清单 $doneCount/${planSteps.size}",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.primary,
+                        )
+                        Spacer(Modifier.width(1.dp))
+                        Text(
+                            "›",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.primary,
+                        )
+                    }
+                }
             } else if (task.goal?.status == "active") {
                 Spacer(Modifier.width(6.dp))
                 Text("目标", fontSize = 10.5.sp, color = colors.primary)

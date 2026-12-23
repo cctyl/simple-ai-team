@@ -14,12 +14,39 @@ import com.aiteam.mobile.data.ApiClient
 import com.aiteam.mobile.data.ApiException
 import com.aiteam.mobile.data.ChatMessageDto
 import com.aiteam.mobile.data.ModelDto
+import com.aiteam.mobile.data.RoleFeedCache
+import com.aiteam.mobile.data.RoleFeedDto
+import com.aiteam.mobile.data.RoleStepDetailDto
+import com.aiteam.mobile.data.RoleStepDto
+import com.aiteam.mobile.data.RoleTurnDto
 import com.aiteam.mobile.data.TaskDto
 import com.aiteam.mobile.data.WorkspaceDto
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** 一轮步骤的一页（默认 50 条）：只在展开/翻页时按 offset 向 /steps 取这一页。 */
+data class RoleStepWindow(
+    val turnId: String = "",
+    val offset: Int = 0,
+    val total: Int = 0,
+    val steps: List<RoleStepDto> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+/** 角色窗口状态：服务端 /turns 的分层数据 + 每轮步骤的按 offset 分页窗口。 */
+data class RoleFeedUi(
+    val feed: RoleFeedDto? = null,
+    val loaded: Boolean = false,
+    val loading: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val stepWindows: Map<String, RoleStepWindow> = emptyMap(),
+    val error: String? = null,
+)
 
 /**
  * 全应用唯一的状态持有者（对应网页端的 App.vue）。
@@ -73,7 +100,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var traceLoading by mutableStateOf(false)
         private set
+    /** 0 = 角色会话（PM/开发/测试），1 = 事件时间线。 */
     var activeTab by mutableStateOf(0)
+        private set
+    /** 当前角色页签：pm / dev / test。 */
+    var activeRole by mutableStateOf("pm")
+        private set
+    /** 各角色的轮次窗口（按 pm/dev/test）；数据来自 /turns 分层接口 + 本地磁盘缓存。 */
+    var roleFeeds by mutableStateOf<Map<String, RoleFeedUi>>(emptyMap())
         private set
     var tick by mutableStateOf(0L)
         private set
@@ -104,6 +138,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var notifyJob: Job? = null
     private var pendingBaseline = 0
     private var lastTaskRestored = false
+    /** 当前角色窗口页大小：首屏/翻页只取 3 轮，更早的滚到顶部按需拉。 */
+    private val rolePageSize = 3
 
     val visibleTasks: List<TaskDto>
         get() = tasks.filter { task ->
@@ -240,7 +276,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         draft = ""
         pendingText = null
         activeTab = 0
+        activeRole = "pm"
+        roleFeeds = emptyMap()
         pollJob?.cancel()
+        // 先同步置为 loading（或命中本地缓存先展示），界面首帧是骨架屏/缓存，不会闪空内容。
+        ensureRoleLoaded(id, "pm")
         pollJob = viewModelScope.launch { pollTask(id) }
     }
 
@@ -251,6 +291,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         current = null
         messages = emptyList()
         events = emptyList()
+        activeTab = 0
+        activeRole = "pm"
+        roleFeeds = emptyMap()
         draft = ""
         pendingText = null
     }
@@ -284,10 +327,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (_: Exception) {
                 // 单次聊天轮询失败不影响任务状态展示，下一轮再试。
             }
-            if (activeTab == 1 && (index % 2 == 0 || selectedTask?.job != null)) {
+            if (index % 2 == 0 || selectedTask?.job != null) {
                 try {
                     refreshTraceTail(id)
                 } catch (_: Exception) {
+                }
+            }
+            if (index % 2 == 0) {
+                val role = activeRole
+                if (roleFeeds[role]?.loaded == true) {
+                    try {
+                        refreshRoleDelta(id, role)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -362,6 +414,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun stopPlan() {
+        val id = selectedTaskId ?: return
+        if (actionBusy != null) return
+        actionBusy = "plan-stop"
+        viewModelScope.launch {
+            try {
+                api.stopPlan(id)
+                notice = "执行清单已结束"
+                refreshTaskSnapshot(id)
+            } catch (e: Exception) {
+                notice = messageOf(e)
+            } finally {
+                actionBusy = null
+            }
+        }
+    }
+
     fun stop(target: String) {
         val id = selectedTaskId ?: return
         viewModelScope.launch {
@@ -389,7 +458,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         else -> "pm"
     }
 
-    /* ================= 轨迹 ================= */
+    /* ================= 轨迹 / 角色会话 ================= */
 
     fun setTab(index: Int) {
         if (activeTab == index) return
@@ -399,8 +468,295 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (events.isEmpty()) loadTraceLatest(selectedTaskId ?: return@launch)
                 else runCatching { refreshTraceTail(selectedTaskId ?: return@launch) }
             }
+        } else {
+            val id = selectedTaskId ?: return
+            ensureRoleLoaded(id, activeRole)
         }
     }
+
+    fun reloadRole(role: String = activeRole) {
+        val id = selectedTaskId ?: return
+        roleFeeds = roleFeeds - role
+        ensureRoleLoaded(id, role, force = true)
+    }
+
+    /** 切换角色会话页签（PM / 开发 / 测试）；首次切换显示骨架屏（或本地缓存）并按需拉取。 */
+    fun selectRole(role: String) {
+        if (role != "pm" && role != "dev" && role != "test") return
+        activeTab = 0
+        if (activeRole == role && roleFeeds[role]?.loaded == true) return
+        activeRole = role
+        val id = selectedTaskId ?: return
+        ensureRoleLoaded(id, role)
+    }
+
+    private fun updateRoleFeed(role: String, transform: (RoleFeedUi) -> RoleFeedUi) {
+        roleFeeds = roleFeeds + (role to transform(roleFeeds[role] ?: RoleFeedUi()))
+    }
+
+    private fun persistRoleFeed(id: String, role: String, feed: RoleFeedDto) {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            RoleFeedCache.write(app, id, role, feed)
+        }
+    }
+
+    /** 首次加载：先读本地磁盘缓存秒开（再后台增量刷新），没有缓存才拉首屏。 */
+    private fun ensureRoleLoaded(id: String, role: String, force: Boolean = false) {
+        val existing = roleFeeds[role]
+        if (!force && (existing?.loading == true || existing?.loaded == true)) return
+        val app = getApplication<Application>()
+        if (!force) {
+            val cached = runCatching { RoleFeedCache.read(app, id, role) }.getOrNull()
+            if (cached != null) {
+                updateRoleFeed(role) {
+                    RoleFeedUi(
+                        feed = cached,
+                        loaded = true,
+                        loading = false,
+                    )
+                }
+                viewModelScope.launch {
+                    runCatching { refreshRoleDelta(id, role) }
+                }
+                return
+            }
+        }
+        updateRoleFeed(role) { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val feed = api.roleTurns(id, role, limit = rolePageSize)
+                if (selectedTaskId != id) return@launch
+                updateRoleFeed(role) {
+                    RoleFeedUi(
+                        feed = feed,
+                        loaded = true,
+                        loading = false,
+                    )
+                }
+                persistRoleFeed(id, role, feed)
+            } catch (e: Exception) {
+                if (selectedTaskId != id) return@launch
+                updateRoleFeed(role) {
+                    it.copy(
+                        loaded = true,
+                        loading = false,
+                        error = messageOf(e),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 步骤按 id 合并：工具步骤的更新替换原位，新步骤追加，偏移取并集。 */
+    private fun mergeStepsById(base: List<RoleStepDto>, incoming: List<RoleStepDto>): List<RoleStepDto> {
+        val merged = base.associateBy { it.id }.toMutableMap()
+        val order = base.map { it.id }.toMutableList()
+        incoming.forEach { step ->
+            val old = merged[step.id]
+            if (old == null) {
+                merged[step.id] = step
+                order.add(step.id)
+            } else {
+                merged[step.id] = step.copy(offsets = (old.offsets + step.offsets).distinct())
+            }
+        }
+        return order.mapNotNull { merged[it] }
+    }
+
+    /**
+     * 增量轮次合并（afterOffset 响应只含新增条目折出的轮次）：
+     * - 同 id 轮次更新步骤等字段；
+     * - 增量窗口从运行轮中间开始时（id 不同），并入既有 running 轮，保留其身份与累计步数；
+     * - 其余轮次按 startOffset 顺序追加。
+     */
+    private fun lightSteps(steps: List<RoleStepDto>): List<RoleStepDto> =
+        steps.filter { it.kind != "tool" && it.kind != "thought" }
+
+    private fun mergeFeedDelta(current: RoleFeedDto, delta: RoleFeedDto): RoleFeedDto {
+        val turns = current.turns.toMutableList()
+        delta.turns.forEachIndexed { position, incoming ->
+            val same = turns.indexOfFirst { it.id == incoming.id }
+            if (same >= 0) {
+                val old = turns[same]
+                val steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
+                val newUnique = incoming.steps.count { inc -> old.steps.none { it.id == inc.id } }
+                val count = maxOf(old.stepCount + newUnique, steps.size)
+                turns[same] = incoming.copy(
+                    id = old.id,
+                    startAt = old.startAt,
+                    startOffset = old.startOffset,
+                    stepCount = count,
+                    summary = if (incoming.state == "running") "已 $count 步" else incoming.summary,
+                    steps = steps,
+                )
+                return@forEachIndexed
+            }
+            if (position == 0) {
+                val running = turns.indexOfFirst { it.state == "running" }
+                if (running >= 0) {
+                    val old = turns[running]
+                    val steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
+                    val newUnique = incoming.steps.count { inc -> old.steps.none { it.id == inc.id } }
+                    val count = old.stepCount + newUnique
+                    val state = incoming.state
+                    turns[running] = incoming.copy(
+                        id = old.id,
+                        startAt = old.startAt,
+                        startOffset = old.startOffset,
+                        endAt = incoming.endAt,
+                        stepCount = count,
+                        summary = if (state == "running") "已 $count 步" else incoming.summary,
+                        steps = steps,
+                    )
+                    return@forEachIndexed
+                }
+            }
+            turns.add(incoming.copy(steps = lightSteps(incoming.steps)))
+        }
+        val bubbles = current.bubbles.toMutableList()
+        delta.bubbles.forEach { bubble ->
+            if (bubbles.none { it.id == bubble.id }) bubbles.add(bubble)
+        }
+        return current.copy(
+            turns = turns.sortedBy { it.startOffset },
+            bubbles = bubbles.sortedBy { it.at },
+            endOffset = maxOf(current.endOffset, delta.endOffset),
+        )
+    }
+
+    /** 增量刷新：afterOffset 只回新增条目折出的轮次/气泡（无变化时响应约百字节）。 */
+    private suspend fun refreshRoleDelta(id: String, role: String) {
+        val existing = roleFeeds[role] ?: return
+        if (!existing.loaded || existing.loading) return
+        val currentFeed = existing.feed ?: return
+        val delta = api.roleTurns(
+            id,
+            role,
+            limit = 15,
+            afterOffset = currentFeed.endOffset,
+        )
+        if (selectedTaskId != id) return
+        val latest = roleFeeds[role] ?: return
+        val latestFeed = latest.feed ?: return
+        if (delta.endOffset < latestFeed.endOffset) {
+            // 会话文件被轮换（新会话）：游标回退，整页重拉。
+            reloadRole(role)
+            return
+        }
+        val merged = mergeFeedDelta(latestFeed, delta)
+        if (merged == latestFeed) return
+        updateRoleFeed(role) { it.copy(feed = merged, loaded = true, error = null) }
+        persistRoleFeed(id, role, merged)
+    }
+
+    /** 向上翻更早的轮次：beforeOffset 取更早一页（3 轮），头部插入。 */
+    fun loadOlderTurns(role: String = activeRole) {
+        val id = selectedTaskId ?: return
+        val existing = roleFeeds[role] ?: return
+        val currentFeed = existing.feed ?: return
+        if (existing.loadingOlder || !currentFeed.hasMore) return
+        updateRoleFeed(role) { it.copy(loadingOlder = true) }
+        viewModelScope.launch {
+            try {
+                val older = api.roleTurns(
+                    id,
+                    role,
+                    limit = rolePageSize,
+                    beforeOffset = currentFeed.windowStart,
+                )
+                if (selectedTaskId != id) return@launch
+                val latest = roleFeeds[role]?.feed ?: return@launch
+                val turns = (older.turns + latest.turns).distinctBy { it.id }.sortedBy { it.startOffset }
+                val bubbles = (latest.bubbles + older.bubbles).distinctBy { it.id }.sortedBy { it.at }
+                val merged = latest.copy(
+                    turns = turns,
+                    bubbles = bubbles,
+                    windowStart = older.windowStart,
+                    reachedStart = older.reachedStart,
+                    hasMore = older.hasMore,
+                )
+                updateRoleFeed(role) {
+                    it.copy(feed = merged, loadingOlder = false)
+                }
+                persistRoleFeed(id, role, merged)
+            } catch (e: Exception) {
+                if (selectedTaskId != id) return@launch
+                updateRoleFeed(role) { it.copy(loadingOlder = false) }
+                notice = messageOf(e)
+            }
+        }
+    }
+
+    /**
+     * 展开某轮 / 翻步骤页：只向 /steps 要一页（默认 50 条），不再一次下载整轮上千步。
+     * 页面数据存在 stepWindows 里，不写进 feed 缓存（缓存保持轻量）。
+     */
+    fun loadTurnSteps(role: String, turnId: String, offset: Int) {
+        val id = selectedTaskId ?: return
+        val existing = roleFeeds[role] ?: return
+        val currentFeed = existing.feed ?: return
+        val turn = currentFeed.turns.firstOrNull { it.id == turnId } ?: return
+        val previous = existing.stepWindows[turnId]
+        if (previous?.loading == true) return
+        if (previous != null && !previous.loading && previous.error == null &&
+            previous.offset == offset && previous.steps.isNotEmpty() &&
+            previous.total == turn.stepCount
+        ) return
+        val safeOffset = offset.coerceAtLeast(0)
+        updateRoleFeed(role) {
+            it.copy(
+                stepWindows = it.stepWindows + (turnId to RoleStepWindow(
+                    turnId = turnId,
+                    // 加载中继续显示上一页的 offset/步骤，页头和内容一致，行数也不变。
+                    offset = previous?.offset ?: safeOffset,
+                    total = maxOf(turn.stepCount, it.stepWindows[turnId]?.total ?: turn.stepCount),
+                    steps = previous?.steps ?: emptyList(),
+                    loading = true,
+                    error = null,
+                ))
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val page = api.roleTurnSteps(id, role, turnId, safeOffset, limit = 50)
+                if (selectedTaskId != id) return@launch
+                val latest = roleFeeds[role] ?: return@launch
+                val latestFeed = latest.feed ?: return@launch
+                val total = maxOf(page.stepCount, latestFeed.turns.firstOrNull { it.id == turnId }?.stepCount ?: 0)
+                updateRoleFeed(role) {
+                    it.copy(
+                        stepWindows = it.stepWindows + (turnId to RoleStepWindow(
+                            turnId = turnId,
+                            offset = safeOffset,
+                            total = total,
+                            steps = page.steps,
+                            loading = false,
+                        ))
+                    )
+                }
+            } catch (e: Exception) {
+                if (selectedTaskId != id) return@launch
+                updateRoleFeed(role) {
+                    val old = it.stepWindows[turnId]
+                    it.copy(
+                        stepWindows = it.stepWindows + (turnId to RoleStepWindow(
+                            turnId = turnId,
+                            offset = old?.offset ?: safeOffset,
+                            total = old?.total ?: turn.stepCount,
+                            steps = old?.steps ?: emptyList(),
+                            loading = false,
+                            error = messageOf(e),
+                        ))
+                    )
+                }
+            }
+        }
+    }
+
+    /** 点开工具/思考步骤时按需取详情（64KB 上限，后端按偏移回读原文件）。 */
+    suspend fun fetchStepDetail(id: String, role: String, offsets: List<Long>): RoleStepDetailDto =
+        api.roleStepDetail(id, role, offsets)
 
     private suspend fun loadTraceLatest(id: String) {
         val page = api.activity(id, null, 200)
@@ -417,7 +773,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         events.forEach { event -> event.seq?.let { merged[it] = event } ?: run { merged[-1] = event } }
         page.events.forEach { event -> event.seq?.let { merged[it] = event } }
         val ordered = merged.values.sortedBy { it.seq ?: -1L }.takeLast(600)
-        events = ordered
+        if (ordered != events) events = ordered
         traceTotal = maxOf(page.total, traceTotal)
         ordered.firstOrNull()?.seq?.let { traceStart = it.toInt() }
     }
@@ -549,6 +905,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         connected = null
         selectedTaskId = null
         current = null
+        activeTab = 0
+        activeRole = "pm"
+        roleFeeds = emptyMap()
+        RoleFeedCache.clear(getApplication())
         tasks = emptyList()
         workspaces = emptyList()
         initialLoading = true

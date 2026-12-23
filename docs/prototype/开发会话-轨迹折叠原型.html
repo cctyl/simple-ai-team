@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开发会话 - Agent 对话与轨迹折叠原型</title>
+<style>
+  :root {
+    --bg: #f4f5f7;
+    --panel: #fff;
+    --soft: #f7f8fa;
+    --line: #e5e7eb;
+    --line-strong: #d7dbe0;
+    --text: #20242c;
+    --muted: #78808c;
+    --faint: #9aa1ab;
+    --accent: #2563eb;
+    --accent-soft: #eef4ff;
+    --green: #15803d;
+    --green-soft: #ecfdf3;
+    --amber: #b45309;
+    --amber-soft: #fff7e8;
+    --purple: #7c3aed;
+    --purple-soft: #f5f0ff;
+    --radius: 14px;
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    justify-content: center;
+    padding: 28px 16px 48px;
+  }
+  .shell {
+    width: min(980px, 100%);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    box-shadow: 0 14px 44px rgba(20, 30, 50, .08);
+    overflow: hidden;
+  }
+
+  /* 顶部：任务 + 角色标签 */
+  .top {
+    padding: 14px 18px 0;
+    border-bottom: 1px solid var(--line);
+    background: #fff;
+  }
+  .task-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .task-line b {
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .badge {
+    flex: none;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    color: var(--amber);
+    border: 1px solid #f8dfb6;
+  }
+  .task-meta {
+    margin-left: auto;
+    color: var(--faint);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 12px;
+  }
+  .tab {
+    border: 0;
+    background: transparent;
+    padding: 9px 14px;
+    border-radius: 9px 9px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .tab.active {
+    color: var(--text);
+    font-weight: 700;
+    background: var(--soft);
+    border-bottom-color: var(--accent);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .dot.pm { background: #4f46e5; }
+  .dot.dev { background: #0d9488; }
+  .dot.test { background: #d97706; }
+
+  .stream {
+    padding: 20px 22px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    background: linear-gradient(#fff, #fff);
+  }
+
+  /* 聊天消息 */
+  .turn {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg {
+    display: flex;
+    gap: 11px;
+    align-items: flex-start;
+  }
+  .avatar {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: .02em;
+  }
+  .avatar.user { background: #eef1f5; color: #556071; }
+  .avatar.assistant { background: #e6f7f4; color: #0f766e; }
+  .msg-body { flex: 1; min-width: 0; }
+  .msg-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .msg-meta b { color: var(--text); font-size: 12px; }
+  .msg-meta time { margin-left: auto; color: var(--faint); font-size: 11px; }
+  .bubble {
+    padding: 9px 14px;
+    border-radius: 4px 12px 12px 12px;
+    line-height: 1.6;
+    font-size: 13px;
+  }
+  .msg.user {
+    flex-direction: row-reverse;
+  }
+  .msg.user .msg-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+  }
+  .msg.user .msg-meta {
+    justify-content: flex-end;
+    width: 100%;
+  }
+  .msg.user .msg-meta time {
+    margin-left: 0;
+  }
+  .msg.user .bubble {
+    max-width: 82%;
+    border-radius: 12px 4px 12px 12px;
+    text-align: left;
+  }
+  .bubble.user {
+    background: #f1f4f9;
+    border: 1px solid #e4e9f0;
+  }
+  .bubble.assistant {
+    background: #fff;
+    border: 1px solid var(--line);
+  }
+  .bubble.assistant p { margin: 0 0 6px; }
+  .bubble.assistant p:last-child { margin: 0; }
+  .bubble code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    background: #f3f4f6;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  /* 轨迹块：核心 */
+  .trace-card {
+    margin-left: 41px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--soft);
+    overflow: hidden;
+  }
+  .trace-card.running {
+    border-color: #bcd3ff;
+    background: #f8fbff;
+  }
+  .trace-summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 12px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    color: #4b5563;
+  }
+  .trace-summary::-webkit-details-marker { display: none; }
+  .trace-summary:hover { background: rgba(37, 99, 235, .04); }
+  .chev {
+    flex: none;
+    width: 15px;
+    text-align: center;
+    color: var(--faint);
+    transition: transform .16s ease;
+    font-size: 12px;
+  }
+  details[open] > .trace-summary .chev { transform: rotate(90deg); }
+  .trace-status {
+    flex: none;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+  }
+  .trace-status.done { color: var(--green); background: var(--green-soft); }
+  .trace-status.run { color: var(--accent); background: var(--accent-soft); }
+  .trace-title { font-weight: 700; color: #374151; }
+  .trace-sub { color: var(--faint); }
+  .trace-hint { margin-left: auto; color: var(--faint); font-size: 11px; }
+  .spinner {
+    width: 12px; height: 12px;
+    border: 2px solid #bfd5ff;
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .steps {
+    border-top: 1px solid var(--line);
+    padding: 6px 8px 8px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    background: #fff;
+  }
+  .step {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    gap: 7px;
+    align-items: start;
+    padding: 6px 7px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .step:hover { background: #f8fafc; }
+  .step-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    font-size: 10px;
+    font-weight: 800;
+    margin-top: 1px;
+  }
+  .step.thought .step-icon { background: var(--purple-soft); color: var(--purple); }
+  .step.read .step-icon { background: var(--accent-soft); color: var(--accent); }
+  .step.write .step-icon { background: var(--green-soft); color: var(--green); }
+  .step.exec .step-icon { background: var(--amber-soft); color: var(--amber); }
+  .step-title { color: #3c4350; }
+  .step-title b { font-weight: 650; }
+  .step-title code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    background: #f3f4f6;
+    padding: 1px 4px;
+    border-radius: 4px;
+    color: #374151;
+  }
+  .step-time { color: #b0b6c0; font-size: 10px; white-space: nowrap; }
+  .step-detail {
+    grid-column: 2 / 4;
+    margin-top: 4px;
+  }
+  .step-detail summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 11px;
+    list-style: none;
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+  }
+  .step-detail summary::-webkit-details-marker { display: none; }
+  .step-detail summary::before {
+    content: '›';
+    display: inline-block;
+    transition: transform .15s ease;
+  }
+  .step-detail[open] summary::before { transform: rotate(90deg); }
+  .step-detail pre {
+    margin: 5px 0 2px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: #0f172a;
+    color: #dbe7f5;
+    font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+    overflow: auto;
+    max-height: 150px;
+  }
+  .step-detail.output pre {
+    background: #f7f8fa;
+    color: #3f4753;
+    border: 1px solid var(--line);
+  }
+
+  .live-reply {
+    margin-left: 41px;
+    border-left: 2px solid #bcd3ff;
+    padding: 2px 0 2px 12px;
+    color: #475569;
+    font-size: 12px;
+  }
+  .live-reply b { color: var(--accent); font-weight: 650; }
+  .cursor {
+    display: inline-block;
+    width: 2px;
+    height: 13px;
+    vertical-align: -2px;
+    background: var(--accent);
+    animation: blink 1s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .legend {
+    border-top: 1px solid var(--line);
+    padding: 13px 20px;
+    background: #fbfcfd;
+    color: var(--muted);
+    font-size: 12px;
+    display: flex;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .legend b { color: var(--text); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i {
+    display: inline-block;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* 原型：轨迹按需渲染 + 50 条滑动窗口 */
+  .steps-host { background: #fff; }
+  .steps-viewport {
+    height: 360px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 6px 8px;
+    background: #fff;
+  }
+  .steps-spacer { position: relative; }
+  .steps-window {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .steps-host .step {
+    height: 64px;
+    padding: 7px 7px;
+    align-items: center;
+    overflow: hidden;
+    background: #fff;
+  }
+  .steps-host .step:hover { background: #f8fafc; }
+  .step-main { min-width: 0; }
+  .step-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .step-sub {
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .trace-window-hint { color: var(--faint); font-size: 11px; }
+  .trace-lazy-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    border-top: 1px solid var(--line);
+    background: #fbfcfd;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .trace-lazy-note b { color: var(--text); }
+  .trace-demo-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-top: 1px solid var(--line);
+    background: #f4f8ff;
+    color: #4b5563;
+    font-size: 11px;
+  }
+  .trace-demo-bar .window-readout {
+    font-size: 12px;
+    color: var(--text);
+  }
+  .trace-demo-bar .window-readout b { color: var(--accent); }
+  .jump-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-left: auto;
+  }
+  .jump-btns button {
+    border: 1px solid #cddcf7;
+    background: #fff;
+    color: #2563eb;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .jump-btns button:hover { background: var(--accent-soft); }
+</style>
+
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="task-line">
+      <b>优化 EKA2L1 这个应用，排查 N86 固件卡死问题</b>
+      <span class="badge">开发中</span>
+      <span class="task-meta">EKA2L1 · task-27-20261220-202814</span>
+    </div>
+    <div class="tabs">
+      <button class="tab"><span class="dot pm"></span>PM</button>
+      <button class="tab active"><span class="dot dev"></span>开发 <span style="font-weight:400;color:#9aa1ab">●</span></button>
+      <button class="tab"><span class="dot test"></span>测试</button>
+    </div>
+  </header>
+
+  <main class="stream">
+    <!-- 第一轮：已完成的大轨迹。未点开时 DOM 里没有任何步骤节点。 -->
+    <div class="turn">
+      <div class="msg user">
+        <div class="avatar user">你</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>你</b><span>user</span><time>08:42:10</time></div>
+          <div class="bubble user">排查 N86 固件下 WidgetRegistry 卡死的问题，定位原因后修复并验证。</div>
+        </div>
+      </div>
+
+      <div class="trace-card" data-trace="big">
+        <details>
+          <summary class="trace-summary">
+            <span class="chev">›</span>
+            <span class="trace-status done">已完成</span>
+            <span class="trace-title">执行轨迹</span>
+            <span class="trace-sub">320 步 · 思考 32 · 读取 96 · 执行 128 · 写入 64 · 用时 26 分 18 秒</span>
+            <span class="trace-hint">点击展开（打开后按 50 条分段渲染）</span>
+          </summary>
+          <div class="steps-host" aria-live="polite"></div>
+          <div class="trace-lazy-note">
+            <span><b>懒渲染：</b>未点击前不创建步骤 DOM</span>
+            <span class="trace-window-hint">打开后显示 50 条窗口</span>
+          </div>
+        </details>
+      </div>
+
+      <div class="msg assistant">
+        <div class="avatar assistant">AI</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>开发</b><span>assistant</span><time>09:00:52</time></div>
+          <div class="bubble assistant">
+            <p>已完成全量回归：修复后 320 步验证流程全部通过，没有发现新的启动卡死。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 展开后的 >50 条示例：默认打开，窗口里只渲染 50 条，可跳转/滚动查看窗口滑动 -->
+    <div class="turn">
+      <div class="msg user">
+        <div class="avatar user">你</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>你</b><span>user</span><time>09:01:30</time></div>
+          <div class="bubble user">把刚才 320 步的完整回归轨迹展开看看，确认超过 50 条时只保留当前窗口。</div>
+        </div>
+      </div>
+
+      <div class="trace-card" data-trace="big">
+        <details open>
+          <summary class="trace-summary">
+            <span class="chev">›</span>
+            <span class="trace-status done">已完成</span>
+            <span class="trace-title">执行轨迹</span>
+            <span class="trace-sub">320 步 · 当前只渲染一个 50 条窗口</span>
+            <span class="trace-hint">滚动或点下方窗口跳转</span>
+          </summary>
+          <div class="steps-host" aria-live="polite"></div>
+          <div class="trace-demo-bar">
+            <span class="window-readout">当前窗口 <b class="window-range">1–50</b> / 共 <b>320</b> 条 · DOM 仅 <b class="dom-count">50</b> 条</span>
+            <div class="jump-btns" role="group" aria-label="快速切换步骤窗口">
+              <button type="button" data-jump="0">1–50</button>
+              <button type="button" data-jump="50">51–100</button>
+              <button type="button" data-jump="100">101–150</button>
+              <button type="button" data-jump="150">151–200</button>
+              <button type="button" data-jump="200">201–250</button>
+              <button type="button" data-jump="270">271–320</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="msg assistant">
+        <div class="avatar assistant">AI</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>开发</b><span>assistant</span><time>09:01:45</time></div>
+          <div class="bubble assistant">
+            <p>已展开：轨迹共 320 条，但页面上始终只有当前窗口的 50 条。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第二轮：小轨迹，同样点开前不渲染 -->
+    <div class="turn">
+      <div class="msg user">
+        <div class="avatar user">你</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>你</b><span>user</span><time>09:02:02</time></div>
+          <div class="bubble user">顺便看一下刚才的改动有没有引入编译警告。</div>
+        </div>
+      </div>
+
+      <div class="trace-card" data-trace="small">
+        <details>
+          <summary class="trace-summary">
+            <span class="chev">›</span>
+            <span class="trace-status done">已完成</span>
+            <span class="trace-title">执行轨迹</span>
+            <span class="trace-sub">3 步 · 执行 2 · 读取 1 · 用时 18 秒</span>
+            <span class="trace-hint">点击展开（点开前不渲染）</span>
+          </summary>
+          <div class="steps-host" aria-live="polite"></div>
+        </details>
+      </div>
+
+      <div class="msg assistant">
+        <div class="avatar assistant">AI</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>开发</b><span>assistant</span><time>09:02:20</time></div>
+          <div class="bubble assistant">
+            <p>没有新的编译警告，本次改动只在 <code>secure_widget_ui.cpp</code> 中调整锁的获取/释放顺序。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第三轮：运行中，默认展开；窗口始终只渲染 50 条 -->
+    <div class="turn">
+      <div class="msg user">
+        <div class="avatar user">你</div>
+        <div class="msg-body">
+          <div class="msg-meta"><b>你</b><span>user</span><time>09:05:11</time></div>
+          <div class="bubble user">再对所有启动项跑一遍回归，确认没有其它应用还会卡死。</div>
+        </div>
+      </div>
+
+      <div class="trace-card running" data-trace="running">
+        <details open>
+          <summary class="trace-summary">
+            <span class="chev">›</span>
+            <span class="spinner" aria-hidden="true"></span>
+            <span class="trace-status run">执行中</span>
+            <span class="trace-title">执行轨迹</span>
+            <span class="trace-sub">已 120 步 · 正在追加…</span>
+            <span class="trace-hint">运行中默认展开</span>
+          </summary>
+          <div class="steps-host" aria-live="polite"></div>
+          <div class="trace-lazy-note">
+            <span><b>滚动窗口：</b>只渲染当前 50 条，滚出范围立即销毁</span>
+            <span class="trace-window-hint">已定位到最新 50 条</span>
+          </div>
+        </details>
+      </div>
+
+      <div class="live-reply">
+        <b>开发正在回复…</b> 正在汇总回归结果，Browser.exe 的启动日志已收集完毕<span class="cursor"></span>
+      </div>
+    </div>
+  </main>
+
+
+  <footer class="legend">
+    <span><i></i><b>运行中：</b>轨迹默认展开，步骤实时追加</span>
+    <span><i style="background:#15803d"></i><b>AI 给出最终答复后：</b>该轮轨迹自动折叠成摘要，答复气泡保留</span>
+    <span><i style="background:#9aa1ab"></i><b>折叠后：</b>点摘要行可随时展开，查看完整思考 / 读写 / 命令与输出</span>
+  </footer>
+</div>
+<script>
+(() => {
+  const ROW_H = 64
+  const WINDOW = 50
+
+  const TYPE_META = {
+    thought: { icon: '思', label: '思考' },
+    read: { icon: 'R', label: '读取文件' },
+    write: { icon: 'W', label: '写入文件' },
+    exec: { icon: '⌘', label: '执行命令' },
+  }
+  const SAMPLE_FILES = [
+    'src/emu/services/widget_registry.cpp',
+    'src/emu/services/secure_widget_ui.cpp',
+    'src/emu/services/widget_daemon.cpp',
+    'src/emu/ui/widget_host_view.cpp',
+    'docs/REGRESSION-BASELINE.md',
+  ]
+  const SAMPLE_CMDS = [
+    'adb shell dumpsys activity processes | grep -i widget',
+    'adb logcat -d -s EKA2L1:I | tail -n 80',
+    './gradlew assembleDebug',
+    'python tools/run_app_matrix.py --firmware n86 --timeout 60',
+    'git diff --stat',
+  ]
+
+  function stamp(i) {
+    const sec = (42 * 60 + i * 7) % 3600
+    return `08:${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`
+  }
+
+  function makeStep(i, prefix) {
+    const mod = i % 10
+    if (mod === 0) {
+      return {
+        type: 'thought',
+        title: '<b>思考</b> · 先确认这一步的现象，再决定下一个检查点',
+        sub: `${prefix} 第 ${i + 1} 步：结合上一轮日志缩小范围，避免重复执行同样的命令。`,
+        time: stamp(i),
+      }
+    }
+    if (mod === 2 || mod === 6) {
+      const file = SAMPLE_FILES[i % SAMPLE_FILES.length]
+      return {
+        type: 'read',
+        title: `<b>读取文件</b> <code>${file}</code>`,
+        sub: `读取 ${240 + ((i * 13) % 700)} 行，定位与当前现象相关的入口。`,
+        time: stamp(i),
+      }
+    }
+    if (mod === 4) {
+      const file = SAMPLE_FILES[i % SAMPLE_FILES.length]
+      return {
+        type: 'write',
+        title: `<b>写入文件</b> <code>${file}</code>`,
+        sub: `补充边界判断与日志信息（+${3 + (i % 7)} / -${1 + (i % 3)}）。`,
+        time: stamp(i),
+      }
+    }
+    const cmd = SAMPLE_CMDS[i % SAMPLE_CMDS.length]
+    return {
+      type: 'exec',
+      title: `<b>执行命令</b> <code>${cmd}</code>`,
+      sub: `输出：${i % 3 === 0 ? 'BUILD SUCCESSFUL / 0 errors' : i % 3 === 1 ? '进程状态正常，日志无新增异常' : 'PASS 14/14'}（${prefix} #${i + 1}）`,
+      time: stamp(i),
+    }
+  }
+
+  const datasets = {
+    big: Array.from({ length: 320 }, (_, i) => makeStep(i, '回归')),
+    small: [
+      {
+        type: 'exec',
+        title: '<b>执行命令</b> <code>./gradlew :app:compileDebugJavaWithJavac</code>',
+        sub: '输出：BUILD SUCCESSFUL in 8s',
+        time: '09:02:08',
+      },
+      {
+        type: 'read',
+        title: '<b>读取文件</b> <code>build/warnings.log</code>',
+        sub: '0 条新的编译警告',
+        time: '09:02:15',
+      },
+      {
+        type: 'exec',
+        title: '<b>执行命令</b> <code>git diff --stat</code>',
+        sub: '1 file changed, 5 insertions(+), 2 deletions(-)',
+        time: '09:02:19',
+      },
+    ],
+    running: Array.from({ length: 120 }, (_, i) => makeStep(i, '启动矩阵')),
+  }
+
+  function renderStep(step) {
+    const meta = TYPE_META[step.type]
+    return `<div class="step ${step.type}">
+      <span class="step-icon">${meta.icon}</span>
+      <div class="step-main">
+        <div class="step-title">${step.title}</div>
+        <div class="step-sub">${step.sub}</div>
+      </div>
+      <span class="step-time">${step.time}</span>
+    </div>`
+  }
+
+  function setupTrace(card) {
+    const details = card.querySelector('details')
+    const host = card.querySelector('.steps-host')
+    const windowHint = card.querySelector('.trace-window-hint')
+    const windowRange = card.querySelector('.window-range')
+    const domCount = card.querySelector('.dom-count')
+    const steps = datasets[card.dataset.trace] || []
+    const isRunning = card.classList.contains('running')
+    let built = false
+
+    function build() {
+      if (built) return
+      built = true
+      host.innerHTML = ''
+
+      // 小轨迹：点开后一次渲染（仍遵守「点开前不渲染」）。
+      if (steps.length <= WINDOW) {
+        host.innerHTML = steps.map(renderStep).join('')
+        if (windowHint) windowHint.textContent = `已渲染 ${steps.length} / ${steps.length} 条`
+        return
+      }
+
+      // 大轨迹：虚拟滚动容器，DOM 里始终只有 WINDOW 条（50 条）。
+      const viewport = document.createElement('div')
+      viewport.className = 'steps-viewport'
+      viewport.tabIndex = 0
+      const spacer = document.createElement('div')
+      spacer.className = 'steps-spacer'
+      spacer.style.height = `${steps.length * ROW_H}px`
+      const windowEl = document.createElement('div')
+      windowEl.className = 'steps-window'
+      spacer.appendChild(windowEl)
+      viewport.appendChild(spacer)
+      host.appendChild(viewport)
+
+      let start = -1
+      let raf = 0
+
+      function render() {
+        const first = Math.floor(viewport.scrollTop / ROW_H)
+        const next = Math.max(0, Math.min(first, steps.length - WINDOW))
+        if (next === start) return
+        start = next
+        windowEl.style.transform = `translateY(${start * ROW_H}px)`
+        // 只替换这 50 条；滚出窗口的节点直接消失。
+        windowEl.innerHTML = steps.slice(start, start + WINDOW).map(renderStep).join('')
+        if (windowHint) {
+          windowHint.textContent = `仅渲染 ${start + 1}–${start + WINDOW} / 共 ${steps.length} 条（DOM 50 条）`
+        }
+        if (windowRange) windowRange.textContent = `${start + 1}–${start + WINDOW}`
+        if (domCount) domCount.textContent = String(WINDOW)
+      }
+
+      card.querySelectorAll('[data-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = Number(btn.dataset.jump || 0)
+          const next = Math.max(0, Math.min(target, steps.length - WINDOW))
+          viewport.scrollTop = next * ROW_H
+          render()
+        })
+      })
+
+      viewport.addEventListener('scroll', () => {
+        if (raf) return
+        raf = requestAnimationFrame(() => {
+          raf = 0
+          render()
+        })
+      }, { passive: true })
+
+      // 运行中的轨迹打开时定位到最新 50 条。
+      if (isRunning) {
+        viewport.scrollTop = Math.max(0, steps.length * ROW_H - viewport.clientHeight)
+      }
+      render()
+    }
+
+    function destroy() {
+      built = false
+      host.innerHTML = ''
+    }
+
+    details.addEventListener('toggle', () => {
+      if (details.open) build()
+      else destroy()
+    })
+
+    // 运行中的卡片初始就是 open：等布局完成后再构建并滚到底。
+    if (details.open) requestAnimationFrame(build)
+  }
+
+  document.querySelectorAll('.trace-card').forEach(setupTrace)
+})()
+</script>
+</body>
+
+</html>

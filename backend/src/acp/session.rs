@@ -324,6 +324,323 @@ impl SessionManager {
             .collect()
     }
 
+    /// 只读取 transcript 末尾最多 `limit` 条记录，并回报是否丢弃了更早的内容。
+    ///
+    /// 开发会话跑久了 transcript 可能上百 MB / 几万行，切到开发页签如果整份读入、
+    /// 解析再序列化，既卡浏览器也会让后端做无谓的大块分配。这里从文件末尾倒着按块读，
+    /// 找到倒数第 `limit` 行的换行边界后只解析这一截。
+    pub fn read_transcript_tail(
+        task_dir: &Path,
+        kind: AgentKind,
+        limit: usize,
+    ) -> (Vec<Value>, bool) {
+        let path = transcript_path(task_dir, kind);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return (Vec::new(), false);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (Vec::new(), false);
+        };
+        let total = meta.len();
+        if total == 0 || limit == 0 {
+            return (Vec::new(), total > 0);
+        }
+        use std::io::{BufRead, Read, Seek, SeekFrom};
+        const CHUNK_BYTES: u64 = 64 * 1024;
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut pos = total;
+        let mut newlines = 0usize;
+        // 多读一行：文件末尾通常带换行，倒数第 limit 行需要 limit 个换行分隔符。
+        while pos > 0 && newlines <= limit {
+            let read_len = CHUNK_BYTES.min(pos);
+            pos -= read_len;
+            if file.seek(SeekFrom::Start(pos)).is_err() {
+                return (Vec::new(), false);
+            }
+            let mut chunk = vec![0u8; read_len as usize];
+            if file.read_exact(&mut chunk).is_err() {
+                return (Vec::new(), false);
+            }
+            newlines += chunk.iter().filter(|&&byte| byte == b'\n').count();
+            chunks.push(chunk);
+        }
+        let mut bytes = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+        for chunk in chunks.into_iter().rev() {
+            bytes.extend_from_slice(&chunk);
+        }
+        // 忽略文件末尾的换行，从后往前数 limit 个换行，起点取在它后面。
+        let mut end = bytes.len();
+        while end > 0 && bytes[end - 1] == b'\n' {
+            end -= 1;
+        }
+        let mut start = 0usize;
+        let mut found = 0usize;
+        let mut cursor = end;
+        while cursor > 0 {
+            if bytes[cursor - 1] == b'\n' {
+                found += 1;
+                if found == limit {
+                    start = cursor;
+                    break;
+                }
+            }
+            cursor -= 1;
+        }
+        let truncated = start > 0 || pos > 0;
+        let text = String::from_utf8_lossy(&bytes[start..]);
+        let entries = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        (entries, truncated)
+    }
+
+    /// 从字节偏移 `from`（含）读到文件末尾：增量轮询用，只拿上次返回之后新增的条目。
+    pub fn read_transcript_from_offset(
+        task_dir: &Path,
+        kind: AgentKind,
+        from: u64,
+    ) -> Vec<crate::turns::IndexedEntry> {
+        let path = transcript_path(task_dir, kind);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        if meta.len() <= from {
+            return Vec::new();
+        }
+        use std::io::{BufRead, Read, Seek, SeekFrom};
+        if file.seek(SeekFrom::Start(from)).is_err() {
+            return Vec::new();
+        }
+        let mut text = String::new();
+        // 增量窗口有上限：客户端离线太久时一次最多回这么多，超出则置 truncated 让客户端整页重拉。
+        let cap = 32 * 1024 * 1024usize;
+        if (meta.len() - from) as usize > cap {
+            let mut buf = vec![0u8; cap];
+            if file.read_exact(&mut buf).is_err() {
+                return Vec::new();
+            }
+            // 截断处退到上一个换行，保证不解析半行。
+            if let Some(idx) = buf.iter().rposition(|&b| b == b'\n') {
+                buf.truncate(idx + 1);
+            }
+            text = String::from_utf8_lossy(&buf).into_owned();
+        } else {
+            if file.read_to_string(&mut text).is_err() {
+                return Vec::new();
+            }
+        }
+        let mut entries = Vec::new();
+        let mut cursor = from;
+        for line in text.lines() {
+            let offset = cursor;
+            cursor += line.len() as u64 + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(value) = crate::turns::parse_slim_entry(line) {
+                entries.push(crate::turns::IndexedEntry { offset, value });
+            }
+        }
+        entries
+    }
+
+    /// 读取以 `end_offset`（含端，None 为文件尾）结尾、向前最多 `window_bytes` 字节的窗口。
+    ///
+    /// 角色窗口首屏 / 翻页专用：只读需要的一段字节，不再扫全文件；
+    /// 窗口起点会退到完整行边界，返回的每条都带文件内真实字节偏移（稳定 ID）。
+    pub fn read_transcript_window_indexed(
+        task_dir: &Path,
+        kind: AgentKind,
+        end_offset: Option<u64>,
+        window_bytes: u64,
+    ) -> (Vec<crate::turns::IndexedEntry>, bool) {
+        let path = transcript_path(task_dir, kind);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return (Vec::new(), false);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (Vec::new(), false);
+        };
+        let file_len = meta.len();
+        let end = end_offset
+            .map(|value| value.min(file_len))
+            .unwrap_or(file_len);
+        if end == 0 {
+            return (Vec::new(), file_len > 0);
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let raw_start = end.saturating_sub(window_bytes);
+        let mut start = raw_start;
+        // 起点落到行中间时，丢掉这一行残片（跳到下一个换行之后）。
+        if start > 0 {
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return (Vec::new(), false);
+            }
+            let mut probe = vec![0u8; 1];
+            // 向前多读一个字节判断是否正好在行首：简化处理——读取窗口后再找第一个换行。
+            let _ = probe;
+        }
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return (Vec::new(), false);
+        }
+        let mut bytes = vec![0u8; (end - start) as usize];
+        if file.read_exact(&mut bytes).is_err() {
+            return (Vec::new(), false);
+        }
+        if start > 0 {
+            // 第一个换行之后才是完整行；这段残片不算数据，但截断标记仍为 true。
+            if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                bytes.drain(..=nl);
+                start += nl as u64 + 1;
+            } else {
+                return (Vec::new(), true);
+            }
+        }
+        let truncated = start > 0;
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let line_start = pos;
+            let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            let mut line_bytes = &bytes[line_start..line_end];
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes = &line_bytes[..line_bytes.len() - 1];
+            }
+            pos = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
+            let Ok(line) = std::str::from_utf8(line_bytes) else {
+                continue;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(value) = crate::turns::parse_slim_entry(line) {
+                entries.push(crate::turns::IndexedEntry {
+                    offset: start + line_start as u64,
+                    value,
+                });
+            }
+        }
+        (entries, truncated)
+    }
+
+    /// 从轮次起始偏移正读这一轮的完整条目（到 turn_end 或下一个 user 开轮为止）。
+    ///
+    /// `/steps?turn=` 展开单轮用：只读这一轮的跨度，不碰全文件。
+    pub fn read_transcript_turn_span(
+        task_dir: &Path,
+        kind: AgentKind,
+        start_offset: u64,
+    ) -> Vec<crate::turns::IndexedEntry> {
+        let path = transcript_path(task_dir, kind);
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        use std::io::BufRead as _;
+        use std::io::{Seek, SeekFrom};
+        let mut reader = std::io::BufReader::new(file);
+        if reader.seek(SeekFrom::Start(start_offset)).is_err() {
+            return Vec::new();
+        }
+        // 单轮跨度的安全帽：正常一轮远小于这个量级。
+        const SPAN_CAP: u64 = 256 * 1024 * 1024;
+        let mut entries = Vec::new();
+        // 轮次起点是开轮 user 条目；轮前可能有 pending 的 brief（角色规则刷新）等条目
+        // 属于下一轮的起始步骤（全量 feed 里会随本轮展示），这里把它们一并带上。
+        let (prefix, _) =
+            Self::read_transcript_window_indexed(task_dir, kind, Some(start_offset), 256 * 1024);
+        let last_end = prefix
+            .iter()
+            .rposition(|entry| entry.value.get("type").and_then(|v| v.as_str()) == Some("turn_end"))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        for entry in prefix.into_iter().skip(last_end) {
+            if entry.offset < start_offset {
+                entries.push(entry);
+            }
+        }
+        let mut offset = start_offset;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if n == 0 || offset - start_offset > SPAN_CAP {
+                break;
+            }
+            let line_offset = offset;
+            offset += n as u64;
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let line = text.trim_end_matches(['\r', '\n']);
+            let Some(value) = crate::turns::parse_slim_entry(line) else {
+                continue;
+            };
+            // 边界：turn_end（含）结束本轮；越过起始条目后的 user 开新一轮（不含）。
+            let entry_type = value
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if line_offset > start_offset && entry_type == "user" {
+                break;
+            }
+            let ends_turn = entry_type == "turn_end";
+            entries.push(crate::turns::IndexedEntry {
+                offset: line_offset,
+                value,
+            });
+            if ends_turn {
+                break;
+            }
+        }
+        entries
+    }
+
+    /// 按字节偏移回读单条 transcript 记录：工具详情接口用，避免重扫全文件。
+    pub fn read_transcript_entries_at(
+        task_dir: &Path,
+        kind: AgentKind,
+        offsets: &[u64],
+    ) -> Vec<Value> {
+        let path = transcript_path(task_dir, kind);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let mut out = Vec::with_capacity(offsets.len());
+        for &offset in offsets {
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            // 单条记录的长度上限：正常条目最大几 MB，给一个安全帽防止读飞。
+            let mut buf = Vec::new();
+            let mut limited = (&mut file).take(16 * 1024 * 1024);
+            if limited.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
+            let line = String::from_utf8_lossy(&buf[..line_end]).into_owned();
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
     /// 发送一条 prompt 到指定角色的 ACP 会话并等待本轮 turn 结束。
     pub async fn send_turn(
         &self,
@@ -2810,5 +3127,37 @@ mod tests {
             resolved.prefix_args.iter().any(|a| a.contains("index.js")),
             "自定义命令应原样保留：{args:?}"
         );
+    }
+
+    #[test]
+    fn reads_transcript_tail_from_file_end() {
+        let dir = std::env::temp_dir().join(format!("ai-team-tail-test-{}", std::process::id()));
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join("dev.jsonl");
+        let body: String = (0..1200)
+            .map(|i| {
+                format!(
+                    "{{\"type\":\"thought\",\"text\":\"line-{i}\"}}
+"
+                )
+            })
+            .collect();
+        std::fs::write(&path, body).unwrap();
+
+        let (all, truncated) = SessionManager::read_transcript_tail(&dir, AgentKind::Dev, 5000);
+        assert_eq!(all.len(), 1200);
+        assert!(!truncated);
+
+        let (tail, truncated) = SessionManager::read_transcript_tail(&dir, AgentKind::Dev, 10);
+        assert!(truncated);
+        assert_eq!(tail.len(), 10);
+        assert_eq!(tail[0]["text"], "line-1190");
+        assert_eq!(tail[9]["text"], "line-1199");
+
+        let (empty, truncated) = SessionManager::read_transcript_tail(&dir, AgentKind::Test, 10);
+        assert!(empty.is_empty());
+        assert!(!truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

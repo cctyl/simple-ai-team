@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   api,
   isOfflineError,
-  type ActivityEvent,
   type ChatMessage,
   type FileEntry,
   type PromptRecord,
+  type RoleFeed,
+  type RoleFeedState,
   type RoleKey,
   type RoleSessionSnapshot,
+  type RoleStep,
   type SessionEvent,
   type Task,
   type Workspace,
@@ -28,23 +30,6 @@ const currentId = ref<string | null>(null)
 const current = ref<Task | null>(null)
 const messages = ref<ChatMessage[]>([])
 /**
- * 轨迹窗口：内存里只保留一段连续事件，靠上下滚动换页。
- *
- * 绝对序号（`seq`，即事件在 `timeline.md` 里的下标）是唯一坐标：
- * 窗口 = `[traceStart, traceStart + events.length)`，总条数由后端的 `total` 决定。
- */
-const events = ref<ActivityEvent[]>([])
-/** 整条时间线上的轨迹条数，来自后端 `total`；只增不减。 */
-const traceTotal = ref(0)
-/** `events[0]` 在整条时间线里的绝对序号。 */
-const traceStart = ref(0)
-/** 轨迹翻页进行中：挡住滚动期间的重复请求。 */
-const traceLoading = ref(false)
-/** 一次加载多少条。 */
-const TRACE_PAGE = 100
-/** 内存里最多保留多少条，超出按滚动方向丢弃另一头。 */
-const TRACE_WINDOW = 300
-/**
  * 提示词注入记录：整表加载（一个会话几十条、单条几 KB），
  * 切到「提示词」页签时才拉取，不在首屏占用带宽。
  */
@@ -57,23 +42,52 @@ const tab = ref<'tele' | 'files' | 'code' | 'diff' | 'skills'>('tele')
 const activeRole = ref<RoleKey>('pm')
 const ROLE_ORDER: RoleKey[] = ['pm', 'dev', 'test']
 const ROLE_LABELS: Record<RoleKey, string> = { pm: 'PM', dev: '开发', test: '测试' }
-const roleSessions = ref<Record<RoleKey, RoleSessionSnapshot | null>>({
+/**
+ * 角色快照用浅层 ref 存放：transcript 可能有几十 MB、几万条 entry，
+ * 深层响应式代理会把它整棵对象树包一遍，切到开发页签时直接卡住主线程几十秒。
+ * 所有更新本来就通过替换顶层对象进行，浅层 ref 足够触发视图刷新。
+ */
+const roleSessions = shallowRef<Record<RoleKey, RoleSessionSnapshot | null>>({
   pm: null,
   dev: null,
   test: null,
 })
 const roleLoading = ref<Record<RoleKey, boolean>>({ pm: false, dev: false, test: false })
-/** 每个角色已收到的 SSE 事件计数：用于识别「拉快照期间又来了更新的事件」。 */
-const roleEventSeq: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
-const roleLoadRetry: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
+/** 每个角色快照加载的代号：切会话 / 强制重拉后，旧响应一律丢弃。 */
+const roleLoadSeq: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
+/**
+ * 快照加载期间到达的非增量事件：等快照落地后按顺序补放到快照上。
+ * 这样拉取大 transcript 期间不用再发第二轮请求。
+ */
+const rolePending: Record<RoleKey, SessionEvent[]> = { pm: [], dev: [], test: [] }
+/**
+ * 角色窗口数据（按轮折叠的轨迹 + 气泡）：来自 `/turns` 分层接口，首屏只有轻步骤，
+ * 单轮的完整步骤与工具详情按需取。与快照一样用浅层 ref，整体替换触发刷新。
+ */
+const roleFeeds = shallowRef<Record<RoleKey, RoleFeedState | null>>({
+  pm: null,
+  dev: null,
+  test: null,
+})
+/** feed 加载/重拉代号：切会话后旧响应一律丢弃。 */
+const roleFeedSeq: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
+/** 增量待刷新的角色（SSE entry 到达时标记，节流后统一拉增量）。 */
+const feedDirty = new Set<RoleKey>()
+let feedRefreshTimer: number | undefined
 const roleLive = ref<Record<RoleKey, { text: string; thought: string }>>({
   pm: { text: '', thought: '' },
   dev: { text: '', thought: '' },
   test: { text: '', thought: '' },
 })
+/** 流式增量先攒一小段再合并，避免每个 token 都触发一次会话面板重渲染。 */
+const roleLivePending: Record<RoleKey, { text: string; thought: string }> = {
+  pm: { text: '', thought: '' },
+  dev: { text: '', thought: '' },
+  test: { text: '', thought: '' },
+}
+let roleLiveTimer: number | undefined
 let sessionSource: EventSource | null = null
 let sessionRetryTimer: number | undefined
-let roleRefreshTimer: number | undefined
 const activeSnapshot = computed(() => roleSessions.value[activeRole.value])
 const activeCommands = computed(() => activeSnapshot.value?.commands ?? [])
 
@@ -89,44 +103,522 @@ function roleUsageText(role: RoleKey): string {
   return `${used}k${size}`
 }
 
-async function loadRoleSession(role: RoleKey, id = currentId.value ?? '') {
+function clearRoleLive(role: RoleKey, channel: 'text' | 'thought') {
+  roleLivePending[role][channel] = ''
+  const live = roleLive.value[role]
+  if (!live[channel]) return
+  roleLive.value = {
+    ...roleLive.value,
+    [role]: { ...live, [channel]: '' },
+  }
+}
+
+function queueRoleLive(role: RoleKey, channel: 'text' | 'thought', text: string) {
+  roleLivePending[role][channel] += text
+  if (roleLiveTimer !== undefined) return
+  roleLiveTimer = window.setTimeout(flushRoleLive, 60)
+}
+
+function flushRoleLive() {
+  roleLiveTimer = undefined
+  const pending = roleLivePending
+  if (
+    !pending.pm.text &&
+    !pending.pm.thought &&
+    !pending.dev.text &&
+    !pending.dev.thought &&
+    !pending.test.text &&
+    !pending.test.thought
+  ) {
+    return
+  }
+  const next = { ...roleLive.value }
+  for (const role of ROLE_ORDER) {
+    if (!pending[role].text && !pending[role].thought) continue
+    const live = next[role]
+    next[role] = {
+      text: live.text + pending[role].text,
+      thought: live.thought + pending[role].thought,
+    }
+    pending[role].text = ''
+    pending[role].thought = ''
+  }
+  roleLive.value = next
+}
+
+function clearRoleLiveAll(role: RoleKey) {
+  roleLivePending[role].text = ''
+  roleLivePending[role].thought = ''
+  roleLive.value = { ...roleLive.value, [role]: { text: '', thought: '' } }
+}
+
+function clearRoleLiveTimer() {
+  if (roleLiveTimer !== undefined) {
+    window.clearTimeout(roleLiveTimer)
+    roleLiveTimer = undefined
+  }
+}
+
+function setRoleSnapshot(role: RoleKey, snapshot: RoleSessionSnapshot | null) {
+  roleSessions.value = { ...roleSessions.value, [role]: snapshot }
+}
+
+/**
+ * 把一条 SSE 事件合并进当前快照。
+ *
+ * 以前收到 usage / commands / config 就重拉整份 `/sessions/{role}`：对开发角色
+ * 等于每次都重新下载 100MB+ 的 transcript，几秒钟一次，页面和浏览器都会被拖死。
+ * 这些事件负载本身就带完整的新值，直接改快照对应字段即可，不需要任何网络请求。
+ */
+function patchRoleSnapshot(
+  role: RoleKey,
+  snapshot: RoleSessionSnapshot,
+  event: SessionEvent,
+): RoleSessionSnapshot {
+  const payload = event.payload ?? {}
+  switch (event.kind) {
+    case 'entry': {
+      const type = typeof payload.type === 'string' ? payload.type : ''
+      if (type === 'agent') clearRoleLive(role, 'text')
+      else if (type === 'thought') clearRoleLive(role, 'thought')
+      // 角色窗口不再在前端重放原始条目：轮次数据由 /turns 增量接口按需刷新。
+      markFeedDirty(role)
+      return { ...snapshot }
+    }
+    case 'status': {
+      const status = typeof payload.status === 'string' ? payload.status : 'idle'
+      if (status === 'idle' || status === 'error') {
+        clearRoleLive(role, 'text')
+        clearRoleLive(role, 'thought')
+      }
+      const nextQueued =
+        status === 'running'
+          ? Math.max(0, (snapshot.queued ?? 0) - 1)
+          : snapshot.queued
+      return {
+        ...snapshot,
+        status,
+        connected: Boolean(payload.connected),
+        sessionId:
+          typeof payload.sessionId === 'string' ? payload.sessionId : snapshot.sessionId,
+        error: typeof payload.error === 'string' ? payload.error : null,
+        queued: nextQueued,
+      }
+    }
+    case 'usage': {
+      return { ...snapshot, usage: payload as RoleSessionSnapshot['usage'] }
+    }
+    case 'commands': {
+      const commands = Array.isArray(payload.availableCommands)
+        ? (payload.availableCommands as RoleSessionSnapshot['commands'])
+        : []
+      return { ...snapshot, commands, availableCommands: commands }
+    }
+    case 'config': {
+      let next = snapshot
+      if (Array.isArray(payload.configOptions)) {
+        next = {
+          ...next,
+          configOptions: payload.configOptions as RoleSessionSnapshot['configOptions'],
+        }
+      }
+      if (typeof payload.currentModeId === 'string') {
+        next = { ...next, currentMode: payload.currentModeId }
+      }
+      if (typeof payload.configId === 'string' && 'value' in payload) {
+        next = {
+          ...next,
+          configOptions: next.configOptions.map((option) =>
+            option.id === payload.configId
+              ? { ...option, currentValue: payload.value as string | boolean }
+              : option,
+          ),
+        }
+      }
+      return next
+    }
+    default:
+      return snapshot
+  }
+}
+
+/**
+ * 收到当前会话的角色 SSE 事件：增量只更新实时输出；其余事件直接合并进快照。
+ * 加载快照期间的事件先排队，等快照落地后补放（避免边拉大文件边反复重拉）。
+ */
+function handleSessionEvent(id: string, event: SessionEvent) {
+  if (!event || event.taskId !== id) return
+  if (!ROLE_ORDER.includes(event.role)) return
+  const role = event.role
+  if (event.kind === 'delta') {
+    const payload = event.payload ?? {}
+    const text = typeof payload.text === 'string' ? payload.text : ''
+    if (!text) return
+    queueRoleLive(role, payload.channel === 'thought' ? 'thought' : 'text', text)
+    return
+  }
+  if (roleLoading.value[role]) {
+    rolePending[role].push(event)
+    return
+  }
+  const snapshot = roleSessions.value[role]
+  if (snapshot) {
+    setRoleSnapshot(role, patchRoleSnapshot(role, snapshot, event))
+    return
+  }
+  // 当前页签还没有快照（例如刷新页面后或首次切到该角色）：主动拉一次。
+  // 非当前页签不主动拉，等用户真正切过去时再按需加载。
+  if (
+    role === activeRole.value &&
+    currentId.value === id &&
+    (event.kind === 'status' || event.kind === 'entry')
+  ) {
+    void loadRoleSession(role, id)
+  }
+}
+
+async function loadRoleSession(
+  role: RoleKey,
+  id = currentId.value ?? '',
+  force = false,
+) {
   if (!id || currentId.value !== id) return
-  const epoch = roleEventSeq[role]
+  // 同一角色只允许一个快照请求在飞；已经加载过就不重复下载（除非显式刷新）。
+  if (roleLoading.value[role]) return
+  if (!force && roleSessions.value[role]) return
+  const seq = ++roleLoadSeq[role]
+  rolePending[role] = []
   roleLoading.value = { ...roleLoading.value, [role]: true }
   try {
-    const snapshot = await api.getRoleSession(id, role)
-    if (currentId.value !== id) return
-    // 拉取期间该角色又来了 SSE 事件（status/entry/…）：这份快照可能比事件旧，
-    // 直接覆盖会把界面回退成「执行中」等旧状态；丢弃并短延迟重拉，直到与事件流一致。
-    if (roleEventSeq[role] !== epoch && roleLoadRetry[role] < 3) {
-      roleLoadRetry[role] += 1
-      window.setTimeout(() => {
-        if (currentId.value === id) void loadRoleSession(role, id)
-      }, 60)
-      return
-    }
-    roleLoadRetry[role] = 0
-    roleSessions.value = { ...roleSessions.value, [role]: snapshot }
+    // 只拉轻量 meta（连接状态/会话 ID/配置/用量）；角色窗口数据走 /turns 分层接口。
+    const snapshot = await api.getRoleSessionMeta(id, role)
+    if (currentId.value !== id || roleLoadSeq[role] !== seq) return
+    // 把加载期间到达的 SSE 事件按顺序补放到快照上，而不是丢弃这份快照再重拉。
+    let next: RoleSessionSnapshot = snapshot
+    for (const event of rolePending[role]) next = patchRoleSnapshot(role, next, event)
+    rolePending[role] = []
+    setRoleSnapshot(role, next)
   } catch {
-    /* 会话尚未建立时保持空态，等后续事件触发重试 */
+    /* 会话尚未建立时保持空态，等 SSE 事件或手动刷新再拉 */
   } finally {
-    if (currentId.value === id) {
+    if (roleLoadSeq[role] === seq) {
       roleLoading.value = { ...roleLoading.value, [role]: false }
     }
   }
 }
 
+/* ---------- 角色窗口：/turns 分层加载 + 增量合并 ---------- */
+
+function setRoleFeed(role: RoleKey, state: RoleFeedState | null) {
+  roleFeeds.value = { ...roleFeeds.value, [role]: state }
+}
+
+/** 角色窗口每页轮次：首屏/翻页都只取 3 轮，更早的向上滚动按需拉。 */
+const ROLE_FEED_PAGE = 3
+
+/** 首屏（或强制刷新）：拉最近几轮的摘要 + 轻步骤（事件已由服务端并入轮次）。 */
+async function loadRoleFeed(role: RoleKey, id = currentId.value ?? '', force = false) {
+  if (!id || currentId.value !== id) return
+  if (!force && roleFeeds.value[role]) return
+  const seq = ++roleFeedSeq[role]
+  try {
+    const feed = await api.getRoleTurns(id, role, { limit: ROLE_FEED_PAGE })
+    if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    setRoleFeed(role, {
+      feed,
+      loadingOlder: false,
+      stepWindows: {},
+    })
+  } catch {
+    /* 会话尚未建立时保持空态，等 SSE 事件或手动刷新再拉 */
+  }
+}
+
+/** 步骤按 id 合并（工具步骤的更新替换原位，新步骤追加），偏移取并集。 */
+function mergeStepsById(base: RoleStep[], incoming: RoleStep[]): RoleStep[] {
+  const merged = base.map((step) => ({ ...step }))
+  const index = new Map(merged.map((step, i) => [step.id, i]))
+  for (const step of incoming) {
+    const at = index.get(step.id)
+    if (at === undefined) {
+      index.set(step.id, merged.length)
+      merged.push(step)
+    } else {
+      const old = merged[at]
+      merged[at] = {
+        ...step,
+        offsets: [...new Set([...(old.offsets ?? []), ...(step.offsets ?? [])])],
+      }
+    }
+  }
+  return merged
+}
+
+/**
+ * 增量轮次合并：增量窗口可能从运行轮中间开始（id 不同），此时并入既有 running 轮；
+ * 其余轮按 id 替换或按顺序追加。
+ */
+/** 列表里的步骤只保留轻步骤（事件/框架指令）；tool/thought 走 /steps 按 50 条分页。 */
+function lightSteps(steps: RoleStep[]): RoleStep[] {
+  return steps.filter((step) => step.kind !== 'tool' && step.kind !== 'thought')
+}
+
+function mergeFeedDelta(state: RoleFeedState, delta: RoleFeed): RoleFeedState {
+  const turns = state.feed.turns.map((turn) => ({ ...turn }))
+  delta.turns.forEach((incoming, position) => {
+    const at = turns.findIndex((turn) => turn.id === incoming.id)
+    if (at >= 0) {
+      const old = turns[at]
+      const steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
+      const newUnique = incoming.steps.filter(
+        (inc) => !old.steps.some((item) => item.id === inc.id),
+      ).length
+      const count = Math.max(old.stepCount + newUnique, steps.length)
+      turns[at] = {
+        ...incoming,
+        id: old.id,
+        startAt: old.startAt,
+        startOffset: old.startOffset,
+        stepCount: count,
+        summary: incoming.state === 'running' ? `已 ${count} 步` : incoming.summary,
+        steps,
+      }
+      return
+    }
+    if (position === 0) {
+      const running = turns.findIndex((turn) => turn.state === 'running')
+      if (running >= 0) {
+        const old = turns[running]
+        const steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
+        const newUnique = incoming.steps.filter(
+          (inc) => !old.steps.some((item) => item.id === inc.id),
+        ).length
+        const count = old.stepCount + newUnique
+        turns[running] = {
+          ...incoming,
+          id: old.id,
+          startAt: old.startAt,
+          startOffset: old.startOffset,
+          endAt: incoming.endAt,
+          stepCount: count,
+          summary: incoming.state === 'running' ? `已 ${count} 步` : incoming.summary,
+          steps,
+        }
+        return
+      }
+    }
+    turns.push({ ...incoming, steps: lightSteps(incoming.steps) })
+  })
+  const bubbles = [...state.feed.bubbles]
+  for (const bubble of delta.bubbles) {
+    if (!bubbles.some((item) => item.id === bubble.id)) bubbles.push(bubble)
+  }
+  return {
+    ...state,
+    feed: {
+      ...state.feed,
+      turns: turns.sort((a, b) => a.startOffset - b.startOffset),
+      bubbles,
+      endOffset: Math.max(state.feed.endOffset, delta.endOffset),
+    },
+  }
+}
+
+/** SSE entry 事件只标记脏：节流后统一拉增量，避免每个工具更新都打一次请求。 */
+function markFeedDirty(role: RoleKey) {
+  if (!roleFeeds.value[role]) return
+  feedDirty.add(role)
+  if (feedRefreshTimer !== undefined) return
+  feedRefreshTimer = window.setTimeout(() => {
+    feedRefreshTimer = undefined
+    const roles = [...feedDirty]
+    feedDirty.clear()
+    for (const role of roles) void refreshRoleFeedDelta(role)
+  }, 1200)
+}
+
+/** 增量刷新：afterOffset 只回新增条目折出的轮次/气泡，按协议并入本地。 */
+async function refreshRoleFeedDelta(role: RoleKey) {
+  const id = currentId.value
+  const state = roleFeeds.value[role]
+  if (!id || !state) return
+  try {
+    const delta = await api.getRoleTurns(id, role, {
+      limit: 15,
+      afterOffset: state.feed.endOffset,
+    })
+    if (currentId.value !== id) return
+    const current = roleFeeds.value[role]
+    if (!current) return
+    if (delta.endOffset < current.feed.endOffset) {
+      // 会话文件被轮换（重开新会话）：游标回退，整页重拉。
+      void loadRoleFeed(role, id, true)
+      return
+    }
+    setRoleFeed(role, mergeFeedDelta(current, delta))
+  } catch {
+    /* 网络抖动时等下一次脏标记 */
+  }
+}
+
+/**
+ * 展开某轮 / 翻步骤页：只取一页 50 条（offset 省略时默认最后一页），
+ * 不再一次下载整轮 1209 条；窗口存在 stepWindows 里，feed 保持轻量。
+ */
+async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number) {
+  const id = currentId.value
+  const state = roleFeeds.value[role]
+  if (!id || !state) return
+  const turn = state.feed.turns.find((item) => item.id === turnId)
+  if (!turn) return
+  const targetOffset = offset ?? Math.max(0, turn.stepCount - 50)
+  const existing = state.stepWindows[turnId]
+  if (existing?.loading) return
+  if (
+    existing &&
+    !existing.error &&
+    existing.offset === targetOffset &&
+    existing.total === turn.stepCount
+  ) {
+    return
+  }
+  const seq = roleFeedSeq[role]
+  setRoleFeed(role, {
+    ...state,
+    stepWindows: {
+      ...state.stepWindows,
+      [turnId]: {
+        // 加载中保留上一页的 offset 和 50 条，页头与内容一致且行数不变，避免滚动跳动。
+        offset: existing?.offset ?? targetOffset,
+        total: Math.max(turn.stepCount, existing?.total ?? 0),
+        steps: existing?.steps ?? [],
+        loading: true,
+        error: null,
+      },
+    },
+  })
+  try {
+    const page = await api.getRoleTurnSteps(id, role, turnId, targetOffset, 50)
+    if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    const current = roleFeeds.value[role]
+    if (!current) return
+    const latest = current.feed.turns.find((item) => item.id === turnId)
+    const total = Math.max(page.stepCount, latest?.stepCount ?? 0)
+    setRoleFeed(role, {
+      ...current,
+      stepWindows: {
+        ...current.stepWindows,
+        [turnId]: {
+          offset: targetOffset,
+          total,
+          steps: page.steps,
+          loading: false,
+          error: null,
+        },
+      },
+    })
+  } catch (error) {
+    const current = roleFeeds.value[role]
+    if (current) {
+      const old = current.stepWindows[turnId]
+      setRoleFeed(role, {
+        ...current,
+        stepWindows: {
+          ...current.stepWindows,
+          [turnId]: {
+            offset: old?.offset ?? targetOffset,
+            total: old?.total ?? turn.stepCount,
+            steps: old?.steps ?? [],
+            loading: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        },
+      })
+    }
+    notifyError(error)
+  }
+}
+
+/** 展开轮次时默认拉最后一页 50 条。 */
+function ensureTurnSteps(role: RoleKey, turnId: string) {
+  void loadRoleTurnSteps(role, turnId)
+}
+
+/** 翻步骤页：按目标 offset 取那一页 50 条。 */
+function loadTurnSteps(role: RoleKey, turnId: string, offset: number) {
+  void loadRoleTurnSteps(role, turnId, offset)
+}
+
+/** 向上翻更早的轮次：beforeOffset 取更早的一页，头部插入。 */
+async function loadOlderTurns(role: RoleKey) {
+  const id = currentId.value
+  const state = roleFeeds.value[role]
+  if (!id || !state || state.loadingOlder || !state.feed.hasMore) return
+  const seq = roleFeedSeq[role]
+  setRoleFeed(role, { ...state, loadingOlder: true })
+  try {
+    const older = await api.getRoleTurns(id, role, {
+      limit: ROLE_FEED_PAGE,
+      beforeOffset: state.feed.windowStart,
+    })
+    if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    const current = roleFeeds.value[role]
+    if (!current) return
+    // 头部插入；注意不要覆盖 endOffset（它是增量轮询的游标）。
+    const turns = [...older.turns, ...current.feed.turns].filter(
+      (turn, index, all) => all.findIndex((item) => item.id === turn.id) === index,
+    )
+    const bubbles = [...current.feed.bubbles]
+    for (const bubble of older.bubbles) {
+      if (!bubbles.some((item) => item.id === bubble.id)) bubbles.push(bubble)
+    }
+    setRoleFeed(role, {
+      ...current,
+      feed: {
+        ...current.feed,
+        turns,
+        bubbles: bubbles.sort((a, b) => a.at.localeCompare(b.at)),
+        windowStart: older.windowStart,
+        reachedStart: older.reachedStart,
+        hasMore: older.hasMore,
+      },
+      loadingOlder: false,
+    })
+  } catch (error) {
+    const current = roleFeeds.value[role]
+    if (current) setRoleFeed(role, { ...current, loadingOlder: false })
+    notifyError(error)
+  }
+}
+
+/** 手动「刷新」：强制重拉当前角色快照与轮次数据（明确由用户触发）。 */
+function refreshRoleSession(role: RoleKey) {
+  if (!currentId.value) return
+  void loadRoleSession(role, currentId.value, true)
+  void loadRoleFeed(role, currentId.value, true)
+}
+
 function resetRoleSessions() {
   roleSessions.value = { pm: null, dev: null, test: null }
+  roleFeeds.value = { pm: null, dev: null, test: null }
+  for (const role of ROLE_ORDER) roleFeedSeq[role] += 1
+  feedDirty.clear()
+  if (feedRefreshTimer !== undefined) {
+    window.clearTimeout(feedRefreshTimer)
+    feedRefreshTimer = undefined
+  }
   roleLoading.value = { pm: false, dev: false, test: false }
+  for (const role of ROLE_ORDER) {
+    // 让还在飞的上一次快照请求作废，避免切会话后旧数据写回来。
+    roleLoadSeq[role] += 1
+    rolePending[role] = []
+    roleLivePending[role] = { text: '', thought: '' }
+  }
+  clearRoleLiveTimer()
   roleLive.value = {
     pm: { text: '', thought: '' },
     dev: { text: '', thought: '' },
     test: { text: '', thought: '' },
-  }
-  if (roleRefreshTimer) {
-    window.clearTimeout(roleRefreshTimer)
-    roleRefreshTimer = undefined
   }
 }
 
@@ -150,77 +642,7 @@ function openSessionStream(id: string) {
     } catch {
       return
     }
-    if (!event || event.taskId !== id) return
-    if (!ROLE_ORDER.includes(event.role)) return
-    const role = event.role
-    roleEventSeq[role] += 1
-    const payload = event.payload ?? {}
-    if (event.kind === 'delta') {
-      const text = typeof payload.text === 'string' ? payload.text : ''
-      if (!text) return
-      const live = roleLive.value[role]
-      roleLive.value = {
-        ...roleLive.value,
-        [role]:
-          payload.channel === 'thought'
-            ? { ...live, thought: live.thought + text }
-            : { ...live, text: live.text + text },
-      }
-      return
-    }
-    if (event.kind === 'entry') {
-      const type = typeof payload.type === 'string' ? payload.type : ''
-      if (type === 'agent') {
-        roleLive.value = { ...roleLive.value, [role]: { ...roleLive.value[role], text: '' } }
-      } else if (type === 'thought') {
-        roleLive.value = { ...roleLive.value, [role]: { ...roleLive.value[role], thought: '' } }
-      }
-      const snapshot = roleSessions.value[role]
-      if (snapshot) {
-        roleSessions.value = {
-          ...roleSessions.value,
-          [role]: { ...snapshot, transcript: [...snapshot.transcript, payload] },
-        }
-      } else {
-        void loadRoleSession(role, id)
-      }
-      return
-    }
-    if (event.kind === 'status') {
-      const status = typeof payload.status === 'string' ? payload.status : 'idle'
-      if (status === 'idle' || status === 'error') {
-        roleLive.value = { ...roleLive.value, [role]: { text: '', thought: '' } }
-      }
-      const snapshot = roleSessions.value[role]
-      if (snapshot) {
-        const nextQueued =
-          status === 'running'
-            ? Math.max(0, (snapshot.queued ?? 0) - 1)
-            : snapshot.queued
-        roleSessions.value = {
-          ...roleSessions.value,
-          [role]: {
-            ...snapshot,
-            status,
-            connected: Boolean(payload.connected),
-            sessionId:
-              typeof payload.sessionId === 'string' ? payload.sessionId : snapshot.sessionId,
-            error: typeof payload.error === 'string' ? payload.error : null,
-            queued: nextQueued,
-          },
-        }
-      } else if (status !== 'idle' || payload.connected) {
-        void loadRoleSession(role, id)
-      }
-      return
-    }
-    if (event.kind === 'commands' || event.kind === 'config' || event.kind === 'usage') {
-      if (roleRefreshTimer) window.clearTimeout(roleRefreshTimer)
-      roleRefreshTimer = window.setTimeout(() => {
-        roleRefreshTimer = undefined
-        if (currentId.value === id) void loadRoleSession(role, id)
-      }, 150)
-    }
+    handleSessionEvent(id, event)
   }
   stream.onerror = () => {
     if (sessionSource !== stream) return
@@ -235,7 +657,11 @@ function openSessionStream(id: string) {
 
 function openRole(role: RoleKey) {
   activeRole.value = role
-  if (currentId.value) void loadRoleSession(role)
+  // 只有还没加载过该角色的快照/轮次数据时才拉；已经拿到的靠 SSE 增量维护。
+  if (currentId.value) {
+    void loadRoleSession(role)
+    void loadRoleFeed(role)
+  }
 }
 
 async function sendRoleMessage(role: RoleKey, text: string) {
@@ -258,6 +684,7 @@ async function cancelRole(role: RoleKey) {
     await api.cancelRole(id, role)
     notify(`${ROLE_LABELS[role]}停止请求已受理，当前这一轮会安全终止`)
     await loadTask(id)
+    // 状态由 /session-events 的 status 事件推回来；不在这里重拉整份 transcript。
     await loadRoleSession(role, id)
   } catch (error) {
     notifyError(error)
@@ -273,8 +700,8 @@ async function newRoleSession(role: RoleKey) {
   const id = currentId.value
   try {
     await api.newRoleSession(id, role)
-    roleLive.value = { ...roleLive.value, [role]: { text: '', thought: '' } }
-    await loadRoleSession(role, id)
+    clearRoleLiveAll(role)
+    await loadRoleSession(role, id, true)
     notify(`${ROLE_LABELS[role]}会话已重置`)
   } catch (error) {
     notifyError(error)
@@ -286,7 +713,23 @@ async function setRoleConfig(role: RoleKey, patch: { configId?: string; value?: 
   const id = currentId.value
   try {
     await api.setRoleConfig(id, role, patch)
-    await loadRoleSession(role, id)
+    // 配置/模式变更只改快照里对应字段；不重拉整份 transcript。
+    const snapshot = roleSessions.value[role]
+    if (snapshot) {
+      let next = snapshot
+      if (patch.modeId) next = { ...next, currentMode: patch.modeId }
+      if (patch.configId) {
+        next = {
+          ...next,
+          configOptions: next.configOptions.map((option) =>
+            option.id === patch.configId
+              ? { ...option, currentValue: patch.value as string | boolean }
+              : option,
+          ),
+        }
+      }
+      setRoleSnapshot(role, next)
+    }
   } catch (error) {
     notifyError(error)
   }
@@ -778,63 +1221,10 @@ function closeStream() {
 
 /* ---------- 轨迹窗口：按绝对序号定位，不按内容去重 ---------- */
 
-/**
- * 窗口右边界（不含）的绝对序号。
- *
- * 只认后端给的 `seq` / `total`，不再拿内容做去重键：同一秒里出现两条
- * 一模一样的事件时内容键会误判成重复，条数就会莫名少一条。
- */
-function traceEnd(): number {
-  return traceStart.value + events.value.length
-}
-
-/** 窗口是否贴着最新一端。只有贴边时才把实时事件直接追加进来。 */
-function traceAtTail(): boolean {
-  return traceEnd() >= traceTotal.value
-}
-
-/** 换会话 / 删会话：轨迹窗口与总数一起归零，别把上一个会话的数字串过来。 */
+/** 换会话 / 删会话：提示词记录先清空，等用户点到「提示词」页签再重新拉取。 */
 function resetTrace() {
-  events.value = []
-  traceTotal.value = 0
-  traceStart.value = 0
-  traceLoading.value = false
-  // 提示词记录同理：切会话先清空，等用户点到「提示词」页签再重新拉取。
   promptRecords.value = []
   promptLoading.value = false
-}
-
-/** 裁到窗口上限，`keep` 决定保留哪一端：看旧内容丢新的，看新内容丢旧的。 */
-function trimTrace(keep: 'head' | 'tail') {
-  const over = events.value.length - TRACE_WINDOW
-  if (over <= 0) return
-  if (keep === 'head') {
-    // 向上翻：用户在看旧的那一段，丢掉最新的一段。
-    events.value = events.value.slice(0, TRACE_WINDOW)
-    return
-  }
-  // 向下翻 / 实时追加：丢掉最旧的一段，起点跟着往后挪。
-  events.value = events.value.slice(over)
-  traceStart.value += over
-}
-
-/**
- * SSE 推来一条写进时间线的事件：只做三件事——把总数顶上去、与窗口首尾相接时追加、
- * 中间有缺口且用户正停在尾部时补拉。落在窗口里的旧事件（回放）会被自然忽略。
- */
-function applyLiveTraceEvent(event: ActivityEvent) {
-  const seq = event.seq
-  if (seq === undefined) return
-  const wasAtTail = traceAtTail()
-  if (seq + 1 > traceTotal.value) traceTotal.value = seq + 1
-  const end = traceEnd()
-  if (seq === end) {
-    events.value = [...events.value, event]
-    trimTrace('tail')
-    return
-  }
-  // seq > end：窗口和这条事件之间漏了东西（SSE 抖动、后端重启）。
-  if (seq > end && wasAtTail) void loadTraceNewer(event.taskId)
 }
 
 /**
@@ -864,12 +1254,21 @@ async function recoverAfterReconnect() {
     await loadTasks()
     await loadWorkspaces()
     if (id) {
+      // 后端重启过，总线回放不可信：当前页签强制重拉，其余角色作废，切过去时再按需加载。
+      // 不再一次拉齐三个角色——开发 transcript 可能上百 MB。
+      for (const role of ROLE_ORDER) {
+        if (role !== activeRole.value) {
+          setRoleSnapshot(role, null)
+          setRoleFeed(role, null)
+        }
+        rolePending[role] = []
+      }
       await Promise.all([
         loadTask(id),
         loadChat(id),
-        loadActivity(id),
         loadFiles(id),
-        ...ROLE_ORDER.map((role) => loadRoleSession(role, id)),
+        loadRoleSession(activeRole.value, id, true),
+        loadRoleFeed(activeRole.value, id, true),
       ])
     }
     notify('已重新连接后端，数据已刷新')
@@ -910,7 +1309,7 @@ function openStream(id: string) {
     if (source !== stream) return
     if (linkState.value !== 'open') setLinkState('open')
     try {
-      const event = JSON.parse(message.data) as ActivityEvent
+      const event = JSON.parse(message.data) as { kind?: string; seq?: number; text?: string; taskId?: string }
       // 对话同步信号：后台阶段（交付汇报、检查报告、压缩回执）追加了聊天记录。
       // 这类写入往往不伴随状态迁移，前端也不会自己去轮询 chat.jsonl，所以必须
       // 由这条信号驱动重读——否则消息会一直躺在磁盘上，等用户下次发消息才出现。
@@ -919,12 +1318,14 @@ function openStream(id: string) {
         if (currentId.value === id) void loadChat(id)
         return
       }
-      // 只有真正落进 timeline.md 的事件才带 seq：轨迹的条数与窗口只认这些。
-      // `chat` / 无 seq 的旁路 info 只更新界面状态，绝不进轨迹计数。
-      if (typeof event.seq === 'number' && currentId.value === id) applyLiveTraceEvent(event)
+      // 只有真正落进 timeline.md 的事件才带 seq。时间线事件已由服务端并入轮次
+      // 步骤，这里不再单独铺行，只把当前会话的角色窗口标脏，等节流后的增量刷新。
+      if (typeof event.seq === 'number' && currentId.value === id) {
+        for (const role of ROLE_ORDER) markFeedDirty(role)
+      }
       // 手动压缩的收尾回执：结束转圈、弹结果，并刷新一次快照。
       // 必须刷新：`task.compactingPm` 是上一份快照里的 true，不取新的会一直转圈。
-      if (event.kind === 'info' && finishCompactIfDone(event.text, id)) {
+      if (event.kind === 'info' && typeof event.text === 'string' && finishCompactIfDone(event.text, id)) {
         scheduleRefresh()
         // 结果同时是一条对话事件，重拉对话才能立刻看到那一行。
         void loadChat(id)
@@ -1073,10 +1474,16 @@ function scheduleRefresh() {
 
 function startPolling() {
   window.clearInterval(pollTimer)
+  let ticks = 0
   pollTimer = window.setInterval(() => {
     // 后台聊天轮询兜底（SSE 断开/丢事件时也能收尾）：同时等回复的会话可能不止一个。
     for (const id of Object.keys(inFlight.value)) void finishChatIfDone(id)
-    if (currentId.value && current.value?.busy) void loadTask(currentId.value)
+    if (!currentId.value) return
+    ticks += 1
+    // 任务状态与聊天收尾本来就有 SSE 推送；SSE 正常时把兜底轮询降到每 15 秒一次。
+    // 每 2.5 秒 loadTask 会替换 current，触发整个会话窗口（含展开的步骤列表）重渲染。
+    if (linkState.value === 'open' && ticks % 6 !== 0) return
+    if (current.value?.busy) void loadTask(currentId.value)
   }, 2500)
 }
 
@@ -1138,72 +1545,6 @@ async function loadTask(id: string) {
  * 用户已经向上翻过（窗口不在尾部）时只把总数对齐，不覆盖他的阅读位置——
  * 这是之前「数字莫名其妙掉下来」的根因：整段重拉把窗口换成了最后一次屏。
  */
-async function loadActivity(id: string) {
-  const atTail = traceAtTail()
-  // 贴在尾部时按当前窗口大小取，避免已经把窗口滚到 300 条又被缩回 100 条。
-  const limit = Math.min(TRACE_WINDOW, Math.max(TRACE_PAGE, events.value.length))
-  try {
-    const page = await api.activity(id, { limit })
-    // 请求在途时用户可能已经切到别的会话，过期的响应不能覆盖当前面板。
-    if (currentId.value !== id) return
-    if (atTail) {
-      events.value = page.events
-      traceStart.value = page.offset
-    }
-    traceTotal.value = Math.max(traceTotal.value, page.total)
-  } catch (error) {
-    // 后端断开时不能把已有轨迹清空：用户会以为「记录全丢了」。
-    // 只有后端明确说这条会话读不到，才认为真的没有轨迹。
-    if (isOfflineError(error)) return
-    if (currentId.value === id && !events.value.length) {
-      traceStart.value = 0
-    }
-  }
-}
-
-/** 向上滚动：补更早的一页；超出窗口上限时丢最新的一段。 */
-async function loadTraceOlder(id: string) {
-  if (traceLoading.value || traceStart.value <= 0) return
-  traceLoading.value = true
-  try {
-    const offset = Math.max(0, traceStart.value - TRACE_PAGE)
-    const page = await api.activity(id, { offset, limit: traceStart.value - offset })
-    if (currentId.value !== id) return
-    events.value = [...page.events, ...events.value]
-    traceStart.value = page.offset
-    traceTotal.value = Math.max(traceTotal.value, page.total)
-    trimTrace('head')
-  } catch (error) {
-    if (!isOfflineError(error)) notifyError(error)
-  } finally {
-    traceLoading.value = false
-  }
-}
-
-/** 向下滚动：补更新的一页；超出窗口上限时丢最旧的一段。 */
-async function loadTraceNewer(id: string) {
-  if (traceLoading.value) return
-  const start = traceEnd()
-  if (start >= traceTotal.value) return
-  traceLoading.value = true
-  try {
-    const limit = Math.min(TRACE_PAGE, traceTotal.value - start)
-    const page = await api.activity(id, { offset: start, limit })
-    if (currentId.value !== id) return
-    events.value = [...events.value, ...page.events]
-    traceTotal.value = Math.max(traceTotal.value, page.total)
-    trimTrace('tail')
-  } catch (error) {
-    if (!isOfflineError(error)) notifyError(error)
-  } finally {
-    traceLoading.value = false
-  }
-}
-
-function loadOlderTrace() {
-  if (currentId.value) void loadTraceOlder(currentId.value)
-}
-
 /**
  * 拉取提示词注入记录整表。用户每次切到「提示词」页签都会触发：
  * 记录只增不减，重拉一次最省心，也顺便把执行中新产生的记录带进来。
@@ -1224,28 +1565,6 @@ async function loadPrompts(id: string) {
 
 function loadCurrentPrompts() {
   if (currentId.value) void loadPrompts(currentId.value)
-}
-
-function loadNewerTrace() {
-  if (currentId.value) void loadTraceNewer(currentId.value)
-}
-
-/** 「回到最新」：直接换成最后一页，不用从当前窗口一页页追过去。 */
-async function loadTraceTail() {
-  const id = currentId.value
-  if (!id || traceLoading.value) return
-  traceLoading.value = true
-  try {
-    const page = await api.activity(id, { limit: TRACE_PAGE })
-    if (currentId.value !== id) return
-    events.value = page.events
-    traceStart.value = page.offset
-    traceTotal.value = Math.max(traceTotal.value, page.total)
-  } catch (error) {
-    if (!isOfflineError(error)) notifyError(error)
-  } finally {
-    traceLoading.value = false
-  }
 }
 
 async function loadChat(id: string) {
@@ -1386,16 +1705,18 @@ async function selectTask(id: string) {
   codePath.value = null
   previewScope.value = 'task'
   previewImage.value = null
+  // 只拉当前页签角色的快照：开发 transcript 可能上百 MB，不能每次开任务都拉三份。
+  // 先挂上会话事件流，大快照传输期间到达的新事件会先缓冲，快照落地后按顺序补放。
+  openStream(id)
+  openSessionStream(id)
+  startPolling()
   await Promise.all([
     loadTask(id),
     loadChat(id),
     loadFiles(id),
-    loadActivity(id),
-    ...ROLE_ORDER.map((role) => loadRoleSession(role, id)),
+    loadRoleSession(activeRole.value, id),
+    loadRoleFeed(activeRole.value, id),
   ])
-  openStream(id)
-  openSessionStream(id)
-  startPolling()
   // 刷新页面后恢复：PM 还在后台回复这条聊天，继续显示「PM 正在思考」。
   // 只恢复这一个会话——别的会话有没有在等回复，等切过去时按各自的 chatRunning 判断。
   if ((current.value as Task | null)?.chatRunning) markSending(id, '')
@@ -1711,6 +2032,7 @@ async function stopTask(target: 'pm' | 'dev' | 'test') {
     )
     await loadTask(currentId.value)
     const role = target === 'pm' ? 'pm' : target === 'dev' ? 'dev' : 'test'
+    // 停止后的状态由会话 SSE 推回；不在这里重拉整份 transcript（开发角色可能上百 MB）。
     await loadRoleSession(role, currentId.value)
   } catch (error) {
     notifyError(error)
@@ -1758,6 +2080,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   closeStream()
+  clearRoleLiveTimer()
   window.clearInterval(pollTimer)
   window.clearTimeout(refreshTimer)
   window.removeEventListener('resize', onWindowResize)
@@ -1931,10 +2254,7 @@ onUnmounted(() => {
         :live-text="roleLive[activeRole].text"
         :live-thought="roleLive[activeRole].thought"
         :messages="messages"
-        :events="events"
-        :trace-total="traceTotal"
-        :trace-start="traceStart"
-        :trace-loading="traceLoading"
+        :feed="roleFeeds[activeRole]"
         :prompt-records="promptRecords"
         :prompt-loading="promptLoading"
         :pending-message="activeRole === 'pm' ? pendingForCurrent : null"
@@ -1954,11 +2274,11 @@ onUnmounted(() => {
         @stop="onPanelStop"
         @compact="compactSession"
         @new-session="newRoleSession(activeRole)"
-        @refresh="loadRoleSession(activeRole)"
+        @refresh="refreshRoleSession(activeRole)"
         @config="setRoleConfig(activeRole, $event)"
-        @trace-older="loadOlderTrace"
-        @trace-newer="loadNewerTrace"
-        @trace-latest="loadTraceTail"
+        @ensure-turn-steps="ensureTurnSteps(activeRole, $event)"
+        @load-turn-steps="loadTurnSteps(activeRole, $event.turnId, $event.offset)"
+        @load-older-turns="loadOlderTurns(activeRole)"
         @load-prompts="loadCurrentPrompts"
         @agents-saved="onAgentsSaved"
         @task-refreshed="onTaskRefreshed"

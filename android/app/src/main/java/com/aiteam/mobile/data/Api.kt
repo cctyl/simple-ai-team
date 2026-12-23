@@ -2,6 +2,7 @@ package com.aiteam.mobile.data
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -216,6 +217,69 @@ data class AgentsPatchDto(
     val test: AgentPatchDto? = null,
 )
 
+/** 角色 ACP 会话快照 + transcript（/sessions/{role}/transcript?tail=N）。 */
+@Serializable
+data class RoleSessionDto(
+    val role: String = "",
+    val status: String = "",
+    val sessionId: String? = null,
+    val transcript: List<JsonObject> = emptyList(),
+    val transcriptMode: String = "full",
+    val transcriptTruncated: Boolean = false,
+)
+
+@Serializable
+data class RoleStepDto(
+    val id: String = "",
+    val at: String = "",
+    val kind: String = "",
+    val agent: String = "",
+    val text: String = "",
+    val detail: String? = null,
+    val offsets: List<Long> = emptyList(),
+    val hasDetail: Boolean = false,
+)
+
+@Serializable
+data class RoleTurnDto(
+    val id: String = "",
+    val state: String = "",
+    val startAt: String = "",
+    val endAt: String? = null,
+    val startOffset: Long = 0,
+    val endOffset: Long = 0,
+    val summary: String = "",
+    val stepCount: Int = 0,
+    val steps: List<RoleStepDto> = emptyList(),
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class RoleBubbleDto(
+    val id: String = "",
+    val role: String = "",
+    val at: String = "",
+    val stage: String? = null,
+    val text: String = "",
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class RoleFeedDto(
+    val turns: List<RoleTurnDto> = emptyList(),
+    val bubbles: List<RoleBubbleDto> = emptyList(),
+    val endOffset: Long = 0,
+    val windowStart: Long = 0,
+    val reachedStart: Boolean = true,
+    val hasMore: Boolean = false,
+)
+
+@Serializable
+data class RoleStepDetailDto(
+    val text: String = "",
+    val truncated: Boolean = false,
+)
+
 @Serializable
 private data class ChatSendDto(
     val message: String,
@@ -327,6 +391,39 @@ class ApiClient(baseUrl: String) {
 
     suspend fun chat(id: String): List<ChatMessageDto> = decode(raw("/tasks/$id/chat"))
 
+    suspend fun roleTurns(
+        id: String,
+        role: String,
+        limit: Int = 3,
+        afterOffset: Long? = null,
+        beforeOffset: Long? = null,
+    ): RoleFeedDto {
+        val query = buildString {
+            append("?limit=$limit")
+            if (afterOffset != null) append("&afterOffset=$afterOffset")
+            if (beforeOffset != null) append("&beforeOffset=$beforeOffset")
+        }
+        return decode(raw("/tasks/$id/sessions/$role/turns$query"))
+    }
+
+    suspend fun roleTurnSteps(
+        id: String,
+        role: String,
+        turnId: String,
+        offset: Int? = null,
+        limit: Int = 50,
+    ): RoleTurnDto {
+        val query = buildString {
+            append("?turn=${URLEncoder.encode(turnId, "UTF-8")}")
+            append("&limit=$limit")
+            if (offset != null) append("&offset=$offset")
+        }
+        return decode(raw("/tasks/$id/sessions/$role/steps$query"))
+    }
+
+    suspend fun roleStepDetail(id: String, role: String, offsets: List<Long>): RoleStepDetailDto =
+        decode(raw("/tasks/$id/sessions/$role/step?offsets=${offsets.joinToString(",")}"))
+
     suspend fun draft(id: String): DraftDto = decode(raw("/tasks/$id/draft"))
 
     suspend fun saveDraft(id: String, text: String) {
@@ -339,6 +436,10 @@ class ApiClient(baseUrl: String) {
 
     suspend fun stop(id: String, target: String) {
         raw("/tasks/$id/stop", "POST", json.encodeToString(TargetDto.serializer(), TargetDto(target)))
+    }
+
+    suspend fun stopPlan(id: String) {
+        raw("/tasks/$id/plan/stop", "POST", "{}")
     }
 
     suspend fun updateAgents(id: String, patch: AgentsPatchDto): TaskDto =

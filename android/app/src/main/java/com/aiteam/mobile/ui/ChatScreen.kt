@@ -48,17 +48,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,6 +71,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -135,6 +140,7 @@ fun ChatScreen(
     var showConnection by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var detailEvent by remember { mutableStateOf<ActivityEventDto?>(null) }
+    var showPlan by remember(vm.selectedTaskId) { mutableStateOf(false) }
 
     if (task == null) {
         Box(modifier = Modifier.fillMaxSize().background(colors.bg), contentAlignment = Alignment.Center) {
@@ -144,6 +150,16 @@ fun ChatScreen(
                 Text("正在打开会话…", fontSize = 12.5.sp, color = colors.textTertiary)
             }
         }
+        return
+    }
+
+    if (showPlan) {
+        PlanScreen(
+            task = task,
+            stopping = vm.actionBusy == "plan-stop",
+            onBack = { showPlan = false },
+            onStopPlan = { vm.stopPlan() },
+        )
         return
     }
 
@@ -168,27 +184,34 @@ fun ChatScreen(
                 showMenu = false
                 showConnection = true
             },
+            onOpenPlan = {
+                showMenu = false
+                showPlan = true
+            },
         )
-        StageStepper(task = task)
+        StageStepper(task = task, onOpenPlan = { showPlan = true })
         ChatTabs(
-            active = vm.activeTab,
+            activeTab = vm.activeTab,
+            activeRole = vm.activeRole,
             traceCount = vm.traceTotal,
-            onChange = { vm.setTab(it) },
+            onSelectRole = { vm.selectRole(it) },
+            onSelectEvents = { vm.setTab(1) },
         )
         Box(modifier = Modifier.weight(1f)) {
-            when (vm.activeTab) {
-                1 -> TraceTab(
+            when {
+                vm.activeTab == 1 -> TraceTab(
                     vm = vm,
                     onDetail = { detailEvent = it },
                 )
-                else -> ChatTab(
+                else -> RoleChatTab(
                     vm = vm,
                     task = task,
+                    role = vm.activeRole,
                     onShowHistory = { showHistory = true },
                 )
             }
         }
-        if (vm.activeTab == 0) {
+        if (vm.activeTab == 0 && vm.activeRole == "pm") {
             Composer(
                 vm = vm,
                 task = task,
@@ -233,6 +256,7 @@ private fun ChatTopBar(
     onShowHistory: () -> Unit,
     onRefresh: () -> Unit,
     onOpenConnection: () -> Unit,
+    onOpenPlan: () -> Unit,
 ) {
     val colors = AiTeamTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -321,6 +345,9 @@ private fun ChatTopBar(
                     onDismissRequest = onDismissMenu,
                     containerColor = colors.surface,
                 ) {
+                    if (task.plan != null && task.plan.steps.isNotEmpty()) {
+                        MenuRow("执行清单", Icons.Rounded.Checklist, onOpenPlan, colors)
+                    }
                     MenuRow("完整聊天记录", Icons.Rounded.History, onShowHistory, colors)
                     MenuRow(
                         "复制会话 ID",
@@ -357,7 +384,13 @@ private fun MenuRow(
 }
 
 @Composable
-private fun ChatTabs(active: Int, traceCount: Int, onChange: (Int) -> Unit) {
+private fun ChatTabs(
+    activeTab: Int,
+    activeRole: String,
+    traceCount: Int,
+    onSelectRole: (String) -> Unit,
+    onSelectEvents: () -> Unit,
+) {
     val colors = AiTeamTheme.colors
     Row(
         modifier = Modifier
@@ -365,12 +398,14 @@ private fun ChatTabs(active: Int, traceCount: Int, onChange: (Int) -> Unit) {
             .background(colors.surface)
             .padding(top = 2.dp),
     ) {
-        TabItem("聊天", active == 0, Modifier.weight(1f)) { onChange(0) }
+        TabItem("PM", activeTab == 0 && activeRole == "pm", Modifier.weight(1f)) { onSelectRole("pm") }
+        TabItem("开发", activeTab == 0 && activeRole == "dev", Modifier.weight(1f)) { onSelectRole("dev") }
+        TabItem("测试", activeTab == 0 && activeRole == "test", Modifier.weight(1f)) { onSelectRole("test") }
         TabItem(
             text = if (traceCount > 0) "轨迹 · $traceCount" else "轨迹",
-            selected = active == 1,
+            selected = activeTab == 1,
             modifier = Modifier.weight(1f),
-        ) { onChange(1) }
+        ) { onSelectEvents() }
     }
     HorizontalDivider(color = colors.divider, thickness = 0.6.dp)
 }
@@ -1223,6 +1258,1570 @@ private fun AgentChip(
                 color = colors.textSecondary,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/* ======================= 角色会话窗口（PM / 开发 / 测试） ======================= */
+
+private sealed interface RoleDisplayRow {
+    val key: String
+
+    data class Base(val item: RoleFeedItem) : RoleDisplayRow {
+        override val key: String get() = "base:${item.key}"
+    }
+
+    data class StepsHeader(
+        val turnKey: String,
+        val start: Int,
+        val end: Int,
+        val total: Int,
+        val offset: Int,
+        val remote: Boolean,
+        val loading: Boolean = false,
+    ) : RoleDisplayRow {
+        override val key: String get() = "steps-head:$turnKey"
+    }
+
+    data class StepRow(
+        val turnKey: String,
+        val step: TraceStepUi,
+        val index: Int,
+    ) : RoleDisplayRow {
+        override val key: String get() = "step:$turnKey:$index:${step.key}"
+    }
+
+    /** 展开的轮次正在按需加载这一页步骤（默认 50 条），或加载失败可重试。 */
+    data class StepsLoading(
+        val turnKey: String,
+        val message: String = "正在加载这一轮的完整步骤…",
+        val retryOffset: Int? = null,
+    ) : RoleDisplayRow {
+        override val key: String get() = "steps-loading:$turnKey"
+    }
+}
+
+private fun roleDisplayLabel(role: String): String = when (role) {
+    "dev" -> "开发"
+    "test" -> "测试"
+    else -> "PM"
+}
+
+@Composable
+private fun RoleChatTab(
+    vm: AppViewModel,
+    task: TaskDto,
+    role: String,
+    onShowHistory: () -> Unit,
+) {
+    val colors = AiTeamTheme.colors
+    val roleLabel = roleDisplayLabel(role)
+    val ui = vm.roleFeeds[role]
+    val loaded = ui?.loaded == true
+    val loading = ui?.loading == true || !loaded
+
+    if (loading && !loaded) {
+        // 快照没回来之前只显示骨架屏；命中本地缓存时直接有 feed，不走这里。
+        RoleChatSkeleton(roleLabel)
+        return
+    }
+    if (ui?.feed == null) {
+        if (ui?.error != null) {
+            RoleChatError(
+                message = ui.error,
+                onRetry = { vm.reloadRole(role) },
+            )
+        } else {
+            RoleChatSkeleton(roleLabel)
+        }
+        return
+    }
+    val feedDto = ui.feed
+
+    val pmMessages = if (role == "pm") vm.messages else emptyList()
+    val scopeKey = "${task.id}:$role"
+    val readyFeed = remember(scopeKey, feedDto, role, pmMessages) {
+        buildRoleWindowFeed(role, feedDto, pmMessages)
+    }
+    var openTurns by remember(scopeKey) { mutableStateOf<Set<String>>(emptySet()) }
+    val seenStates = remember(scopeKey) { mutableMapOf<String, String>() }
+    val stateSignature = feedDto.turns.joinToString("|") { "${it.id}:${it.state}" }
+    LaunchedEffect(scopeKey, stateSignature) {
+        val next = openTurns.toMutableSet()
+        readyFeed.turns.forEach { turn ->
+            val prev = seenStates[turn.key]
+            if (turn.state == "running" && prev != "running") {
+                next.add(turn.key)
+            } else if (turn.state != "running" && prev == "running") {
+                next.remove(turn.key)
+            }
+            seenStates[turn.key] = turn.state
+        }
+        if (next != openTurns) openTurns = next
+    }
+    // 展开的轮次若还没拿到步骤页：只拉最后一页 50 条（不是整轮 1209 条）。
+    LaunchedEffect(role, openTurns, feedDto, ui.stepWindows) {
+        openTurns.forEach { turnId ->
+            val turn = feedDto.turns.firstOrNull { it.id == turnId } ?: return@forEach
+            if (turn.steps.size >= turn.stepCount) return@forEach
+            val win = ui.stepWindows[turnId]
+            when {
+                win == null -> vm.loadTurnSteps(role, turnId, maxOf(0, turn.stepCount - STEP_WINDOW))
+                win.loading || win.error != null -> Unit
+                win.total != turn.stepCount && win.offset + win.steps.size >= win.total ->
+                    vm.loadTurnSteps(role, turnId, maxOf(0, turn.stepCount - STEP_WINDOW))
+            }
+        }
+    }
+
+    var localStepOffsets by remember(scopeKey) { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var detailStep by remember { mutableStateOf<TraceStepUi?>(null) }
+    var detailLoading by remember { mutableStateOf(false) }
+    var detailError by remember { mutableStateOf<String?>(null) }
+    val showTyping = role == "pm" && (task.chatRunning || vm.sending)
+    val pendingText = if (role == "pm") vm.pendingText else null
+
+    val displayRows = remember(readyFeed, openTurns, localStepOffsets, ui.stepWindows, role) {
+        val rows = mutableListOf<RoleDisplayRow>()
+        readyFeed.items.forEach { item ->
+            rows.add(RoleDisplayRow.Base(item))
+            if (item is RoleFeedTurn && openTurns.contains(item.turn.key)) {
+                val turn = item.turn
+                if (turn.steps.size < turn.stepCount) {
+                    // 服务端按 50 条一页返回：只渲染当前页窗口，不把整轮 1209 条拉下来。
+                    val win = ui.stepWindows[turn.key]
+                    when {
+                        win == null || (win.loading && win.steps.isEmpty()) -> rows.add(
+                            RoleDisplayRow.StepsLoading(turn.key)
+                        )
+                        win.error != null && win.steps.isEmpty() -> rows.add(
+                            RoleDisplayRow.StepsLoading(
+                                turnKey = turn.key,
+                                message = "加载步骤失败：${win.error}（点此重试）",
+                                retryOffset = win.offset,
+                            )
+                        )
+                        else -> {
+                            // 翻页时保留上一页 50 条直到新页返回：列表行数不变，LazyColumn 不跳动。
+                            val total = maxOf(win.total, turn.stepCount)
+                            val stepUi = win.steps.map { mapStepDtoToUi(role, it) }
+                            val start = win.offset
+                            val end = start + stepUi.size
+                            rows.add(
+                                RoleDisplayRow.StepsHeader(
+                                    turnKey = turn.key,
+                                    start = start,
+                                    end = end,
+                                    total = total,
+                                    offset = win.offset,
+                                    remote = true,
+                                    loading = win.loading,
+                                )
+                            )
+                            stepUi.forEachIndexed { i, step ->
+                                rows.add(RoleDisplayRow.StepRow(turn.key, step, start + i))
+                            }
+                            if (win.error != null) {
+                                rows.add(
+                                    RoleDisplayRow.StepsLoading(
+                                        turnKey = turn.key,
+                                        message = "加载步骤失败：${win.error}（点此重试）",
+                                        retryOffset = win.offset,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    return@forEach
+                }
+                // 只有轻步骤、没有 tool/thought 的轮次（通常很短）：本地直接分页渲染。
+                val steps = turn.steps
+                val maxOffset = (steps.size - STEP_WINDOW).coerceAtLeast(0)
+                val offset = (localStepOffsets[turn.key] ?: maxOffset).coerceIn(0, maxOffset)
+                val end = minOf(steps.size, offset + STEP_WINDOW)
+                rows.add(
+                    RoleDisplayRow.StepsHeader(
+                        turnKey = turn.key,
+                        start = offset,
+                        end = end,
+                        total = steps.size,
+                        offset = offset,
+                        remote = false,
+                    )
+                )
+                for (index in offset until end) {
+                    rows.add(RoleDisplayRow.StepRow(turn.key, steps[index], index))
+                }
+            }
+        }
+        rows
+    }
+
+    val extraTail = (if (pendingText != null) 1 else 0) + (if (showTyping) 1 else 0)
+    val olderOffset = if (feedDto.hasMore) 1 else 0
+    val itemCount = displayRows.size + extraTail + olderOffset
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val nearBottom by remember { derivedStateOf { !listState.canScrollForward } }
+    var firstScrollDone by remember(scopeKey) { mutableStateOf(false) }
+    val firstVisibleIndex by remember { derivedStateOf { listState.firstVisibleItemIndex } }
+
+    LaunchedEffect(scopeKey, itemCount) {
+        if (itemCount == 0) return@LaunchedEffect
+        if (!firstScrollDone) {
+            // 必须等 LazyColumn 真正完成首次布局（totalItemsCount > 0）再跳到底：
+            // 在首帧布局前调用 scrollToItem 会被布局初始位置 0 覆盖，页面就停在最顶部。
+            var waited = 0
+            while (listState.layoutInfo.totalItemsCount == 0 && waited < 90) {
+                delay(16)
+                waited++
+            }
+            val lastIndex = (itemCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(lastIndex)
+            // 同一 item 内可能还有未完整露出的内容，再贴一次底保证最后一行在屏幕内。
+            listState.scrollBy(100_000f)
+            firstScrollDone = true
+        } else {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val closeToEnd = lastVisible >= itemCount - 4 || !listState.canScrollForward
+            if (closeToEnd || pendingText != null) {
+                listState.animateScrollToItem((itemCount - 1).coerceAtLeast(0))
+                listState.animateScrollBy(100_000f)
+            }
+        }
+    }
+
+    // 滚到顶部自动拉更早的轮次（也保留顶部按钮可点）；停在底部时不误触发。
+    LaunchedEffect(firstVisibleIndex, firstScrollDone, nearBottom, feedDto.hasMore, ui.loadingOlder) {
+        if (!firstScrollDone) return@LaunchedEffect
+        if (feedDto.hasMore && !ui.loadingOlder && !nearBottom && firstVisibleIndex <= 1) {
+            vm.loadOlderTurns(role)
+        }
+    }
+
+    // 点开工具/思考步骤时才按偏移回读完整内容。
+    LaunchedEffect(detailStep?.key) {
+        val step = detailStep ?: return@LaunchedEffect
+        detailLoading = false
+        detailError = null
+        if (step.detail == null && step.hasDetail && step.offsets.isNotEmpty()) {
+            detailLoading = true
+            runCatching { vm.fetchStepDetail(task.id, role, step.offsets) }
+                .onSuccess { res ->
+                    if (detailStep?.key == step.key) {
+                        detailStep = step.copy(
+                            detail = res.text.ifBlank { "（无详情内容）" },
+                            detailTruncated = res.truncated,
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    if (detailStep?.key == step.key) detailError = e.message ?: "详情加载失败"
+                }
+            detailLoading = false
+        }
+    }
+
+    val userAnchors = remember(displayRows) {
+        displayRows.mapIndexedNotNull { index, row ->
+            val item = (row as? RoleDisplayRow.Base)?.item
+            if (item is RoleFeedBubble && item.bubble.role == "user") {
+                UserAnchor(
+                    rowIndex = index + olderOffset,
+                    text = item.bubble.text,
+                    time = item.bubble.time,
+                )
+            } else {
+                null
+            }
+        }
+    }
+    var railPreview by remember { mutableStateOf<UserAnchor?>(null) }
+    LaunchedEffect(railPreview) {
+        if (railPreview != null) {
+            delay(1800)
+            railPreview = null
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (feedDto.hasMore) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceAlt)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "记录较大，已只加载最近一段轮次；滑到顶部加载更早的历史",
+                    fontSize = 10.5.sp,
+                    color = colors.textTertiary,
+                )
+            }
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (displayRows.isEmpty() && extraTail == 0) {
+                if (role == "pm") {
+                    EmptyChat(task = task, onSuggestion = { vm.updateDraft(it) })
+                } else {
+                    RoleEmptyState(roleLabel)
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        start = 12.dp,
+                        end = if (userAnchors.isNotEmpty()) 46.dp else 12.dp,
+                        top = 8.dp,
+                        bottom = 14.dp,
+                    ),
+                ) {
+                    if (feedDto.hasMore) {
+                        item(key = "older-turns") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !ui.loadingOlder) { vm.loadOlderTurns(role) }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (ui.loadingOlder) "正在加载更早的轮次…" else "加载更早的轮次",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.primary,
+                                )
+                            }
+                        }
+                    }
+                    items(displayRows.size) { index ->
+                        when (val row = displayRows[index]) {
+                            is RoleDisplayRow.Base -> {
+                                when (val item = row.item) {
+                                    is RoleFeedDay -> DayDivider(item.label)
+                                    is RoleFeedBubble -> RoleBubbleRow(item.bubble, role)
+                                    is RoleFeedTurn -> RoleTurnCard(
+                                        turn = item.turn,
+                                        open = openTurns.contains(item.turn.key),
+                                        onToggle = {
+                                            openTurns = if (openTurns.contains(item.turn.key)) {
+                                                openTurns - item.turn.key
+                                            } else {
+                                                openTurns + item.turn.key
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            is RoleDisplayRow.StepsHeader -> RoleStepsHeaderRow(
+                                header = row,
+                                onPage = { newOffset ->
+                                    if (row.remote) {
+                                        vm.loadTurnSteps(role, row.turnKey, newOffset)
+                                    } else {
+                                        localStepOffsets = localStepOffsets + (row.turnKey to newOffset)
+                                    }
+                                },
+                            )
+                            is RoleDisplayRow.StepRow -> RoleStepRow(
+                                step = row.step,
+                                onClick = { detailStep = row.step },
+                            )
+                            is RoleDisplayRow.StepsLoading -> {
+                                val retryOffset = row.retryOffset
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (retryOffset != null) {
+                                                Modifier.clickable {
+                                                    vm.loadTurnSteps(role, row.turnKey, retryOffset)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        row.message,
+                                        fontSize = 11.sp,
+                                        color = if (retryOffset != null) colors.primary else colors.textTertiary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (pendingText != null) {
+                        item { PendingBubble(text = pendingText) }
+                    }
+                    if (showTyping) {
+                        item { TypingBubble() }
+                    }
+                }
+                if (userAnchors.isNotEmpty()) {
+                    ChatRail(
+                        anchors = userAnchors,
+                        firstVisibleItemIndex = firstVisibleIndex,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight(),
+                        onJump = { anchor ->
+                            scope.launch { listState.animateScrollToItem(anchor.rowIndex) }
+                        },
+                        onPreview = { railPreview = it },
+                    )
+                }
+                railPreview?.let { anchor ->
+                    RailPreviewCard(
+                        anchor = anchor,
+                        ordinal = userAnchors.indexOf(anchor),
+                        total = userAnchors.size,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 48.dp),
+                    )
+                }
+                if (!nearBottom && itemCount > 2) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = if (userAnchors.isNotEmpty()) 50.dp else 14.dp, bottom = 12.dp)
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.surface)
+                            .clickable {
+                                scope.launch {
+                                    listState.animateScrollToItem((itemCount - 1).coerceAtLeast(0))
+                                    listState.animateScrollBy(100_000f)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.ArrowDownward,
+                            contentDescription = "回到最新",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    detailStep?.let { step ->
+        TraceStepDetailSheet(
+            step = step,
+            loading = detailLoading,
+            error = detailError,
+            onDismiss = { detailStep = null },
+        )
+    }
+}
+
+private const val STEP_WINDOW = 50
+
+@Composable
+private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String) {
+    val colors = AiTeamTheme.colors
+    if (bubble.role == "report" && bubble.message != null) {
+        ReportCard(bubble.message)
+        return
+    }
+    if (bubble.role == "user") {
+        MessageBubble(
+            message = ChatMessageDto(role = "user", text = bubble.text, at = bubble.stamp),
+            firstOfGroup = true,
+        )
+        return
+    }
+    if (role == "pm" && bubble.message != null) {
+        MessageBubble(message = bubble.message, firstOfGroup = true)
+        return
+    }
+    val label = roleDisplayLabel(role)
+    val accent = when (role) {
+        "dev" -> colors.avatarGreen
+        "test" -> colors.avatarOrange
+        else -> colors.avatarBlue
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Avatar(text = label, color = accent, size = 30.dp)
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = when (role) {
+                        "dev" -> "开发 · 执行者"
+                        "test" -> "测试 · 独立验收"
+                        else -> "PM · 项目经理"
+                    },
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textSecondary,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(bubble.time, fontSize = 9.5.sp, color = colors.textTertiary)
+            }
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                color = colors.bubblePm,
+                shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+                border = BorderStroke(1.dp, colors.border),
+            ) {
+                Text(
+                    text = markdownText(bubble.text, colors, baseSize = 14.5.sp),
+                    fontSize = 14.5.sp,
+                    lineHeight = 21.sp,
+                    color = colors.text,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoleTurnCard(
+    turn: RoleTurnUi,
+    open: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colors = AiTeamTheme.colors
+    val statusText = when (turn.state) {
+        "running" -> "执行中"
+        "failed" -> "失败"
+        "cancelled" -> "已取消"
+        else -> "已完成"
+    }
+    val statusColor = when (turn.state) {
+        "running" -> colors.primary
+        "failed" -> colors.red
+        "cancelled" -> colors.orange
+        else -> colors.green
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        color = colors.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (open) "▾" else "▸",
+                fontSize = 15.sp,
+                color = colors.textTertiary,
+                modifier = Modifier.width(14.dp),
+            )
+            Surface(
+                color = statusColor.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(
+                    text = statusText,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.width(7.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = turn.summary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    lineHeight = 16.sp,
+                    color = colors.text,
+                )
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = "${turn.time} · ${if (turn.state == "running") "实时追加中" else "点击展开 / 收起"}",
+                    fontSize = 9.5.sp,
+                    color = colors.textTertiary,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (open) "收起" else "点击展开",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.primary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoleStepsHeaderRow(
+    header: RoleDisplayRow.StepsHeader,
+    onPage: (Int) -> Unit,
+) {
+    val colors = AiTeamTheme.colors
+    val maxOffset = (header.total - STEP_WINDOW).coerceAtLeast(0)
+    val canOlder = header.offset > 0 && !header.loading
+    val canNewer = header.offset < maxOffset && header.end < header.total && !header.loading
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val count = header.end - header.start
+            Text(
+                if (header.total == 0) "本轮无步骤" else "第 ${header.start + 1}–${header.end} / 共 ${header.total} 步",
+                fontSize = 10.sp,
+                color = colors.textTertiary,
+            )
+            Spacer(Modifier.weight(1f))
+            if (header.total > 0) {
+                Text("仅渲染 $count 条", fontSize = 9.5.sp, color = colors.textTertiary)
+            }
+        }
+        if (header.loading || canOlder || canNewer) {
+            Spacer(Modifier.height(3.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (header.loading) {
+                    Text(
+                        "正在加载这一页步骤…",
+                        fontSize = 10.5.sp,
+                        color = colors.textTertiary,
+                    )
+                } else {
+                    if (canOlder) {
+                        Text(
+                            "‹ 更早 $STEP_WINDOW 步",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onPage((header.offset - STEP_WINDOW).coerceAtLeast(0)) }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (canNewer) {
+                        Text(
+                            "更新 $STEP_WINDOW 步 ›",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    onPage(minOf(maxOffset, header.offset + STEP_WINDOW))
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun stepIconText(step: TraceStepUi): String = when (step.kind) {
+    "thought" -> "思"
+    "plan" -> "计"
+    "brief" -> "规"
+    "command" -> "令"
+    "notice" -> "事"
+    "tool" -> when {
+        step.text.startsWith("读取") -> "R"
+        step.text.startsWith("写入") || step.text.startsWith("编辑") -> "W"
+        step.text.startsWith("执行") -> "⌘"
+        else -> "T"
+    }
+    else -> if (step.agent == "frame") "事" else "·"
+}
+
+@Composable
+private fun RoleStepRow(step: TraceStepUi, onClick: () -> Unit) {
+    val colors = AiTeamTheme.colors
+    val tone = when (step.kind) {
+        "thought" -> colors.avatarOrange
+        "tool" -> when {
+            step.text.startsWith("读取") -> colors.avatarBlue
+            step.text.startsWith("写入") || step.text.startsWith("编辑") -> colors.avatarGreen
+            step.text.startsWith("执行") -> colors.avatarGreen
+            else -> colors.textSecondary
+        }
+        "notice", "brief", "command" -> colors.textTertiary
+        "plan" -> colors.primary
+        else -> colors.textTertiary
+    }
+    val clickable = step.detail != null || step.hasDetail
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, end = 2.dp, top = 1.dp, bottom = 1.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.surfaceAlt.copy(alpha = 0.55f))
+            .clickable(enabled = clickable, onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(tone.copy(alpha = 0.13f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = stepIconText(step),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tone,
+            )
+        }
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = step.text,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = colors.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(step.time, fontSize = 9.sp, color = colors.textTertiary)
+        if (!step.detail.isNullOrBlank() || step.hasDetail) {
+            Spacer(Modifier.width(5.dp))
+            Text("详情", fontSize = 9.5.sp, fontWeight = FontWeight.Medium, color = colors.primary)
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun TraceStepDetailSheet(
+    step: TraceStepUi,
+    loading: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+) {
+    val colors = AiTeamTheme.colors
+    val clipboard = LocalClipboardManager.current
+    val detail = step.detail?.takeIf { it.isNotBlank() } ?: step.text
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        contentColor = colors.text,
+        sheetState = state,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(colors.border),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        step.text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 22.sp,
+                        color = colors.text,
+                    )
+                    Text(
+                        "${if (step.agent == "frame") "调度器" else agentLabel(step.agent)} · ${step.time}",
+                        fontSize = 10.5.sp,
+                        color = colors.textTertiary,
+                    )
+                }
+                Icon(
+                    Icons.Rounded.ContentCopy,
+                    contentDescription = "复制",
+                    tint = colors.textSecondary,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !loading && error == null) {
+                            clipboard.setText(AnnotatedString(detail))
+                        }
+                        .padding(8.dp),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = colors.divider)
+            Spacer(Modifier.height(8.dp))
+            Text(step.detailLabel, fontSize = 10.5.sp, color = colors.textTertiary)
+            Spacer(Modifier.height(5.dp))
+            when {
+                loading -> Text(
+                    "正在加载完整内容…",
+                    fontSize = 12.sp,
+                    color = colors.textTertiary,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+                error != null -> Text(
+                    "详情加载失败：$error",
+                    fontSize = 12.sp,
+                    color = colors.red,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+                else -> Text(
+                    text = detail,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = colors.text,
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                )
+            }
+            if (!loading && error == null && step.detailTruncated) {
+                Spacer(Modifier.height(6.dp))
+                Text("内容过长，已截断至 64KB", fontSize = 10.sp, color = colors.textTertiary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoleChatSkeleton(roleLabel: String) {
+    val colors = AiTeamTheme.colors
+    val transition = rememberInfiniteTransition(label = "role-skeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.8f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(850, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "role-skeleton-alpha",
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .alpha(alpha),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // 右侧用户气泡骨架
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box(
+                modifier = Modifier
+                    .width(220.dp)
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
+                    .background(colors.border.copy(alpha = 0.75f)),
+            )
+        }
+        // 折叠轨迹卡片骨架
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = colors.surface,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, colors.border),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(18.dp).clip(RoundedCornerShape(6.dp)).background(colors.border))
+                    Spacer(Modifier.width(8.dp))
+                    Box(Modifier.width(96.dp).height(11.dp).clip(RoundedCornerShape(50)).background(colors.border))
+                    Spacer(Modifier.weight(1f))
+                    Box(Modifier.width(48.dp).height(10.dp).clip(RoundedCornerShape(50)).background(colors.border))
+                }
+                Spacer(Modifier.height(10.dp))
+                repeat(3) { index ->
+                    Row(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(18.dp).clip(RoundedCornerShape(6.dp)).background(colors.border))
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth(if (index == 1) 0.55f else 0.72f)
+                                .height(11.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(colors.border),
+                        )
+                    }
+                }
+            }
+        }
+        // 左侧 AI 回复骨架
+        Row(verticalAlignment = Alignment.Top) {
+            Box(Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(colors.border))
+            Spacer(Modifier.width(9.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Box(Modifier.width(82.dp).height(10.dp).clip(RoundedCornerShape(50)).background(colors.border))
+                Spacer(Modifier.height(7.dp))
+                Surface(
+                    color = colors.surface,
+                    shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+                    border = BorderStroke(1.dp, colors.border),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Box(Modifier.fillMaxWidth(0.9f).height(11.dp).clip(RoundedCornerShape(50)).background(colors.border))
+                        Spacer(Modifier.height(7.dp))
+                        Box(Modifier.fillMaxWidth(0.68f).height(11.dp).clip(RoundedCornerShape(50)).background(colors.border))
+                    }
+                }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box(
+                modifier = Modifier
+                    .width(168.dp)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
+                    .background(colors.border.copy(alpha = 0.75f)),
+            )
+        }
+        Text(
+            "正在加载${roleLabel}会话轨迹…",
+            fontSize = 11.sp,
+            color = colors.textTertiary,
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        )
+    }
+}
+
+@Composable
+private fun RoleChatError(message: String, onRetry: () -> Unit) {
+    val colors = AiTeamTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("会话轨迹加载失败", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.text)
+        Spacer(Modifier.height(6.dp))
+        Text(message, fontSize = 12.sp, lineHeight = 18.sp, color = colors.textTertiary, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "重试",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.primary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onRetry)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun RoleEmptyState(roleLabel: String) {
+    val colors = AiTeamTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(top = 48.dp, start = 24.dp, end = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .background(colors.surfaceAlt),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Rounded.Flag,
+                contentDescription = null,
+                tint = colors.textTertiary,
+                modifier = Modifier.size(28.dp),
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        Text("还没有${roleLabel}会话轨迹", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.text)
+        Spacer(Modifier.height(5.dp))
+        Text(
+            "开始执行后，思考与工具调用会按轮折叠显示在这里。",
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = colors.textTertiary,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/* ======================= 执行清单页面 ======================= */
+
+private fun planStatusText(status: String): String = when (status) {
+    "completed" -> "已完成"
+    "abandoned" -> "已结束（手动）"
+    else -> "进行中"
+}
+
+private fun stepStatusText(status: String): String = when (status) {
+    "done" -> "已完成"
+    "doing" -> "进行中"
+    "blocked" -> "卡住"
+    else -> "待做"
+}
+
+private fun stepTone(status: String, colors: com.aiteam.mobile.ui.theme.AppColors): Color = when (status) {
+    "done" -> colors.green
+    "doing" -> colors.primary
+    "blocked" -> colors.orange
+    else -> colors.textTertiary
+}
+
+@Composable
+private fun PlanScreen(
+    task: TaskDto,
+    stopping: Boolean,
+    onBack: () -> Unit,
+    onStopPlan: () -> Unit,
+) {
+    val colors = AiTeamTheme.colors
+    val plan = task.plan
+    var confirmStop by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize().background(colors.bg)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = colors.text,
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+            Spacer(Modifier.width(3.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "执行清单",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.text,
+                    )
+                    if (plan != null && plan.steps.isNotEmpty()) {
+                        Spacer(Modifier.width(7.dp))
+                        val done = plan.steps.count { it.status == "done" }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = colors.softBlue,
+                        ) {
+                            Text(
+                                "$done/${plan.steps.size}",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.primary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Text(
+                    task.title.ifBlank { "新会话" },
+                    fontSize = 10.5.sp,
+                    color = colors.textTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (plan?.status == "active") {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = colors.red.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, colors.red.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = !stopping) { confirmStop = true },
+                ) {
+                    Text(
+                        if (stopping) "结束中…" else "结束清单",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.red,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = colors.divider, thickness = 0.6.dp)
+
+        if (plan == null || plan.steps.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 28.dp, vertical = 64.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(66.dp)
+                        .clip(CircleShape)
+                        .background(colors.softBlue),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Checklist,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "当前会话还没有执行清单",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.text,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "遇到复杂任务时，PM 会在派单前把它拆成 3–10 步，写清每一步做完是什么样以及如何验收。",
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    color = colors.textTertiary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            val steps = plan.steps
+            val done = steps.count { it.status == "done" }
+            val remaining = steps.size - done
+            val current = if (plan.status == "active") {
+                steps.firstOrNull { it.status == "doing" }
+                    ?: steps.firstOrNull { it.status != "done" }
+            } else {
+                null
+            }
+            val fraction = if (steps.isEmpty()) 0f else done.toFloat() / steps.size
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 14.dp,
+                    bottom = 26.dp,
+                ),
+            ) {
+                item(key = "plan-hero") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.softBlue,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.14f)),
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(verticalAlignment = Alignment.Top) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "任务进度",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textSecondary,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        Text(
+                                            "$done",
+                                            fontSize = 30.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.primary,
+                                        )
+                                        Text(
+                                            " / ${steps.size} 步已完成",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.textSecondary,
+                                            modifier = Modifier.padding(bottom = 4.dp),
+                                        )
+                                    }
+                                }
+                                val planTone = when (plan.status) {
+                                    "completed" -> colors.green
+                                    "abandoned" -> colors.orange
+                                    else -> colors.primary
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = colors.surface.copy(alpha = 0.82f),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(planTone),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            planStatusText(plan.status),
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = planTone,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(colors.surface.copy(alpha = 0.9f)),
+                            ) {
+                                if (done > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(fraction)
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(colors.primary),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                when {
+                                    remaining > 0 -> "还剩 $remaining 步"
+                                    plan.status == "completed" -> "全部步骤已完成"
+                                    plan.status == "abandoned" -> "清单已手动结束，已完成记录保留"
+                                    else -> "等待下一步"
+                                },
+                                fontSize = 11.sp,
+                                color = colors.textSecondary,
+                            )
+                            if (current != null) {
+                                Spacer(Modifier.height(12.dp))
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = colors.surface.copy(alpha = 0.86f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.15f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.primary.copy(alpha = 0.13f)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.PlayArrow,
+                                                contentDescription = null,
+                                                tint = colors.primary,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.width(9.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "当前第 ${current.id} 步",
+                                                fontSize = 10.sp,
+                                                color = colors.textTertiary,
+                                            )
+                                            Spacer(Modifier.height(1.dp))
+                                            Text(
+                                                current.title,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                lineHeight = 18.sp,
+                                                color = colors.text,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                item(key = "plan-steps-title") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 18.dp, bottom = 9.dp, start = 2.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "步骤清单",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.text,
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            "共 ${steps.size} 步",
+                            fontSize = 10.5.sp,
+                            color = colors.textTertiary,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (plan.updatedAt.isNotBlank()) {
+                            Text(
+                                "更新 ${TimeFmt.stamp(plan.updatedAt)}",
+                                fontSize = 10.sp,
+                                color = colors.textTertiary,
+                            )
+                        }
+                    }
+                }
+                items(steps.size, key = { index -> "plan-step-${steps[index].id}" }) { index ->
+                    PlanStepCard(step = steps[index])
+                }
+            }
+        }
+    }
+
+    if (confirmStop) {
+        AlertDialog(
+            onDismissRequest = { if (!stopping) confirmStop = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.text,
+            textContentColor = colors.textSecondary,
+            title = {
+                Text("结束这份清单？", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            },
+            text = {
+                Text(
+                    "已完成的步骤记录会保留，剩余步骤不再按清单自动推进；之后 PM 仍可重新提交一份新清单。",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !stopping,
+                    onClick = {
+                        confirmStop = false
+                        onStopPlan()
+                    },
+                ) {
+                    Text("结束清单", color = colors.red, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !stopping, onClick = { confirmStop = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PlanStepCard(step: com.aiteam.mobile.data.PlanStepDto) {
+    val colors = AiTeamTheme.colors
+    val tone = stepTone(step.status, colors)
+    val isDoing = step.status == "doing"
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp),
+        color = colors.surface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            if (isDoing) 1.4.dp else 1.dp,
+            if (isDoing) colors.primary.copy(alpha = 0.45f) else colors.border,
+        ),
+        shadowElevation = if (isDoing) 2.dp else 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(tone.copy(alpha = 0.13f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (step.status) {
+                    "done" -> Icon(
+                        Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = colors.green,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    "doing" -> Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    "blocked" -> Text(
+                        "!",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.orange,
+                    )
+                    else -> Text(
+                        step.id.toString(),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textTertiary,
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "第 ${step.id} 步",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textTertiary,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = tone.copy(alpha = 0.11f),
+                    ) {
+                        Text(
+                            stepStatusText(step.status),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tone,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = step.title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 20.sp,
+                    color = colors.text,
+                )
+                val acceptance = step.acceptance?.trim().orEmpty()
+                if (acceptance.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.surfaceAlt,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, colors.divider),
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                "验收标准",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textTertiary,
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                acceptance,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                val metaParts = mutableListOf<String>()
+                if (step.reviewNo != null) metaParts.add("依据 REVIEW-${step.reviewNo}.md")
+                if (step.devRound != null) metaParts.add("开发第 ${step.devRound} 轮")
+                if (step.doneAt != null) metaParts.add("完成于 ${TimeFmt.stamp(step.doneAt)}")
+                if (step.note.isNotBlank()) metaParts.add(step.note.trim())
+                if (metaParts.isNotEmpty()) {
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        metaParts.joinToString(" · "),
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        color = colors.textTertiary,
+                    )
+                }
+                if (step.evidence.isNotEmpty()) {
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        "证据",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textTertiary,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    step.evidence.forEach { item ->
+                        Row(
+                            modifier = Modifier.padding(vertical = 1.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Description,
+                                contentDescription = null,
+                                tint = colors.textTertiary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                item,
+                                fontSize = 10.5.sp,
+                                lineHeight = 15.sp,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

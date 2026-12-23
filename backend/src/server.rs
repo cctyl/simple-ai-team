@@ -2425,6 +2425,38 @@ fn empty_session_snapshot() -> SessionSnapshot {
     }
 }
 
+fn role_session_value(
+    snapshot: SessionSnapshot,
+    kind: AgentKind,
+    transcript: Vec<serde_json::Value>,
+    transcript_mode: &str,
+    transcript_truncated: bool,
+) -> serde_json::Value {
+    let commands = snapshot.commands.clone();
+    let mut value = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("role".to_string(), json!(kind.id()));
+        obj.insert("availableCommands".to_string(), json!(commands));
+        obj.insert("transcript".to_string(), json!(transcript));
+        obj.insert("transcriptMode".to_string(), json!(transcript_mode));
+        obj.insert(
+            "transcriptTruncated".to_string(),
+            json!(transcript_truncated),
+        );
+    }
+    value
+}
+
+fn session_snapshot_for(id: &str, ws: &TaskWorkspace, kind: AgentKind) -> SessionSnapshot {
+    let mut snapshot = SessionManager::global()
+        .snapshot(id, kind)
+        .unwrap_or_else(empty_session_snapshot);
+    if snapshot.usage.is_none() {
+        snapshot.usage = crate::acp::read_usage(&ws.root, kind);
+    }
+    snapshot
+}
+
 /// `GET /api/tasks/{id}/sessions/{role}`：角色 ACP 会话快照 + 本地 transcript。
 async fn get_role_session(
     State(app): State<Arc<AppState>>,
@@ -2432,23 +2464,324 @@ async fn get_role_session(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = role_kind(&role)?;
     let ws = open_ws(&app, &id)?;
-    let mut snapshot = SessionManager::global()
-        .snapshot(&id, kind)
-        .unwrap_or_else(empty_session_snapshot);
-    if snapshot.usage.is_none() {
-        snapshot.usage = crate::acp::read_usage(&ws.root, kind);
-    }
+    let snapshot = session_snapshot_for(&id, &ws, kind);
     let transcript = SessionManager::read_transcript(&ws.root, kind);
-    let mut value = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("role".to_string(), json!(kind.id()));
-        obj.insert(
-            "availableCommands".to_string(),
-            json!(snapshot.commands.clone()),
-        );
-        obj.insert("transcript".to_string(), json!(transcript));
+    Ok(Json(role_session_value(
+        snapshot, kind, transcript, "full", false,
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptTailQuery {
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}/meta`：角色会话轻量快照（连接状态/会话 ID/用量）。
+///
+/// 界面切页签不再整份下载 transcript（角色窗口走 `/turns` 分层入口），
+/// 这里只给头部工具栏需要的状态。
+async fn get_role_session_meta(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let snapshot = session_snapshot_for(&id, &ws, kind);
+    Ok(Json(role_session_value(
+        snapshot,
+        kind,
+        Vec::new(),
+        "meta",
+        false,
+    )))
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}/transcript?tail=N`：只返回末尾 N 条原始记录。
+///
+/// 调试用：界面已改走 `/turns` 分层入口（摘要 + 按需详情），这里保留原始条目
+/// 形态，排查协议问题或写脚本时直接看。
+async fn get_role_session_transcript(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Query(query): Query<TranscriptTailQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let limit = query.tail.unwrap_or(5000).clamp(50, 20_000);
+    let snapshot = session_snapshot_for(&id, &ws, kind);
+    let root = ws.root.clone();
+    let (transcript, truncated) = tokio::task::spawn_blocking(move || {
+        SessionManager::read_transcript_tail(&root, kind, limit)
+    })
+    .await
+    .unwrap_or((Vec::new(), false));
+    Ok(Json(role_session_value(
+        snapshot, kind, transcript, "tail", truncated,
+    )))
+}
+
+/// 轮次接口的查询参数：`afterOffset` 增量轮询，`beforeOffset` 向上翻页。
+#[derive(Debug, Deserialize)]
+struct RoleTurnsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default, rename = "afterOffset", alias = "after_offset")]
+    after_offset: Option<u64>,
+    #[serde(default, rename = "beforeOffset", alias = "before_offset")]
+    before_offset: Option<u64>,
+}
+
+/// 从 logs/timeline.md 回放框架事件（与 /activity 同一坐标系，只保留框架事件）。
+fn timeline_events_for(ws: &TaskWorkspace) -> Vec<crate::timeline::TimelineEvent> {
+    let raw = std::fs::read_to_string(ws.timeline_path()).unwrap_or_default();
+    let mut all = Vec::new();
+    for line in raw.lines() {
+        if let Some(mut event) = crate::timeline::parse_line(line, "")
+            && event.is_framework_event()
+        {
+            event.seq = Some(all.len() as u64);
+            all.push(event);
+        }
     }
-    Ok(Json(value))
+    all
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}/turns`：角色窗口的分层入口。
+///
+/// 返回按轮折叠的轨迹摘要 + 开发/测试气泡，不带 rawInput/rawOutput 大字段；
+/// 工具详情走 `/step?offsets=` 按需取。无状态：每次请求独立读文件解析。
+async fn get_role_turns(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Query(query): Query<RoleTurnsQuery>,
+) -> Result<Json<crate::turns::RoleFeed>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let limit = query.limit.unwrap_or(3).clamp(1, 50);
+    let root = ws.root.clone();
+    let created_at = std::fs::read_to_string(ws.state_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("createdAt")
+                .or_else(|| value.get("created_at"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let feed = tokio::task::spawn_blocking(move || {
+        let events = timeline_events_for(&ws);
+        let messages = crate::chat::load(&ws.chat_path());
+        let build = |entries: &[crate::turns::IndexedEntry],
+                     truncated_start: bool,
+                     after: Option<u64>,
+                     before: Option<u64>| {
+            let input = crate::turns::FeedInput {
+                role: kind.id(),
+                entries,
+                events: &events,
+                messages: &messages,
+                created_at: &created_at,
+            };
+            let mut feed = crate::turns::build_role_feed(&input);
+            feed.reached_start = !truncated_start;
+            feed.has_more = false;
+            crate::turns::clip_feed(&mut feed, limit, after, before);
+            feed
+        };
+        if let Some(after) = query.after_offset {
+            // 增量轮询：从上次返回的末尾偏移读到文件尾，只拿新增条目。
+            let entries = SessionManager::read_transcript_from_offset(&root, kind, after);
+            let mut feed = build(&entries, false, Some(after), None);
+            // 增量响应保留步骤：它们是 running 轮的实时更新。
+            feed.reached_start = true;
+            feed.has_more = false;
+            return feed;
+        }
+        // 首屏 / 向上翻页：按字节窗口倒读，不够一整页或最旧轮次被窗口起点切断就加倍窗口；
+        // 不扫全文件。每轮返回的都是完整轮次。
+        let mut window_bytes: u64 = 24 * 1024 * 1024;
+        loop {
+            let (entries, truncated_start) = SessionManager::read_transcript_window_indexed(
+                &root,
+                kind,
+                query.before_offset,
+                window_bytes,
+            );
+            let first_entry_offset = entries.first().map(|entry| entry.offset);
+            let starts_at_user = entries.first().is_some_and(|entry| {
+                entry.value.get("type").and_then(|value| value.as_str()) == Some("user")
+            });
+            let mut feed = build(&entries, truncated_start, None, None);
+            // clip_feed 会把 window_start 更新为最老保留轮的起点：它若正好等于窗口第一行
+            // 且第一行不是 user（开轮指令），说明这一轮被窗口起点截断了，要扩大窗口重读。
+            let cut =
+                truncated_start && !starts_at_user && first_entry_offset == Some(feed.window_start);
+            let filled = feed.turns.len() >= limit;
+            if !truncated_start || (filled && !cut) {
+                // 首屏/翻页不带重步骤（tool/thought），展开该轮时走 /steps 按需取。
+                crate::turns::strip_heavy_steps(&mut feed);
+                return feed;
+            }
+            // 窗口不足：加倍后重读（最大到整份文件）。
+            let Ok(meta) =
+                std::fs::metadata(root.join("sessions").join(format!("{}.jsonl", kind.id())))
+            else {
+                crate::turns::strip_heavy_steps(&mut feed);
+                return feed;
+            };
+            if window_bytes >= meta.len() {
+                crate::turns::strip_heavy_steps(&mut feed);
+                return feed;
+            }
+            window_bytes = window_bytes.saturating_mul(2);
+        }
+    })
+    .await
+    .unwrap_or_default();
+    Ok(Json(feed))
+}
+
+#[derive(Debug, Deserialize)]
+struct RoleTurnStepsQuery {
+    /// 轮次 ID：`t<start_offset>`（来自 /turns 响应）。
+    turn: String,
+    /// 步骤窗口起点（0 起）；省略时默认取最后 `limit` 条。
+    #[serde(default)]
+    offset: Option<usize>,
+    /// 窗口大小：默认 50（界面一屏只渲染 50 条，不再一次传整轮上千步）。
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}/steps?turn=t<offset>&offset=&limit=50`：
+/// 展开单轮时按需取该轮的**一页**步骤（默认最后 50 条）。
+///
+/// 服务端合并时间线事件后切片返回；`stepCount` 仍是该轮总步数，客户端据此翻页。
+async fn get_role_turn_steps(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Query(query): Query<RoleTurnStepsQuery>,
+) -> Result<Json<crate::turns::RoleTurn>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let Some(start_offset) = query
+        .turn
+        .strip_prefix('t')
+        .and_then(|rest| rest.parse::<u64>().ok())
+    else {
+        return Err(ApiError::bad_request(format!(
+            "非法轮次 ID：{}",
+            query.turn
+        )));
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let created_at = std::fs::read_to_string(ws.state_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("createdAt")
+                .or_else(|| value.get("created_at"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let root = ws.root.clone();
+    let requested_offset = query.offset;
+    let turn = tokio::task::spawn_blocking(move || {
+        let entries = SessionManager::read_transcript_turn_span(&root, kind, start_offset);
+        // 只保留落在本轮时间区间内的框架事件/聊天事件：单轮 feed 里没有其它轮次可做
+        // “最近一轮”归属，若把全时间线事件都传进来会被全部挂到这一轮上。
+        let start_at = entries
+            .iter()
+            .find(|entry| entry.offset == start_offset)
+            .and_then(|entry| entry.value.get("at").and_then(|v| v.as_str()))
+            .map(crate::turns::normalize_at)
+            .unwrap_or_default();
+        let end_at = entries
+            .last()
+            .and_then(|entry| entry.value.get("at").and_then(|v| v.as_str()))
+            .map(crate::turns::normalize_at)
+            .unwrap_or_else(|| start_at.clone());
+        let in_span = |raw: &str| {
+            let at = crate::turns::normalize_at(raw);
+            at >= start_at && at <= end_at
+        };
+        let events: Vec<_> = timeline_events_for(&ws)
+            .into_iter()
+            .filter(|event| in_span(&event.at))
+            .collect();
+        let messages: Vec<_> = crate::chat::load(&ws.chat_path())
+            .into_iter()
+            .filter(|message| message.role == "event" && in_span(&message.at))
+            .collect();
+        let input = crate::turns::FeedInput {
+            role: kind.id(),
+            entries: &entries,
+            events: &events,
+            messages: &messages,
+            created_at: &created_at,
+        };
+        let feed = crate::turns::build_role_feed(&input);
+        let mut turn = feed
+            .turns
+            .into_iter()
+            .find(|turn| turn.start_offset == start_offset)?;
+        let total = turn.steps.len();
+        let offset = requested_offset
+            .unwrap_or_else(|| total.saturating_sub(limit))
+            .min(total);
+        let end = (offset + limit).min(total);
+        turn.steps = turn.steps[offset..end].to_vec();
+        turn.step_count = total;
+        turn.truncated = offset > 0 || end < total;
+        Some(turn)
+    })
+    .await
+    .unwrap_or(None);
+    match turn {
+        Some(turn) => Ok(Json(turn)),
+        None => Err(ApiError::not_found("找不到该轮次".to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RoleStepQuery {
+    /// 逗号分隔的字节偏移列表：一个步骤可能由多个条目（tool_call + updates）组成。
+    offsets: String,
+}
+
+/// `GET /api/tasks/{id}/sessions/{role}/step?offsets=a,b,c`：按需取单个步骤的详情。
+async fn get_role_step_detail(
+    State(app): State<Arc<AppState>>,
+    Path((id, role)): Path<(String, String)>,
+    Query(query): Query<RoleStepQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = role_kind(&role)?;
+    let ws = open_ws(&app, &id)?;
+    let offsets: Vec<u64> = query
+        .offsets
+        .split(',')
+        .filter_map(|part| part.trim().parse::<u64>().ok())
+        .take(64)
+        .collect();
+    if offsets.is_empty() {
+        return Err(ApiError::bad_request("offsets 不能为空".to_string()));
+    }
+    let root = ws.root.clone();
+    let (text, truncated) = tokio::task::spawn_blocking(move || {
+        let entries = SessionManager::read_transcript_entries_at(&root, kind, &offsets);
+        crate::turns::clip_step_detail(&crate::turns::step_detail_text(&entries))
+    })
+    .await
+    .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "text": text,
+        "truncated": truncated,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -5312,6 +5645,23 @@ pub async fn serve(
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/session-events", get(session_events))
         .route("/tasks/{id}/sessions/{role}", get(get_role_session))
+        .route(
+            "/tasks/{id}/sessions/{role}/transcript",
+            get(get_role_session_transcript),
+        )
+        .route(
+            "/tasks/{id}/sessions/{role}/meta",
+            get(get_role_session_meta),
+        )
+        .route("/tasks/{id}/sessions/{role}/turns", get(get_role_turns))
+        .route(
+            "/tasks/{id}/sessions/{role}/steps",
+            get(get_role_turn_steps),
+        )
+        .route(
+            "/tasks/{id}/sessions/{role}/step",
+            get(get_role_step_detail),
+        )
         .route(
             "/tasks/{id}/sessions/{role}/prompt",
             post(role_session_prompt),
