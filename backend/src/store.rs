@@ -275,6 +275,17 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// 发送成功后清理与已发消息同文的草稿（多端/旧缓存兜底）。
+    /// 只在草稿内容确实等于这条消息时删除，不会误清用户随后新输入的内容。
+    pub fn clear_draft_if_text(&self, task_id: &str, sent_text: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM chat_drafts WHERE task_id = ?1 AND trim(text) = trim(?2)",
+            params![task_id, sent_text],
+        )?;
+        Ok(())
+    }
+
     /// 清掉一个会话的草稿（发送成功、或会话被删除时）。
     pub fn clear_draft(&self, task_id: &str) -> Result<()> {
         let conn = self.connect()?;
@@ -610,6 +621,21 @@ mod tests {
 
         store.clear_draft("task-ws-1-2").unwrap();
         assert!(store.load_draft("task-ws-1-2").unwrap().is_none());
+
+        // 发送兜底：同文草稿被清掉，不同文草稿保留。
+        store.save_draft("task-ws-1-1", "发出去的话", &[]).unwrap();
+        store
+            .clear_draft_if_text("task-ws-1-1", "发出去的话")
+            .unwrap();
+        assert!(store.load_draft("task-ws-1-1").unwrap().is_none());
+        store.save_draft("task-ws-1-1", "还在写", &[]).unwrap();
+        store
+            .clear_draft_if_text("task-ws-1-1", "别的消息")
+            .unwrap();
+        assert_eq!(
+            store.load_draft("task-ws-1-1").unwrap().unwrap().text,
+            "还在写"
+        );
     }
 
     #[test]

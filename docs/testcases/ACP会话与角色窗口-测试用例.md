@@ -48,6 +48,7 @@
 | T-A25 | ACCEPTANCE 的 AC 条目兼容列表/表格/标题写法 | `ACCEPTANCE.md` 用 `- AC-n：`、表格行（`\| AC-n \| … \|`）、`## AC-n：` 或 `### AC-n：` 写验收项，执行文档校验 | 三种写法均能统计为 AC 条目（去重、按编号）；`validate_docs` 的 `ac_count > 0` 成立；TESTS 的 AC 引用断言可基于解析结果；同一文档混合写法不重复计数。验证：单测 `counts_unique_ac_numbers`、`parses_acceptance_items` 的标题断言 + E2E 文档阶段「三份文档齐备，AC 共 12 条」 |
 | T-A26 | 思考先于工具/计划落盘 | 跑一轮含思考 + 工具调用（`tool_call`/`tool_call_update`）的 dev/test 轮，查看 `sessions/<role>.jsonl` 顺序与折叠块展开顺序 | 思考在对应工具调用之前写入 transcript（工具到达前先 flush）；turn_end 不重复写；折叠块展开后「思考」位于其后的工具/计划之前；纯思考无工具时仍在最终 agent 之前。验证：单测 `flush_turn_buffers_writes_thought_before_agent`、`flush_pending_thought_writes_once_before_tools` + E2E dev 轮 transcript 实跑 |
 | T-A27 | 超大 transcript 分层按需加载与增量 | 选择一个开发会话 `sessions/dev.jsonl` 已上百 MB 的任务，从 PM 切到开发标签；展开末尾大轮次并翻步骤页；点开一个工具步骤；再执行一次增量轮询 | 首屏只请求 `GET /sessions/{role}/turns?limit=3`（响应只含 3 轮摘要 + 轻步骤，不含 tool/thought 单行；`task-27` dev 首屏约 36KB，PM 约 7KB），客户端不再下载/解析原始 transcript；向上翻页带 `beforeOffset`、滚动到底部自动加载更早轮次；展开某轮时才请求 `/steps?turn=t<offset>&offset=&limit=50`（只返回一页 50 条，约 10KB，不再一次下载整轮 1209 条），翻页时按新 offset 再取 50 条；点步骤才请求 `/step?offsets=...` 回读完整 rawInput/rawOutput（64KB 封顶）；运行中自动展开、结束后自动折叠；增量轮询只带 `afterOffset`，无新增时响应约百字节；时间线事件不单独铺行，已并入轮次步骤；验证：`cargo test turns`（解析/轮次/分页/裁剪/详情）、`npm run build` |
+| T-A28 | 实时思考归入运行轮次与详情完整展示 | 开发/测试/PM 运行中进入思考阶段，观察时间轴；待思考落盘后在展开的轨迹列表点击该「思考」步骤（以及任一带省略号的工具步骤） | 流式思考显示在当前运行轮次折叠块内部末尾（标「思考中…」），不再作为独立消息行游离在轮次外；点击实时思考可看当前全文；思考落盘/轮结束自动折叠后由正式「思考」步骤替换且不重复；点击轨迹步骤弹出的「轨迹详情」必须显示 `/step?offsets=` 返回的完整正文（不再只有行内 60 字省略预览），超过 64KB 才提示截断；验证：`npm run build` + 浏览器实测（task-27 dev `s140037211` 思考详情 10433 字全量显示） |
 | T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置、或仅在设置库配了 CLI/模型时，完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`（本地 pi-acp 声明 resume 时走 `session/resume`），不再重发 `brief` |
 
 ## 结果记录表
@@ -60,6 +61,7 @@
 | 2026-12-19 09:14–16:40 | 本地构建 `D:\project\pi-acp\dist`；后端新二进制（F18–F20）；全新宠物领养平台 `task-39-20261219-091728`（工作区 `pet-adoption-20261219`） | 三角色均 `pi` + `shangtang-lite/sensenova-6.8-flash-lite`（密钥已恢复；无 401/panic） | T-A22/T-A23 通过：三角色折叠默认收起、两级内联展开、工具按 toolCallId 合并、timeline 104 条框架事件 + 16 阶段标题、`/activity` 120 条全框架、无角色动作行；T-A24 通过：F18 单测覆盖同轮冲突 + E2E 现场 PM 只提交单一 `/plan`、立即结束本轮、文档阶段随后执行；T-A25 通过：AC 标题/列表/表格解析单测 + 文档阶段 AC=12；T-A26 通过：dev/test transcript 思考在对应工具前（实跑）；T-A01/T-E01/T-E02 通过（4/4 步、独立测试 34/34、交付） | 修复 F18（同轮 `/plan` 被 `/prototype` 覆盖 + 轮询自锁）、F19（`## AC-n` 标题不被解析）、F20（思考排在工具后）；另见 6 项产品/流程缺陷 D-01～D-06；详见 `docs/宠物领养平台-全流程验收测试报告.md` |
 
 | 2026-12-23 | 本地前端 HMR + 后端重启（任务已暂停）；EKA2L1 会话 `task-27-20261220-202814`（dev transcript 约 119MB / 4.1 万条） | 不调用模型（只读会话与单测） | T-A27 验证：`cargo test reads_transcript_tail_from_file_end` 通过；`npm run build` 通过；重启后 `/sessions/dev/transcript?tail=5000` 返回 200（约 8.4MB）；实际界面按原型实现用户消息靠右、运行轨迹展开、完成后折叠、点开前不渲染、超过 50 条只保留 50 条滑动窗口 | 旧后端 404 实时缓存兜底保留；轨迹详情改为弹窗查看 |
+| 2026-12-24 | 本地 Vite HMR（不改后端）；浏览器 + task-27 开发运行中 | 不调用模型（只读会话与实测流式渲染） | T-A28 通过：修复详情弹窗对象代理比较 bug 后，思考步骤弹窗显示完整 10433 字（`pre` 长度 66+10433 或完整正文），不再只有 60 字预览；实时思考显示在运行中轮次折叠块内（`.turn-live-step` 位于 `.row.r-turn` 内，独立 `.row.r-trace.live` 为 0）且点击可看当前全文；落盘后由正式步骤替换；`npm run build` 通过 | 不涉及后端改动；Android 端无独立实时思考行，详情 Sheet 已按 key 守卫回填全文，无需改动 |
 
 ## 判定标准
 
@@ -71,5 +73,12 @@
 - 沙箱/受限环境中 `codebuddy --acp` 可能因读不到本机登录态返回 `Authentication required`，以真实登录环境的结果为准。
 - pi 依赖 ACP 适配器（本机为本地构建 `D:\project\pi-acp\dist`，`pi-acp@0.0.0-local`）；适配器能力（`loadSession`/`resume`/`systemPrompt`/是否上报 compaction、是否宣告 `/compact`）随版本变化，按 initialize 实际能力降级即可。本地构建声明 `load=true resume=true` 但不发 `compaction_update`（压缩以文本通知），框架按文本识别；npm `0.0.36` 无 `resume`，走 `session/load`。
 - 角色过程（思考/工具/框架指令/计划）的唯一数据源是 `sessions/<role>.jsonl`；`logs/timeline.md` 只给框架事件。旧会话 timeline 里遗留的角色动作行（`[pm]/[dev]/[test]`）和多行详情续行会被 `/activity`、`event_count`、`recent_timeline` 过滤，不再显示也不再参与序号；旧对话仍能通过 transcript 的折叠块查看角色过程。
-- 运行中的流式思考/文本仍按既有 `session-events` 增量显示；一轮结束（`turn_end`）后进入该轮的折叠块。折叠状态是 UI 本地状态，切会话/角色恢复默认收起。
+- 运行中的流式思考/文本仍按既有 `session-events` 增量显示；其中实时思考贴在当前运行轮次折叠块内部末尾（不再作为独立消息行），思考落盘/一轮结束（`turn_end`）后进入该轮的折叠块。折叠状态是 UI 本地状态，切会话/角色恢复默认收起。
 - 本次（2026-12-19）实时模型调用受本机 pi provider 401（`unknown pool key`）阻塞；已用历史 transcript + 旧 timeline 完成 UI/接口回归，新轮次不再写角色动作到 timeline 由代码与单测覆盖。
+
+- 增量窗口事件过滤：/turns?afterOffset 只保留不早于窗口第一条目时刻的框架/聊天事件（时间线无时刻阶段标题按上一条事件沿用），避免历史事件全部挂到唯一新轮次把步数放大；游标落轮内返回 `partial=true`。
+- 步数权威：展开/翻页 `/steps` 返回的 `stepCount` 覆盖本地计数，客户端不再用 maxOf 冻结旧缓存计数。
+
+- 思考等级单一入口与持久化（2026-12-24）：ACP 会话的 configOptions/modes 落盘到 `sessions/<role>.meta.json`（旧任务首次从 `logs/acp-<role>.jsonl` 尾部恢复）；后端重启/会话空闲时 `/meta` 仍返回 last known 配置；Web 头部只渲染一个「✦ 思考」专用下拉（`ThinkingLevelSelect.vue`），不再同时显示 modes 与 thought_level 两个思考开关；切换时后端同步 configOptions/currentMode 并落盘，新会话连接后自动恢复。
+
+- 未启动角色（如尚未进入测试阶段的测试角色）的思考等级入口：`/sessions/{role}/meta` 首次读取时若没有 meta 文件，后端按该角色有效 CLI/模型做一次 ACP `initialize + session/new` 能力探测（不发送 prompt、不消耗模型额度），写入 `sessions/<role>.meta.json` 后返回；测试页签未跑测试前即可看到并切换思考等级。

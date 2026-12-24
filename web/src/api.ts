@@ -229,6 +229,7 @@ export interface SessionConfigOption {
   id: string
   name: string
   type?: string
+  category?: string
   description?: string | null
   currentValue?: string | boolean
   options?: ConfigOptionChoice[]
@@ -291,6 +292,10 @@ export interface RoleTurn {
   steps: RoleStep[]
   /** afterOffset 增量窗口的常态：步骤被窗口起点截断，客户端要合并进既有轮。 */
   truncated?: boolean
+  /** 增量游标落在轮内：这是续写片段，客户端并入既有轮次。 */
+  partial?: boolean
+  /** 仅客户端维护：本轮出现过的全部步骤 id（含已折叠的 tool/thought），用于增量去重计数。 */
+  knownStepIds?: string[]
 }
 
 /** 开发/测试窗口的用户与角色气泡（PM 的气泡来自 chat.jsonl，走既有 /chat）。 */
@@ -775,7 +780,14 @@ export const api = {
     role: RoleKey,
     patch: { configId?: string; value?: unknown; modeId?: string },
   ) =>
-    request<{ ok: boolean }>(`/tasks/${id}/sessions/${role}/config`, {
+    request<{
+      ok: boolean
+      result?: {
+        configOptions?: SessionConfigOption[]
+        modes?: SessionModeOption[]
+        currentModeId?: string | null
+      }
+    }>(`/tasks/${id}/sessions/${role}/config`, {
       method: 'POST',
       body: JSON.stringify(patch),
     }),

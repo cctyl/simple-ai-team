@@ -252,6 +252,10 @@ data class RoleTurnDto(
     val stepCount: Int = 0,
     val steps: List<RoleStepDto> = emptyList(),
     val truncated: Boolean = false,
+    /** 增量游标落在轮内：这是续写片段，需要并入既有轮次而不是替换。 */
+    val partial: Boolean = false,
+    /** 仅客户端维护：本轮出现过的全部步骤 id（含已折叠的 tool/thought），用于增量去重计数。 */
+    val knownStepIds: List<String> = emptyList(),
 )
 
 @Serializable

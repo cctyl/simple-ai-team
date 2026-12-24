@@ -59,6 +59,10 @@ pub struct RoleTurn {
     pub steps: Vec<RoleStep>,
     /// 步骤是否被窗口截断（afterOffset 增量窗口的常态，客户端要合并而不是替换）。
     pub truncated: bool,
+    /// 增量窗口从这一轮中间开始（游标落在轮内）：这是一段续写片段，客户端要把
+    /// 步骤并入既有轮次，而不是当作一轮新轨迹替换。首屏/翻页的完整轮为 false。
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// 开发/测试窗口的用户/角色气泡（PM 的气泡来自 chat.jsonl，由既有 /chat 接口提供）。
@@ -364,8 +368,51 @@ impl TurnBuild {
             step_count,
             steps,
             truncated: false,
+            partial: false,
         })
     }
+}
+
+/// 只保留时间不早于 `start_at` 的框架事件与聊天事件。
+///
+/// 不变量：**事件窗口必须和条目窗口一致**。增量（afterOffset）只读了窗口起点的
+/// 新条目，这里必须同步裁掉更早的历史事件，否则 `build_role_feed` 会把它们全部
+/// 挂到窗口里唯一的新轮次上，把该轮步数放大成几百步。
+/// `start_at` 为空（窗口没有带时刻的条目）时原样保留，用于兼容无时间戳输入。
+pub fn filter_side_channels_since(
+    events: &[TimelineEvent],
+    messages: &[ChatMessage],
+    start_at: &str,
+    created_at: &str,
+) -> (Vec<TimelineEvent>, Vec<ChatMessage>) {
+    if start_at.is_empty() {
+        return (events.to_vec(), messages.to_vec());
+    }
+    // timeline 的阶段标题没有时刻（`at == "—"`），合并时沿用上一条事件的时刻；
+    // 过滤时也要按同样的“沿用”规则算出有效时刻，否则 `"—"` 会被字符串比较误当成最新。
+    let mut last_stamp = normalize_at(created_at);
+    let mut kept_events = Vec::new();
+    for event in events {
+        let raw = normalize_at(&event.at);
+        let effective = if stamp_ms(&raw) > 0 {
+            last_stamp = raw.clone();
+            raw
+        } else {
+            last_stamp.clone()
+        };
+        if effective.as_str() >= start_at {
+            kept_events.push(event.clone());
+        }
+    }
+    let kept_messages = messages
+        .iter()
+        .filter(|message| {
+            let at = normalize_at(&message.at);
+            stamp_ms(&at) > 0 && at.as_str() >= start_at
+        })
+        .cloned()
+        .collect();
+    (kept_events, kept_messages)
 }
 
 pub struct FeedInput<'a> {
@@ -1559,6 +1606,73 @@ mod tests {
         assert_eq!(turn.steps[1].detail.as_deref(), Some("node dist/index.js"));
         assert_eq!(turn.steps[2].kind, "thought");
         assert_eq!(turn.summary, "3 步 · 用时 10 秒");
+    }
+
+    #[test]
+    fn incremental_window_drops_side_channel_events_before_it() {
+        let entries = vec![
+            entry(
+                100,
+                json!({"type": "user", "at": at_time("10:04:00"), "source": "user", "text": "新问题"}),
+            ),
+            entry(
+                110,
+                json!({"type": "thought", "at": at_time("10:04:05"), "text": "想一想"}),
+            ),
+            entry(
+                120,
+                json!({"type": "turn_end", "at": at_time("10:04:10"), "stopReason": "end_turn"}),
+            ),
+        ];
+        let old_event = TimelineEvent {
+            task_id: "t".into(),
+            at: at_time("09:00:00"),
+            kind: "info".into(),
+            agent: None,
+            text: "很久以前的事件".into(),
+            seq: Some(1),
+            detail: None,
+        };
+        let new_event = TimelineEvent {
+            task_id: "t".into(),
+            at: at_time("10:04:06"),
+            kind: "info".into(),
+            agent: None,
+            text: "本轮事件".into(),
+            seq: Some(2),
+            detail: None,
+        };
+        let old_message = ChatMessage {
+            role: "event".into(),
+            text: "很久以前的框架事件".into(),
+            at: at_time("09:00:01"),
+            files: Vec::new(),
+            images: Vec::new(),
+            injected: false,
+        };
+        let (events, messages) = filter_side_channels_since(
+            &[old_event, new_event],
+            &[old_message],
+            "2026-12-23 10:04:00",
+            "2026-12-23 00:00:00",
+        );
+        let input = FeedInput {
+            role: "pm",
+            entries: &entries,
+            events: &events,
+            messages: &messages,
+            created_at: "2026-12-23 00:00:00",
+        };
+        let feed = build_role_feed(&input);
+        let turn = &feed.turns[0];
+        // 3 条本轮步骤：用户开轮（PM 用户消息不产步骤时是 thought + 本轮事件?）
+        // 关键断言：历史事件没有被挂进这一轮，步数远小于历史事件数量。
+        assert_eq!(events.len(), 1);
+        assert!(messages.is_empty());
+        assert_eq!(turn.steps.len(), 2);
+        assert!(turn.steps.iter().all(|step| step.text != "很久以前的事件"));
+        assert!(turn.steps.iter().any(|step| step.text == "本轮事件"));
+        assert_eq!(turn.step_count, 2);
     }
 
     #[test]

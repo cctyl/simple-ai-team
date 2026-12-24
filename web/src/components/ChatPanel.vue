@@ -18,6 +18,8 @@ import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
 import SessionAgents from './SessionAgents.vue'
+import ThinkingLevelSelect from './ThinkingLevelSelect.vue'
+import { isThinkingConfigOption, isThinkingModeList } from '../roleThinking'
 import TurnSteps from './TurnSteps.vue'
 
 const props = defineProps<{
@@ -99,6 +101,17 @@ const roleKey = computed<RoleKey>(() => props.role ?? 'pm')
 const isPm = computed(() => roleKey.value === 'pm')
 const roleLabel = computed(() => ROLE_LABEL[roleKey.value])
 const snapshot = computed(() => props.snapshot ?? null)
+
+/** 思考等级由专用组件统一渲染；这里只保留非思考类的模式/配置，避免重复下拉。 */
+const otherModes = computed(() => {
+  const modes = snapshot.value?.modes ?? []
+  return isThinkingModeList(modes) ? [] : modes
+})
+const otherConfigOptions = computed(() =>
+  (snapshot.value?.configOptions ?? []).filter(
+    (option) => !isThinkingConfigOption(option) && (option.options?.length ?? 0) > 0,
+  ),
+)
 
 const draft = ref('')
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -751,6 +764,8 @@ function clearOpenState(): void {
 const traceDetail = ref<TraceRow | null>(null)
 const copied = ref(false)
 let copyTimer: number | undefined
+/** 每次打开详情递增：异步回读完成时据此判断弹窗是否还是同一次打开。 */
+let traceDetailSeq = 0
 
 const KIND_LABEL: Record<string, string> = {
   action: '动作',
@@ -773,33 +788,69 @@ function kindLabel(kind: string): string {
 const traceDetailLoading = ref(false)
 
 function openTrace(row: TraceRow) {
+  const seq = ++traceDetailSeq
   traceDetail.value = row
   copied.value = false
-  void maybeFetchStepDetail(row)
+  traceDetailLoading.value = false
+  void maybeFetchStepDetail(row, seq)
 }
 
 /** 工具/思考步骤的详情不带在列表里：点开时按条目偏移回读原文。 */
-async function maybeFetchStepDetail(row: TraceRow): Promise<void> {
+async function maybeFetchStepDetail(row: TraceRow, seq = traceDetailSeq): Promise<void> {
   const id = props.task?.id
-  if (!id || row.detail || !row.hasDetail || !row.offsets?.length) return
+  if (!id || row.detail || !row.hasDetail || !row.offsets?.length) {
+    if (traceDetailSeq === seq) traceDetailLoading.value = false
+    return
+  }
   traceDetailLoading.value = true
   try {
     const res = await api.getRoleStepDetail(id, roleKey.value, row.offsets)
-    if (traceDetail.value === row) {
-      row.detail = res.text || '（无详情内容）'
-      row.detailTruncated = res.truncated
+    // traceDetail 是深响应式 ref：读出来的是代理对象，不能和原始 row 做 === 比较。
+    // 用本次打开序号 + 步骤 key 判断弹窗仍停在同一条详情上。
+    if (traceDetailSeq === seq && traceDetail.value?.key === row.key) {
+      traceDetail.value.detail = res.text || '（无详情内容）'
+      traceDetail.value.detailTruncated = res.truncated
     }
   } catch (error) {
-    if (traceDetail.value === row) {
-      row.detail = `详情加载失败：${error instanceof Error ? error.message : String(error)}`
+    if (traceDetailSeq === seq && traceDetail.value?.key === row.key) {
+      traceDetail.value.detail = `详情加载失败：${error instanceof Error ? error.message : String(error)}`
     }
   } finally {
-    traceDetailLoading.value = false
+    if (traceDetailSeq === seq) traceDetailLoading.value = false
   }
 }
 
 function closeTrace() {
+  traceDetailSeq++
   traceDetail.value = null
+  traceDetailLoading.value = false
+}
+
+/** 运行中的这轮思考还在 SSE 流里、尚未落盘：点开时直接看当前完整文本。 */
+function openLiveThought() {
+  const thought = props.liveThought ?? ''
+  if (!thought.trim()) return
+  const firstLine =
+    thought
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line) ?? ''
+  const preview = firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine
+  traceDetailSeq++
+  traceDetail.value = {
+    key: `live-thought:${roleKey.value}`,
+    time: 'now',
+    stamp: '',
+    text: preview ? `思考 · ${preview}` : '思考中…',
+    detail: thought,
+    detailLabel: '思考内容',
+    agent: roleKey.value,
+    kind: 'thought',
+    hasDetail: false,
+    offsets: [],
+  }
+  copied.value = false
+  traceDetailLoading.value = false
 }
 
 async function copyTrace() {
@@ -880,7 +931,7 @@ function turnRow(turn: RoleTurn): TurnRow {
     version: turn.stepCount,
     stepRemote: remote,
     stepOffset: remote ? (win?.offset ?? 0) : 0,
-    stepTotal: remote ? Math.max(win?.total ?? 0, turn.stepCount) : turn.stepCount,
+    stepTotal: remote ? (win?.total ?? turn.stepCount) : turn.stepCount,
     stepsLoading: remote ? (win?.loading ?? false) : false,
     stepError: remote ? (win?.error ?? null) : null,
   }
@@ -953,6 +1004,18 @@ const feedRows = computed<FeedItem[]>(() => {
 const hasRunningTurn = computed(() =>
   feedRows.value.some((item) => item.kind === 'turn' && item.row.state === 'running'),
 )
+/** 当前正在流式思考的这段文字归属于哪一轮：贴到该轮步骤列表末尾，而不是独立消息。 */
+const liveThoughtTurnKey = computed(() => {
+  if (!(props.liveThought ?? '').trim()) return null
+  const running = feedRows.value.filter(
+    (item) => item.kind === 'turn' && item.row.state === 'running',
+  )
+  const last = running[running.length - 1]
+  return last && last.kind === 'turn' ? last.row.key : null
+})
+function isLiveThoughtTurn(key: string): boolean {
+  return liveThoughtTurnKey.value === key
+}
 
 /**
  * 轮次展开策略：
@@ -1547,7 +1610,7 @@ watch(
     draftRole = roleKey.value
     void loadDraft(draftRole, draftTaskId)
     tab.value = 'chat'
-    traceDetail.value = null
+    closeTrace()
     clearOpenState()
     pendingPage = null
     anchorKey = null
@@ -1714,27 +1777,31 @@ function onKeydown(event: KeyboardEvent) {
         提示词 <span class="n">{{ counts.prompt }}</span>
       </button>
       <span class="spacer"></span>
-      <template v-if="snapshot?.modes?.length">
+      <ThinkingLevelSelect
+        :snapshot="snapshot"
+        :disabled="Boolean(roleLoading)"
+        @change="emit('config', $event)"
+      />
+      <template v-if="otherModes.length">
         <select
           class="role-select"
-          :value="snapshot.currentMode ?? ''"
+          :value="snapshot?.currentMode ?? ''"
           title="会话模式"
           @change="onModeChange"
         >
-          <option v-for="mode in snapshot.modes" :key="mode.id" :value="mode.id">
+          <option v-for="mode in otherModes" :key="mode.id" :value="mode.id">
             {{ mode.name }}
           </option>
         </select>
       </template>
-      <template v-for="opt in snapshot?.configOptions ?? []" :key="opt.id">
+      <template v-for="opt in otherConfigOptions" :key="opt.id">
         <select
-          v-if="opt.options?.length"
           class="role-select"
           :value="asConfigString(opt.currentValue)"
           :title="opt.name"
           @change="onConfigChange(opt.id, $event)"
         >
-          <option v-for="choice in opt.options" :key="choice.value" :value="choice.value">
+          <option v-for="choice in opt.options ?? []" :key="choice.value" :value="choice.value">
             {{ choice.name || choice.value }}
           </option>
         </select>
@@ -2194,6 +2261,28 @@ function onKeydown(event: KeyboardEvent) {
                   :running="item.row.state === 'running'"
                   @open="openTrace"
                 />
+                <div
+                  v-if="
+                    isTurnOpen(item.row.key) &&
+                    isLiveThoughtTurn(item.row.key) &&
+                    (liveThought ?? '').trim()
+                  "
+                  class="turn-live-step"
+                >
+                  <button
+                    type="button"
+                    class="turn-step-row thought clickable"
+                    title="点击查看当前思考全文"
+                    @click="openLiveThought"
+                  >
+                    <span class="turn-step-icon">思</span>
+                    <span class="turn-step-text">思考中…</span>
+                    <span class="turn-step-time">live</span>
+                  </button>
+                  <div class="trace-inline-text live-thought" @click="openLiveThought">
+                    {{ liveThought }}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -2201,20 +2290,6 @@ function onKeydown(event: KeyboardEvent) {
 
           <!-- 角色会话实时输出（开发 / 测试）：与 PM 回复使用同一套时间轴和气泡 -->
           <template v-if="!isPm">
-            <div v-if="(liveThought ?? '').trim()" class="row r-trace live">
-              <span class="gut">now</span>
-              <span class="spine">
-                <span class="avatar evt-dot" :class="roleKey"><i></i></span>
-              </span>
-              <div class="cont">
-                <div class="row-head">
-                  <span class="trace-agent" :class="roleKey">{{ agentLabel(roleKey) }}</span>
-                  <span class="tag">{{ kindLabel('thought') }}</span>
-                  <time>思考中…</time>
-                </div>
-                <div class="trace-inline-text live-thought">{{ liveThought }}</div>
-              </div>
-            </div>
             <div v-if="(liveText ?? '').trim()" class="row" :class="`r-${roleKey}`">
               <span class="gut">now</span>
               <span class="spine">
@@ -2232,7 +2307,7 @@ function onKeydown(event: KeyboardEvent) {
               </div>
             </div>
             <div
-              v-if="roleRunning && !hasRunningTurn && !(liveText ?? '').trim() && !(liveThought ?? '').trim()"
+              v-if="roleRunning && !hasRunningTurn && !(liveText ?? '').trim()"
               class="row"
               :class="`r-${roleKey}`"
             >
@@ -2244,6 +2319,9 @@ function onKeydown(event: KeyboardEvent) {
               </span>
               <div class="cont">
                 <div class="tool-line muted">{{ roleLabel }} 正在处理…</div>
+                <div v-if="(liveThought ?? '').trim()" class="trace-inline-text live-thought">
+                  {{ liveThought }}
+                </div>
               </div>
             </div>
           </template>

@@ -1632,6 +1632,50 @@ body.panel-resizing {
   flex: 1;
 }
 
+.chat-tabs .thinking-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+  color: var(--fg);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-tabs .thinking-select .thinking-glyph {
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.chat-tabs .thinking-select .thinking-label {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.chat-tabs .thinking-select-input {
+  height: 22px;
+  max-width: 92px;
+  padding: 0 2px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-tabs .thinking-select-input:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .chat-tabs .role-select {
   height: 24px;
   max-width: 170px;
@@ -6732,4 +6776,22 @@ body.panel-resizing {
 @keyframes sk-shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
+}
+
+/* 运行中轮次末尾的实时思考：属于这一轮轨迹，落盘后由真实「思考」步骤替换 */
+.turn-live-step {
+  margin-top: 6px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.turn-live-step .turn-step-row {
+  cursor: pointer;
+}
+
+.turn-live-step .trace-inline-text.live-thought {
+  padding: 2px 7px 6px 35px;
+  cursor: pointer;
 }

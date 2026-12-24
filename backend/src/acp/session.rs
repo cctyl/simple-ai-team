@@ -16,7 +16,7 @@ use crate::state::{TaskState, timestamp};
 use crate::timeline::Reporter;
 use crate::workspace::TaskWorkspace;
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,8 @@ struct Shared {
 pub struct SessionManager {
     actors: Mutex<HashMap<String, ActorHandle>>,
     events: broadcast::Sender<SessionEvent>,
+    /// 同一 (任务,角色) 的首次能力探测去重锁：避免多个并发 /meta 请求各起一个 ACP 进程。
+    meta_probe_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct ActorHandle {
@@ -77,11 +79,13 @@ enum ActorMsg {
         reply: oneshot::Sender<Result<()>>,
     },
     SetConfig {
+        task_dir: PathBuf,
         config_id: String,
         value: Value,
         reply: oneshot::Sender<Result<Value>>,
     },
     SetMode {
+        task_dir: PathBuf,
         mode_id: String,
         reply: oneshot::Sender<Result<Value>>,
     },
@@ -136,6 +140,7 @@ struct Live {
     agent_info: Option<Value>,
     capabilities_raw: Option<Value>,
     task_dir: PathBuf,
+    role: AgentKind,
     last_brief: String,
 }
 
@@ -188,6 +193,7 @@ impl SessionManager {
         Arc::new(Self {
             actors: Mutex::new(HashMap::new()),
             events,
+            meta_probe_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -284,6 +290,7 @@ impl SessionManager {
         &self,
         task_id: &str,
         kind: AgentKind,
+        task_dir: &Path,
         config_id: &str,
         value: Value,
     ) -> Result<Value> {
@@ -292,6 +299,7 @@ impl SessionManager {
         handle
             .tx
             .send(ActorMsg::SetConfig {
+                task_dir: task_dir.to_path_buf(),
                 config_id: config_id.to_string(),
                 value,
                 reply: tx,
@@ -300,17 +308,111 @@ impl SessionManager {
         rx.await.map_err(|_| anyhow!("ACP 会话已关闭"))?
     }
 
-    pub async fn set_mode(&self, task_id: &str, kind: AgentKind, mode_id: &str) -> Result<Value> {
+    pub async fn set_mode(
+        &self,
+        task_id: &str,
+        kind: AgentKind,
+        task_dir: &Path,
+        mode_id: &str,
+    ) -> Result<Value> {
         let handle = self.actor_handle(task_id, kind);
         let (tx, rx) = oneshot::channel();
         handle
             .tx
             .send(ActorMsg::SetMode {
+                task_dir: task_dir.to_path_buf(),
                 mode_id: mode_id.to_string(),
                 reply: tx,
             })
             .map_err(|_| anyhow!("ACP 会话已关闭"))?;
         rx.await.map_err(|_| anyhow!("ACP 会话已关闭"))?
+    }
+
+    /// 把落盘的会话能力（configOptions / modes / commands）合并进空闲会话快照：
+    /// 后端重启后 ACP 进程不在了，工具栏仍能显示并操作上次记住的选项。
+    pub fn apply_persisted_meta(task_dir: &Path, kind: AgentKind, snapshot: &mut SessionSnapshot) {
+        let Some(meta) = read_session_meta(task_dir, kind) else {
+            return;
+        };
+        if snapshot.config_options.is_empty() {
+            snapshot.config_options = meta.config_options;
+        }
+        if snapshot.modes.is_empty() {
+            snapshot.modes = meta.modes;
+        }
+        if snapshot.current_mode.is_none() {
+            snapshot.current_mode = meta.current_mode;
+        }
+        if snapshot.commands.is_empty() {
+            snapshot.commands = meta.commands;
+        }
+        if snapshot.agent_info.is_none() {
+            snapshot.agent_info = meta.agent_info;
+        }
+        if snapshot.capabilities.is_none() {
+            snapshot.capabilities = meta.capabilities;
+        }
+    }
+
+    /// 首次打开某个角色（例如还没开始过的测试角色）时，ACP 会话尚未建立、
+    /// 也没有任何记录可恢复：此时做一次 initialize + session/new 能力探测
+    /// （不调用模型、不消耗额度），拿到 configOptions/modes 并落盘。
+    pub async fn ensure_persisted_meta(
+        &self,
+        loaded: &LoadedConfig,
+        ws: &TaskWorkspace,
+        state: &TaskState,
+        kind: AgentKind,
+    ) -> Option<PersistedSessionMeta> {
+        if let Some(meta) = read_session_meta(&ws.root, kind) {
+            return Some(meta);
+        }
+        if let Some(snapshot) = self.snapshot(&ws.task_id, kind)
+            && (!snapshot.config_options.is_empty() || !snapshot.modes.is_empty())
+        {
+            let mut meta = PersistedSessionMeta {
+                config_options: snapshot.config_options,
+                modes: snapshot.modes,
+                current_mode: snapshot.current_mode,
+                commands: snapshot.commands,
+                agent_info: snapshot.agent_info,
+                capabilities: snapshot.capabilities,
+                ..Default::default()
+            };
+            meta.thinking_level = extract_thinking_level(
+                &meta.config_options,
+                &meta.modes,
+                meta.current_mode.as_deref(),
+            );
+            meta.updated_at = timestamp();
+            write_session_meta(&ws.root, kind, &meta);
+            return Some(meta);
+        }
+        let key = format!("{}:{}", ws.task_id, kind.id());
+        let lock = {
+            let mut locks = self
+                .meta_probe_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if let Some(meta) = read_session_meta(&ws.root, kind) {
+            return Some(meta);
+        }
+        match probe_session_capabilities(loaded, ws, state, kind).await {
+            Ok(meta) => {
+                write_session_meta(&ws.root, kind, &meta);
+                Some(meta)
+            }
+            Err(err) => {
+                eprintln!("[ACP] 探测 {} 会话能力失败：{err:#}", kind.id());
+                None
+            }
+        }
     }
 
     /// 读取某角色已落盘的 transcript 记录。
@@ -761,6 +863,419 @@ pub fn read_usage(task_dir: &Path, kind: AgentKind) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// 角色会话能力的落盘快照：ACP 进程不在了也能恢复工具栏的配置/模式选项。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSessionMeta {
+    #[serde(default)]
+    pub config_options: Vec<Value>,
+    #[serde(default)]
+    pub modes: Vec<Value>,
+    #[serde(default)]
+    pub current_mode: Option<String>,
+    #[serde(default)]
+    pub commands: Vec<Value>,
+    #[serde(default)]
+    pub agent_info: Option<Value>,
+    #[serde(default)]
+    pub capabilities: Option<Value>,
+    /// 规范化的思考等级（off/minimal/low/medium/high/max）：新会话建立后自动回放。
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn meta_path(task_dir: &Path, kind: AgentKind) -> PathBuf {
+    transcript_dir(task_dir).join(format!("{}.meta.json", kind.id()))
+}
+
+fn write_session_meta(task_dir: &Path, kind: AgentKind, meta: &PersistedSessionMeta) {
+    if task_dir.as_os_str().is_empty() {
+        return;
+    }
+    let dir = transcript_dir(task_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = meta_path(task_dir, kind);
+    let tmp = path.with_extension("meta.json.tmp");
+    if let Ok(text) = serde_json::to_string(meta) {
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// 旧任务第一次升级时没有 meta 文件：从原始协议日志尾部找回最近一次
+/// configOptions / modes（最多回看 8MB），之后都会走 meta 文件。
+fn recover_meta_from_logs(task_dir: &Path, kind: AgentKind) -> Option<PersistedSessionMeta> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = task_dir
+        .join("logs")
+        .join(format!("acp-{}.jsonl", kind.id()));
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(8 * 1024 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut meta = PersistedSessionMeta::default();
+    let mut found_config = false;
+    for line in text.lines().rev() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !found_config
+            && let Some(options) = value
+                .get("result")
+                .and_then(|res| res.get("configOptions"))
+                .and_then(Value::as_array)
+            && options.iter().any(is_thinking_config_option)
+        {
+            meta.config_options = options.clone();
+            found_config = true;
+        }
+        if meta.modes.is_empty()
+            && let Some(modes) = value.get("result").and_then(|res| res.get("modes"))
+        {
+            if let Some(available) = modes.get("availableModes").and_then(Value::as_array) {
+                meta.modes = available.clone();
+            }
+            if meta.current_mode.is_none()
+                && let Some(current) = modes.get("currentModeId").and_then(Value::as_str)
+            {
+                meta.current_mode = Some(current.to_string());
+            }
+        }
+        if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
+            match update
+                .get("sessionUpdate")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "config_option_update" if !found_config => {
+                    if let Some(options) = update.get("configOptions").and_then(Value::as_array)
+                        && options.iter().any(is_thinking_config_option)
+                    {
+                        meta.config_options = options.clone();
+                        found_config = true;
+                    }
+                }
+                "current_mode_update" if meta.current_mode.is_none() => {
+                    if let Some(mode) = update.get("currentModeId").and_then(Value::as_str) {
+                        meta.current_mode = Some(mode.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if found_config && !meta.modes.is_empty() && meta.current_mode.is_some() {
+            break;
+        }
+    }
+    if meta.config_options.is_empty() && meta.modes.is_empty() {
+        return None;
+    }
+    meta.thinking_level = extract_thinking_level(
+        &meta.config_options,
+        &meta.modes,
+        meta.current_mode.as_deref(),
+    );
+    meta.updated_at = timestamp();
+    Some(meta)
+}
+
+pub fn read_session_meta(task_dir: &Path, kind: AgentKind) -> Option<PersistedSessionMeta> {
+    let path = meta_path(task_dir, kind);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&text) {
+            return Some(meta);
+        }
+    }
+    let recovered = recover_meta_from_logs(task_dir, kind)?;
+    write_session_meta(task_dir, kind, &recovered);
+    Some(recovered)
+}
+
+fn is_thinking_config_option(option: &Value) -> bool {
+    let id = option
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let category = option
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = option
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "thought_level" | "thinking" | "thinking_level" | "reasoning_effort" | "reasoning"
+    ) || matches!(
+        category.as_str(),
+        "thought_level" | "thinking" | "reasoning"
+    ) || name.contains("thinking")
+        || name.contains("reasoning")
+        || name.contains("思考")
+}
+
+fn is_thinking_modes(modes: &[Value]) -> bool {
+    if modes.is_empty() {
+        return false;
+    }
+    const LEVELS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "max"];
+    let mut recognized = false;
+    for mode in modes {
+        let id = mode
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = mode
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_thinking = LEVELS.contains(&id.as_str())
+            || name.contains("thinking")
+            || name.contains("reasoning")
+            || name.contains("思考");
+        if !looks_thinking {
+            return false;
+        }
+        recognized = true;
+    }
+    recognized
+}
+
+fn extract_thinking_level(
+    config_options: &[Value],
+    modes: &[Value],
+    current_mode: Option<&str>,
+) -> Option<String> {
+    if let Some(option) = config_options
+        .iter()
+        .find(|opt| is_thinking_config_option(opt))
+        && let Some(value) = option.get("currentValue").and_then(Value::as_str)
+        && !value.is_empty()
+    {
+        return Some(value.to_string());
+    }
+    if is_thinking_modes(modes) {
+        return current_mode.map(str::to_string);
+    }
+    None
+}
+
+/// 让 ACP 返回的两套“思考等级”视图（modes 与 configOption thought_level）
+/// 永远指向同一个值，避免界面出现两个互相矛盾的切换器。
+fn sync_thinking_views(live: &mut Live) {
+    let option_index = live
+        .config_options
+        .iter()
+        .position(is_thinking_config_option);
+    if let Some(index) = option_index {
+        let current = live.config_options[index]
+            .get("currentValue")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(level) = current.as_str() {
+            let mode_known = live
+                .modes
+                .iter()
+                .any(|mode| mode.get("id").and_then(Value::as_str) == Some(level));
+            if mode_known || is_thinking_modes(&live.modes) {
+                live.current_mode = Some(level.to_string());
+            }
+        }
+    }
+    if let Some(mode) = live.current_mode.clone()
+        && let Some(index) = option_index
+    {
+        let has_mode = live.config_options[index]
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .any(|item| item.get("value").and_then(Value::as_str) == Some(mode.as_str()))
+            })
+            .unwrap_or(false);
+        if has_mode {
+            live.config_options[index]["currentValue"] = json!(mode);
+        }
+    }
+}
+
+fn persist_live_meta(live: &Live) {
+    if live.task_dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut meta = read_session_meta(&live.task_dir, live.role).unwrap_or_default();
+    if !live.config_options.is_empty() || !live.modes.is_empty() {
+        meta.config_options = live.config_options.clone();
+        meta.modes = live.modes.clone();
+        meta.current_mode = live.current_mode.clone();
+    }
+    if !live.commands.is_empty() {
+        meta.commands = live.commands.clone();
+    }
+    if live.agent_info.is_some() {
+        meta.agent_info = live.agent_info.clone();
+    }
+    if live.capabilities_raw.is_some() {
+        meta.capabilities = live.capabilities_raw.clone();
+    }
+    if let Some(level) = extract_thinking_level(
+        &meta.config_options,
+        &meta.modes,
+        meta.current_mode.as_deref(),
+    ) {
+        meta.thinking_level = Some(level);
+    }
+    meta.updated_at = timestamp();
+    write_session_meta(&live.task_dir, live.role, &meta);
+}
+
+fn update_meta_selection(
+    meta: &mut PersistedSessionMeta,
+    config_id: Option<&str>,
+    value: Option<&Value>,
+    mode_id: Option<&str>,
+) -> Result<Value> {
+    let mut changed = false;
+    if let Some(config_id) = config_id {
+        let Some(option) = meta
+            .config_options
+            .iter_mut()
+            .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
+        else {
+            return Err(anyhow!("会话尚未建立，且没有可保存的配置项 {config_id}"));
+        };
+        option["currentValue"] = value.cloned().unwrap_or(Value::Null);
+        changed = true;
+        if is_thinking_config_option(option) {
+            if let Some(level) = value.and_then(Value::as_str) {
+                meta.thinking_level = Some(level.to_string());
+                let mode_known = meta
+                    .modes
+                    .iter()
+                    .any(|mode| mode.get("id").and_then(Value::as_str) == Some(level));
+                if mode_known || is_thinking_modes(&meta.modes) {
+                    meta.current_mode = Some(level.to_string());
+                }
+            }
+        }
+    }
+    if let Some(mode_id) = mode_id {
+        let mode_known = meta
+            .modes
+            .iter()
+            .any(|mode| mode.get("id").and_then(Value::as_str) == Some(mode_id));
+        let thinking_modes = is_thinking_modes(&meta.modes);
+        if !mode_known && !thinking_modes && !meta.modes.is_empty() {
+            return Err(anyhow!("会话尚未建立，且没有可保存的模式 {mode_id}"));
+        }
+        meta.current_mode = Some(mode_id.to_string());
+        if thinking_modes {
+            meta.thinking_level = Some(mode_id.to_string());
+        }
+        if let Some(option) = meta
+            .config_options
+            .iter_mut()
+            .find(|opt| is_thinking_config_option(opt))
+        {
+            let has_mode = option
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .any(|item| item.get("value").and_then(Value::as_str) == Some(mode_id))
+                })
+                .unwrap_or(false);
+            if has_mode {
+                option["currentValue"] = json!(mode_id);
+                meta.thinking_level = Some(mode_id.to_string());
+            }
+        }
+        changed = true;
+    }
+    if !changed {
+        return Err(anyhow!("没有可保存的配置变更"));
+    }
+    meta.updated_at = timestamp();
+    Ok(json!({
+        "configOptions": meta.config_options,
+        "modes": meta.modes,
+        "currentModeId": meta.current_mode,
+    }))
+}
+
+async fn restore_session_preferences(
+    live: &mut Live,
+    meta: Option<&PersistedSessionMeta>,
+    shared: &Arc<Mutex<Shared>>,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let Some(preferred) = meta.and_then(|m| m.thinking_level.clone()) else {
+        return;
+    };
+    if extract_thinking_level(
+        &live.config_options,
+        &live.modes,
+        live.current_mode.as_deref(),
+    ) == Some(preferred.clone())
+    {
+        return;
+    }
+    if let Some(option) = live
+        .config_options
+        .iter()
+        .find(|opt| is_thinking_config_option(opt))
+    {
+        let id = option
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("thought_level")
+            .to_string();
+        let supported = option
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter().any(|item| {
+                    item.get("value").and_then(Value::as_str) == Some(preferred.as_str())
+                })
+            })
+            .unwrap_or(false);
+        if supported {
+            if let Err(err) =
+                apply_config_option(live, &id, json!(preferred), shared, events, task_id, role)
+                    .await
+            {
+                eprintln!("[ACP] 恢复思考等级 {preferred} 失败：{err:#}");
+            }
+            return;
+        }
+    }
+    if is_thinking_modes(&live.modes)
+        && live
+            .modes
+            .iter()
+            .any(|mode| mode.get("id").and_then(Value::as_str) == Some(preferred.as_str()))
+    {
+        if let Err(err) = apply_mode(live, &preferred, shared, events, task_id, role).await {
+            eprintln!("[ACP] 恢复思考等级 {preferred} 失败：{err:#}");
+        }
+    }
+}
+
 fn append_record(task_dir: &Path, kind: AgentKind, entry: &Value) {
     let dir = transcript_dir(task_dir);
     let _ = std::fs::create_dir_all(&dir);
@@ -897,6 +1412,7 @@ async fn run_worker(
                 let _ = reply.send(Ok(()));
             }
             ActorMsg::SetConfig {
+                task_dir,
                 config_id,
                 value,
                 reply,
@@ -906,14 +1422,39 @@ async fn run_worker(
                         apply_config_option(l, &config_id, value, &shared, &events, &task_id, role)
                             .await
                     }
-                    None => Err(anyhow!("会话尚未建立")),
+                    None => {
+                        // 会话空闲/后端重启后也能先改配置，落盘后等下次连接自动生效。
+                        update_idle_selection(
+                            &task_dir,
+                            role,
+                            Some(&config_id),
+                            Some(&value),
+                            None,
+                            &shared,
+                            &events,
+                            &task_id,
+                        )
+                    }
                 };
                 let _ = reply.send(result);
             }
-            ActorMsg::SetMode { mode_id, reply } => {
+            ActorMsg::SetMode {
+                task_dir,
+                mode_id,
+                reply,
+            } => {
                 let result = match live.as_mut() {
                     Some(l) => apply_mode(l, &mode_id, &shared, &events, &task_id, role).await,
-                    None => Err(anyhow!("会话尚未建立")),
+                    None => update_idle_selection(
+                        &task_dir,
+                        role,
+                        None,
+                        None,
+                        Some(&mode_id),
+                        &shared,
+                        &events,
+                        &task_id,
+                    ),
                 };
                 let _ = reply.send(result);
             }
@@ -1125,6 +1666,9 @@ async fn ensure_live(
             }
         }
     }
+    // 在启动新会话之前抓取已保存的思考等级：session/new 的默认值/应用模型的
+    // 落盘都不能覆盖用户之前选好的等级。
+    let saved_meta = read_session_meta(&job.task_dir, role);
     if live.is_none() {
         let started = start_live(job, shared, events, task_id, role).await?;
         *live = Some(started);
@@ -1132,6 +1676,8 @@ async fn ensure_live(
     }
     let live_ref = live.as_mut().unwrap();
     apply_model_if_needed(live_ref, job, shared, events, task_id, role).await;
+    restore_session_preferences(live_ref, saved_meta.as_ref(), shared, events, task_id, role).await;
+    persist_live_meta(live_ref);
     if !live_ref.brief_delivered && !job.brief.trim().is_empty() {
         deliver_brief_via_prompt(live_ref, &job.brief, shared, events, task_id, role).await?;
         live_ref.brief_delivered = true;
@@ -1148,6 +1694,7 @@ impl Live {
         conn: Connection,
         incoming: mpsc::UnboundedReceiver<Incoming>,
         cli: CliKind,
+        role: AgentKind,
     ) -> Self {
         Self {
             conn,
@@ -1169,6 +1716,7 @@ impl Live {
             agent_info: None,
             capabilities_raw: None,
             task_dir: PathBuf::new(),
+            role,
             last_brief: String::new(),
         }
     }
@@ -1195,7 +1743,7 @@ async fn start_live(
     };
     std::fs::create_dir_all(&cwd).ok();
     let handle = Connection::spawn(&resolved, &args, &cwd, &log_path, &stderr_path).await?;
-    let mut live = Live::init_placeholder(handle.conn, handle.incoming, job.cli);
+    let mut live = Live::init_placeholder(handle.conn, handle.incoming, job.cli, role);
     live.task_dir = job.task_dir.clone();
     shared
         .lock()
@@ -1635,6 +2183,185 @@ async fn acp_request_once(
     }
 }
 
+/// 首次打开角色会话时探测 ACP 会话能力（initialize + session/new + 应用角色模型），
+/// 不发送 prompt、不调用模型。用于测试角色尚未跑过、没有任何 transcript/日志的场景。
+pub async fn probe_session_capabilities(
+    loaded: &LoadedConfig,
+    ws: &TaskWorkspace,
+    state: &TaskState,
+    kind: AgentKind,
+) -> Result<PersistedSessionMeta> {
+    let role = role_for(kind);
+    // 测试角色未单独配置时与开发保持一致（CLI 与模型都跟随开发）。
+    let (bound_cli, model) = match kind {
+        AgentKind::Test => (
+            state.test_cli.or(state.dev_cli),
+            state.test_model.clone().or_else(|| state.dev_model.clone()),
+        ),
+        AgentKind::Pm => (state.pm_cli, state.pm_model.clone()),
+        AgentKind::Dev => (state.dev_cli, state.dev_model.clone()),
+    };
+    let agent_cfg = session_agent_cfg(loaded, bound_cli, model.as_ref(), role);
+    let cli = agent_cfg.cli_kind(default_cli(kind));
+    let (resolved, args) = resolve_acp_command(&agent_cfg, cli)?;
+    let cwd = match kind {
+        AgentKind::Pm => ws.root.clone(),
+        AgentKind::Dev | AgentKind::Test => ws.code_dir(),
+    };
+    std::fs::create_dir_all(&cwd).ok();
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = format!("{}-{seq}", std::process::id());
+    let log = std::env::temp_dir().join(format!("ai-team-acp-meta-{stamp}.jsonl"));
+    let stderr_log = std::env::temp_dir().join(format!("ai-team-acp-meta-{stamp}.stderr.log"));
+    let handle = Connection::spawn(&resolved, &args, &cwd, &log, &stderr_log).await?;
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let outcome = async {
+        let init_params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": { "session": { "compaction": {} } },
+            "clientInfo": {
+                "name": "simple-ai-team",
+                "title": "AI Team",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        });
+        let init = acp_request_once(
+            &handle.conn,
+            "initialize",
+            init_params,
+            Duration::from_secs(30),
+        )
+        .await?;
+        let mut res = acp_request_once(
+            &handle.conn,
+            "session/new",
+            json!({ "cwd": cwd_str, "mcpServers": [] }),
+            Duration::from_secs(90),
+        )
+        .await?;
+        let session_id = res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut options = res
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let native_model = options.iter().any(is_model_config_option);
+        if !native_model
+            && let Some(models) = res.get("models")
+            && let Some(synth) = synthesize_model_option(models)
+        {
+            options.push(synth);
+        }
+        let wanted_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if !session_id.is_empty()
+            && let Some(wanted) = wanted_model
+        {
+            let current = options
+                .iter()
+                .find(|opt| is_model_config_option(opt))
+                .and_then(|opt| opt.get("currentValue").and_then(Value::as_str));
+            let known = options
+                .iter()
+                .find(|opt| is_model_config_option(opt))
+                .and_then(|opt| opt.get("options").and_then(Value::as_array))
+                .map(|list| {
+                    list.iter()
+                        .any(|item| item.get("value").and_then(Value::as_str) == Some(wanted))
+                })
+                .unwrap_or(false);
+            if current != Some(wanted) && known {
+                if let Ok(updated) = acp_request_once(
+                    &handle.conn,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": wanted,
+                    }),
+                    Duration::from_secs(30),
+                )
+                .await
+                {
+                    if let Some(list) = updated.get("configOptions").and_then(Value::as_array) {
+                        options = list.clone();
+                    } else if let Some(opt) =
+                        options.iter_mut().find(|opt| is_model_config_option(opt))
+                    {
+                        opt["currentValue"] = json!(wanted);
+                    }
+                    res = updated;
+                }
+            }
+        }
+        let mut modes = Vec::new();
+        let mut current_mode = None;
+        if let Some(block) = res.get("modes") {
+            if let Some(available) = block.get("availableModes").and_then(Value::as_array) {
+                modes = available.clone();
+            }
+            if let Some(current) = block.get("currentModeId").and_then(Value::as_str) {
+                current_mode = Some(current.to_string());
+            }
+        }
+        let commands = res
+            .get("availableCommands")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut meta = PersistedSessionMeta {
+            config_options: options,
+            modes,
+            current_mode,
+            commands,
+            agent_info: init.get("agentInfo").cloned(),
+            capabilities: init.get("agentCapabilities").cloned(),
+            thinking_level: None,
+            updated_at: timestamp(),
+        };
+        // 与已连接会话保持同一套同步规则：思考等级优先取 config option，并回填 mode。
+        if let Some(option) = meta
+            .config_options
+            .iter()
+            .find(|opt| is_thinking_config_option(opt))
+            && let Some(level) = option.get("currentValue").and_then(Value::as_str)
+        {
+            meta.thinking_level = Some(level.to_string());
+            let mode_known = meta
+                .modes
+                .iter()
+                .any(|mode| mode.get("id").and_then(Value::as_str) == Some(level));
+            if mode_known || is_thinking_modes(&meta.modes) {
+                meta.current_mode = Some(level.to_string());
+            }
+        } else if is_thinking_modes(&meta.modes)
+            && let Some(level) = meta.current_mode.clone()
+        {
+            meta.thinking_level = Some(level.clone());
+            if let Some(option) = meta
+                .config_options
+                .iter_mut()
+                .find(|opt| is_thinking_config_option(opt))
+            {
+                option["currentValue"] = json!(level);
+            }
+        }
+        Ok::<_, anyhow::Error>(meta)
+    }
+    .await;
+    handle.conn.shutdown().await;
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(&stderr_log);
+    outcome
+}
+
 /// 模型列表用：启动 ACP agent 完成 `initialize` + `session/new`，从返回的
 /// `configOptions` / `models` 中读取可用模型（不调用模型）。
 pub async fn probe_acp_models(
@@ -1891,8 +2618,10 @@ async fn apply_config_option(
         {
             opt["currentValue"] = json!(model_id);
         }
-        let updated = json!({ "configOptions": live.config_options.clone(), "result": res });
+        sync_thinking_views(live);
+        persist_live_meta(live);
         sync_shared(shared, live, true);
+        let updated = config_payload(live, &res);
         emit(events, task_id, role, "config", updated.clone());
         return Ok(updated);
     }
@@ -1913,12 +2642,51 @@ async fn apply_config_option(
     for note in notes {
         handle_incoming_quiet(live, note);
     }
-    let mut updated = res.clone();
     if let Some(options) = res.get("configOptions").and_then(Value::as_array) {
         live.config_options = options.clone();
-        updated = json!({ "configOptions": options });
+    } else if let Some(option) = live
+        .config_options
+        .iter_mut()
+        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
+    {
+        option["currentValue"] = value.clone();
     }
+    sync_thinking_views(live);
+    persist_live_meta(live);
     sync_shared(shared, live, true);
+    let updated = config_payload(live, &res);
+    emit(events, task_id, role, "config", updated.clone());
+    Ok(updated)
+}
+
+fn config_payload(live: &Live, raw_result: &Value) -> Value {
+    json!({
+        "configOptions": live.config_options.clone(),
+        "modes": live.modes.clone(),
+        "currentModeId": live.current_mode.clone(),
+        "result": raw_result,
+    })
+}
+
+fn update_idle_selection(
+    task_dir: &Path,
+    role: AgentKind,
+    config_id: Option<&str>,
+    value: Option<&Value>,
+    mode_id: Option<&str>,
+    shared: &Arc<Mutex<Shared>>,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+) -> Result<Value> {
+    let mut meta = read_session_meta(task_dir, role)
+        .ok_or_else(|| anyhow!("会话尚未建立，也没有可用的会话配置记录"))?;
+    let updated = update_meta_selection(&mut meta, config_id, value, mode_id)?;
+    write_session_meta(task_dir, role, &meta);
+    if let Ok(mut guard) = shared.lock() {
+        guard.snapshot.config_options = meta.config_options.clone();
+        guard.snapshot.modes = meta.modes.clone();
+        guard.snapshot.current_mode = meta.current_mode.clone();
+    }
     emit(events, task_id, role, "config", updated.clone());
     Ok(updated)
 }
@@ -1945,15 +2713,12 @@ async fn apply_mode(
         handle_incoming_quiet(live, note);
     }
     live.current_mode = Some(mode_id.to_string());
+    sync_thinking_views(live);
+    persist_live_meta(live);
     sync_shared(shared, live, true);
-    emit(
-        events,
-        task_id,
-        role,
-        "config",
-        json!({ "currentModeId": mode_id, "result": res }),
-    );
-    Ok(res)
+    let updated = config_payload(live, &res);
+    emit(events, task_id, role, "config", updated.clone());
+    Ok(updated)
 }
 
 /// 发请求并同时收集途中到达的通知（不丢弃，按顺序处理）。
@@ -2555,6 +3320,7 @@ fn handle_update(
             if let Ok(mut guard) = shared.lock() {
                 guard.snapshot.commands = live.commands.clone();
             }
+            persist_live_meta(live);
             emit(
                 events,
                 task_id,
@@ -2566,15 +3332,18 @@ fn handle_update(
         "current_mode_update" => {
             if let Some(mode) = update.get("currentModeId").and_then(Value::as_str) {
                 live.current_mode = Some(mode.to_string());
+                sync_thinking_views(live);
                 if let Ok(mut guard) = shared.lock() {
                     guard.snapshot.current_mode = live.current_mode.clone();
+                    guard.snapshot.config_options = live.config_options.clone();
                 }
+                persist_live_meta(live);
                 emit(
                     events,
                     task_id,
                     role,
                     "config",
-                    json!({ "currentModeId": mode }),
+                    config_payload(live, &Value::Null),
                 );
             }
         }
@@ -2586,9 +3355,12 @@ fn handle_update(
                 .unwrap_or_default();
             if !options.is_empty() {
                 live.config_options = options.clone();
+                sync_thinking_views(live);
                 if let Ok(mut guard) = shared.lock() {
-                    guard.snapshot.config_options = options.clone();
+                    guard.snapshot.config_options = live.config_options.clone();
+                    guard.snapshot.current_mode = live.current_mode.clone();
                 }
+                persist_live_meta(live);
             }
             emit(events, task_id, role, "config", update.clone());
         }
@@ -2674,15 +3446,20 @@ fn handle_incoming_quiet(live: &mut Live, incoming: Incoming) {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            persist_live_meta(live);
         }
         "config_option_update" => {
             if let Some(options) = update.get("configOptions").and_then(Value::as_array) {
                 live.config_options = options.clone();
+                sync_thinking_views(live);
+                persist_live_meta(live);
             }
         }
         "current_mode_update" => {
             if let Some(mode) = update.get("currentModeId").and_then(Value::as_str) {
                 live.current_mode = Some(mode.to_string());
+                sync_thinking_views(live);
+                persist_live_meta(live);
             }
         }
         "usage_update" => {
@@ -3158,6 +3935,102 @@ mod tests {
         let (empty, truncated) = SessionManager::read_transcript_tail(&dir, AgentKind::Test, 10);
         assert!(empty.is_empty());
         assert!(!truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn thinking_meta_syncs_config_option_and_modes() {
+        let dir = std::env::temp_dir().join(format!("ai-team-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut meta = PersistedSessionMeta::default();
+        meta.config_options = vec![
+            json!({"type": "select", "id": "model", "category": "model", "currentValue": "m1"}),
+            json!({
+                "type": "select",
+                "id": "thought_level",
+                "category": "thought_level",
+                "name": "Thinking",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Thinking: low"},
+                    {"value": "medium", "name": "Thinking: medium"},
+                    {"value": "high", "name": "Thinking: high"}
+                ]
+            }),
+        ];
+        meta.modes = vec![
+            json!({"id": "low", "name": "Thinking: low"}),
+            json!({"id": "medium", "name": "Thinking: medium"}),
+            json!({"id": "high", "name": "Thinking: high"}),
+        ];
+        meta.current_mode = Some("medium".to_string());
+        let updated =
+            update_meta_selection(&mut meta, Some("thought_level"), Some(&json!("high")), None)
+                .unwrap();
+        assert_eq!(updated["currentModeId"], "high");
+        assert_eq!(meta.thinking_level.as_deref(), Some("high"));
+        assert_eq!(meta.current_mode.as_deref(), Some("high"));
+        assert_eq!(
+            extract_thinking_level(
+                &meta.config_options,
+                &meta.modes,
+                meta.current_mode.as_deref()
+            )
+            .as_deref(),
+            Some("high")
+        );
+
+        // 通过 modes 改等级时，configOption 的 currentValue 也同步。
+        let updated = update_meta_selection(&mut meta, None, None, Some("low")).unwrap();
+        assert_eq!(updated["currentModeId"], "low");
+        assert_eq!(meta.thinking_level.as_deref(), Some("low"));
+        assert_eq!(meta.config_options[1]["currentValue"], "low");
+
+        write_session_meta(&dir, AgentKind::Pm, &meta);
+        let loaded = read_session_meta(&dir, AgentKind::Pm).unwrap();
+        assert_eq!(loaded.thinking_level.as_deref(), Some("low"));
+        let mut snapshot = SessionSnapshot {
+            status: "idle".to_string(),
+            ..Default::default()
+        };
+        SessionManager::apply_persisted_meta(&dir, AgentKind::Pm, &mut snapshot);
+        assert_eq!(snapshot.config_options.len(), 2);
+        assert_eq!(snapshot.current_mode.as_deref(), Some("low"));
+        // 普通模式列表不能被误判成思考等级。
+        assert!(!is_thinking_modes(&[
+            json!({"id": "default", "name": "Default"}),
+            json!({"id": "plan", "name": "Plan"}),
+        ]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_session_meta_from_old_acp_log() {
+        let dir = std::env::temp_dir().join(format!("ai-team-meta-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "configOptions": [
+                    {"id": "thought_level", "category": "thought_level", "currentValue": "high",
+                     "options": [{"value": "low", "name": "Thinking: low"}, {"value": "high", "name": "Thinking: high"}]}
+                ],
+                "modes": {"currentModeId": "high", "availableModes": [{"id": "low", "name": "Thinking: low"}, {"id": "high", "name": "Thinking: high"}]}
+            }
+        });
+        std::fs::write(
+            dir.join("logs").join("acp-pm.jsonl"),
+            format!(
+                "{line}
+"
+            ),
+        )
+        .unwrap();
+        let meta = read_session_meta(&dir, AgentKind::Pm).unwrap();
+        assert_eq!(meta.thinking_level.as_deref(), Some("high"));
+        assert!(dir.join("sessions").join("pm.meta.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

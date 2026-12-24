@@ -22,13 +22,28 @@ object RoleFeedCache {
 
     private fun file(context: Context, taskId: String, role: String): File {
         val safeTask = taskId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return File(dir(context), "v2-${safeTask}__$role.json")
+        return File(dir(context), "v3-${safeTask}__$role.json")
+    }
+
+    /** 基本完整性校验：计数不能小于实际步骤数。坏缓存直接丢弃，等网络重拉。 */
+    private fun valid(feed: RoleFeedDto): Boolean = feed.turns.all { turn ->
+        turn.stepCount >= turn.steps.size && turn.startOffset <= turn.endOffset
     }
 
     fun read(context: Context, taskId: String, role: String): RoleFeedDto? = runCatching {
         val file = file(context, taskId, role)
         if (!file.exists()) return null
-        json.decodeFromString<RoleFeedDto>(file.readText())
+        val feed = json.decodeFromString<RoleFeedDto>(file.readText())
+        if (!valid(feed)) return null
+        feed.copy(
+            turns = feed.turns.map { turn ->
+                if (turn.knownStepIds.isEmpty()) {
+                    turn.copy(knownStepIds = turn.steps.map { it.id }.distinct())
+                } else {
+                    turn
+                }
+            },
+        )
     }.getOrNull()
 
     fun write(context: Context, taskId: String, role: String, feed: RoleFeedDto) {

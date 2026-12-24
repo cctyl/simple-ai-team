@@ -2320,6 +2320,8 @@ async fn send_chat(
         .chat_locks
         .try_acquire(&id)
         .ok_or_else(|| ApiError::conflict("PM 正在回复上一条消息，请稍候"))?;
+    // 发送成功受理后顺手清掉与这条消息同文的草稿：防止旧客户端/防抖 PUT 残留。
+    let _ = app.store.clear_draft_if_text(&id, req.message.trim());
     // 聊天不持有任务锁：dev 派单在 /control/dev 受理时立即启动，不等 PM 说完。
     // 聊天 Runner 用「合并式保存」避免覆盖后台任务刚写入的状态（set_chat_mode）。
     // 开发/PM 长任务在跑时走 readonly 只读聊天——用户正是靠它说「停下」让 PM
@@ -2451,6 +2453,9 @@ fn session_snapshot_for(id: &str, ws: &TaskWorkspace, kind: AgentKind) -> Sessio
     let mut snapshot = SessionManager::global()
         .snapshot(id, kind)
         .unwrap_or_else(empty_session_snapshot);
+    // 后端重启/会话空闲时 live 快照没有 configOptions/modes，从落盘 meta 补回，
+    // 工具栏的思考等级等会话配置才不会消失。
+    SessionManager::apply_persisted_meta(&ws.root, kind, &mut snapshot);
     if snapshot.usage.is_none() {
         snapshot.usage = crate::acp::read_usage(&ws.root, kind);
     }
@@ -2464,6 +2469,12 @@ async fn get_role_session(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = role_kind(&role)?;
     let ws = open_ws(&app, &id)?;
+    let cfg = app.cfg();
+    if let Ok(state) = load_state(&ws) {
+        let _ = SessionManager::global()
+            .ensure_persisted_meta(&cfg, &ws, &state, kind)
+            .await;
+    }
     let snapshot = session_snapshot_for(&id, &ws, kind);
     let transcript = SessionManager::read_transcript(&ws.root, kind);
     Ok(Json(role_session_value(
@@ -2487,6 +2498,12 @@ async fn get_role_session_meta(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = role_kind(&role)?;
     let ws = open_ws(&app, &id)?;
+    let cfg = app.cfg();
+    if let Ok(state) = load_state(&ws) {
+        let _ = SessionManager::global()
+            .ensure_persisted_meta(&cfg, &ws, &state, kind)
+            .await;
+    }
     let snapshot = session_snapshot_for(&id, &ws, kind);
     Ok(Json(role_session_value(
         snapshot,
@@ -2572,12 +2589,25 @@ async fn get_role_turns(
         })
         .unwrap_or_default();
     let feed = tokio::task::spawn_blocking(move || {
-        let events = timeline_events_for(&ws);
-        let messages = crate::chat::load(&ws.chat_path());
+        let all_events = timeline_events_for(&ws);
+        let all_messages = crate::chat::load(&ws.chat_path());
         let build = |entries: &[crate::turns::IndexedEntry],
                      truncated_start: bool,
                      after: Option<u64>,
                      before: Option<u64>| {
+            // 事件窗口必须与条目窗口对齐：只保留不早于窗口第一条目时刻的事件/聊天记录，
+            // 否则增量窗口里唯一的新轮会吸走所有历史事件（曾把 15 步的 PM 轮放大成 226 步）。
+            let span_start = entries
+                .first()
+                .and_then(|entry| entry.value.get("at").and_then(|v| v.as_str()))
+                .map(crate::turns::normalize_at)
+                .unwrap_or_default();
+            let (events, messages) = crate::turns::filter_side_channels_since(
+                &all_events,
+                &all_messages,
+                &span_start,
+                &created_at,
+            );
             let input = crate::turns::FeedInput {
                 role: kind.id(),
                 entries,
@@ -2594,7 +2624,14 @@ async fn get_role_turns(
         if let Some(after) = query.after_offset {
             // 增量轮询：从上次返回的末尾偏移读到文件尾，只拿新增条目。
             let entries = SessionManager::read_transcript_from_offset(&root, kind, after);
+            let starts_fresh_turn = entries.first().is_none_or(|entry| {
+                entry.value.get("type").and_then(|value| value.as_str()) == Some("user")
+            });
             let mut feed = build(&entries, false, Some(after), None);
+            // 游标落在轮内：第一条不是开轮 user，这个轮次只是续写片段。
+            if !starts_fresh_turn && let Some(first) = feed.turns.first_mut() {
+                first.partial = true;
+            }
             // 增量响应保留步骤：它们是 running 轮的实时更新。
             feed.reached_start = true;
             feed.has_more = false;
@@ -2917,10 +2954,10 @@ async fn role_session_config(
     Json(req): Json<RoleConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = role_kind(&role)?;
-    let _ = open_ws(&app, &id)?;
+    let ws = open_ws(&app, &id)?;
     if let Some(mode_id) = req.mode_id {
         let res = SessionManager::global()
-            .set_mode(&id, kind, &mode_id)
+            .set_mode(&id, kind, &ws.root, &mode_id)
             .await
             .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
         return Ok(Json(json!({ "ok": true, "result": res })));
@@ -2938,7 +2975,7 @@ async fn role_session_config(
         None
     };
     let res = SessionManager::global()
-        .set_config(&id, kind, &config_id, value)
+        .set_config(&id, kind, &ws.root, &config_id, value)
         .await
         .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
     // 头部模型下拉改的是 live 会话；把选中的模型同步回台账，保持「本会话的模型」弹层、

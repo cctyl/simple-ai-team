@@ -222,7 +222,10 @@ function patchRoleSnapshot(
           configOptions: payload.configOptions as RoleSessionSnapshot['configOptions'],
         }
       }
-      if (typeof payload.currentModeId === 'string') {
+      if (Array.isArray(payload.modes)) {
+        next = { ...next, modes: payload.modes as RoleSessionSnapshot['modes'] }
+      }
+      if (typeof payload.currentModeId === 'string' || payload.currentModeId === null) {
         next = { ...next, currentMode: payload.currentModeId }
       }
       if (typeof payload.configId === 'string' && 'value' in payload) {
@@ -363,51 +366,89 @@ function lightSteps(steps: RoleStep[]): RoleStep[] {
   return steps.filter((step) => step.kind !== 'tool' && step.kind !== 'thought')
 }
 
+function summaryForTurn(state: string, startAt: string, endAt: string | null | undefined, count: number): string {
+  if (state === 'running') return `已 ${count} 步`
+  const start = Date.parse(startAt.replace(' ', 'T'))
+  const end = endAt ? Date.parse(endAt.replace(' ', 'T')) : NaN
+  let elapsed = ''
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+    let sec = Math.round((end - start) / 1000)
+    const h = Math.floor(sec / 3600)
+    sec -= h * 3600
+    const m = Math.floor(sec / 60)
+    sec -= m * 60
+    elapsed = h > 0 ? `${h} 小时 ${m} 分 ${sec} 秒` : m > 0 ? `${m} 分 ${sec} 秒` : `${sec} 秒`
+  }
+  const parts: string[] = []
+  if (count > 0) parts.push(`${count} 步`)
+  if (elapsed) parts.push(`用时 ${elapsed}`)
+  return parts.join(' · ') || '本轮无步骤'
+}
+
 function mergeFeedDelta(state: RoleFeedState, delta: RoleFeed): RoleFeedState {
   const turns = state.feed.turns.map((turn) => ({ ...turn }))
   delta.turns.forEach((incoming, position) => {
+    const incomingIds = [...new Set(incoming.steps.map((step) => step.id))]
     const at = turns.findIndex((turn) => turn.id === incoming.id)
     if (at >= 0) {
       const old = turns[at]
-      const steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
-      const newUnique = incoming.steps.filter(
-        (inc) => !old.steps.some((item) => item.id === inc.id),
-      ).length
-      const count = Math.max(old.stepCount + newUnique, steps.length)
-      turns[at] = {
-        ...incoming,
-        id: old.id,
-        startAt: old.startAt,
-        startOffset: old.startOffset,
-        stepCount: count,
-        summary: incoming.state === 'running' ? `已 ${count} 步` : incoming.summary,
-        steps,
+      if (incoming.partial) {
+        const known = new Set([...(old.knownStepIds ?? []), ...old.steps.map((step) => step.id)])
+        const newUnique = incomingIds.filter((id) => !known.has(id)).length
+        const count = old.stepCount + newUnique
+        const endAt = incoming.endAt ?? old.endAt
+        turns[at] = {
+          ...incoming,
+          id: old.id,
+          startAt: old.startAt,
+          startOffset: old.startOffset,
+          endAt,
+          stepCount: count,
+          summary: summaryForTurn(incoming.state, old.startAt, endAt, count),
+          steps: mergeStepsById(old.steps, lightSteps(incoming.steps)),
+          partial: false,
+          knownStepIds: [...new Set([...known, ...incomingIds])],
+        }
+      } else {
+        // 完整轮次以服务端为准，不再 maxOf 冻结旧计数。
+        turns[at] = {
+          ...incoming,
+          steps: lightSteps(incoming.steps),
+          partial: false,
+          knownStepIds: incomingIds,
+        }
       }
       return
     }
-    if (position === 0) {
+    if (incoming.partial && position === 0) {
       const running = turns.findIndex((turn) => turn.state === 'running')
       if (running >= 0) {
         const old = turns[running]
-        const steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
-        const newUnique = incoming.steps.filter(
-          (inc) => !old.steps.some((item) => item.id === inc.id),
-        ).length
+        const known = new Set([...(old.knownStepIds ?? []), ...old.steps.map((step) => step.id)])
+        const newUnique = incomingIds.filter((id) => !known.has(id)).length
         const count = old.stepCount + newUnique
+        const endAt = incoming.endAt ?? old.endAt
         turns[running] = {
           ...incoming,
           id: old.id,
           startAt: old.startAt,
           startOffset: old.startOffset,
-          endAt: incoming.endAt,
+          endAt,
           stepCount: count,
-          summary: incoming.state === 'running' ? `已 ${count} 步` : incoming.summary,
-          steps,
+          summary: summaryForTurn(incoming.state, old.startAt, endAt, count),
+          steps: mergeStepsById(old.steps, lightSteps(incoming.steps)),
+          partial: false,
+          knownStepIds: [...new Set([...known, ...incomingIds])],
         }
         return
       }
     }
-    turns.push({ ...incoming, steps: lightSteps(incoming.steps) })
+    turns.push({
+      ...incoming,
+      steps: lightSteps(incoming.steps),
+      partial: false,
+      knownStepIds: incomingIds,
+    })
   })
   const bubbles = [...state.feed.bubbles]
   for (const bubble of delta.bubbles) {
@@ -502,10 +543,54 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
     if (currentId.value !== id || roleFeedSeq[role] !== seq) return
     const current = roleFeeds.value[role]
     if (!current) return
+    // 服务端是步数/分页的权威，不再拿旧 turn.stepCount 做 Math.max 冻结错误计数。
+    const total = page.stepCount
     const latest = current.feed.turns.find((item) => item.id === turnId)
-    const total = Math.max(page.stepCount, latest?.stepCount ?? 0)
+    if (page.steps.length === 0 && total > 0 && targetOffset >= total) {
+      // 旧计数偏大导致 offset 越界：回写权威总数并重取最后一页。
+      const turns = current.feed.turns.map((item) =>
+        item.id === turnId
+          ? {
+              ...item,
+              stepCount: total,
+              summary: summaryForTurn(item.state, item.startAt, item.endAt, total),
+              partial: false,
+            }
+          : item,
+      )
+      setRoleFeed(role, {
+        ...current,
+        feed: { ...current.feed, turns },
+        stepWindows: {
+          ...current.stepWindows,
+          [turnId]: {
+            offset: existing?.offset ?? targetOffset,
+            total,
+            steps: [],
+            loading: false,
+            error: null,
+          },
+        },
+      })
+      void loadRoleTurnSteps(role, turnId, Math.max(0, total - 50))
+      return
+    }
+    const replaced = Boolean(latest && latest.steps.length > total)
+    const turns = current.feed.turns.map((item) => {
+      if (item.id !== turnId) return item
+      if (item.stepCount === total && !replaced) return item
+      return {
+        ...item,
+        stepCount: total,
+        summary: summaryForTurn(item.state, item.startAt, item.endAt, total),
+        steps: replaced ? page.steps : item.steps,
+        knownStepIds: replaced ? page.steps.map((step) => step.id) : item.knownStepIds,
+        partial: false,
+      }
+    })
     setRoleFeed(role, {
       ...current,
+      feed: { ...current.feed, turns },
       stepWindows: {
         ...current.stepWindows,
         [turnId]: {
@@ -712,20 +797,33 @@ async function setRoleConfig(role: RoleKey, patch: { configId?: string; value?: 
   if (!currentId.value) return
   const id = currentId.value
   try {
-    await api.setRoleConfig(id, role, patch)
-    // 配置/模式变更只改快照里对应字段；不重拉整份 transcript。
+    const response = await api.setRoleConfig(id, role, patch)
+    // 后端返回同步后的 configOptions/modes/currentMode：思考等级在多个视图中
+    // 永远保持一致，直接以服务端结果覆盖本地快照。
     const snapshot = roleSessions.value[role]
     if (snapshot) {
       let next = snapshot
-      if (patch.modeId) next = { ...next, currentMode: patch.modeId }
-      if (patch.configId) {
-        next = {
-          ...next,
-          configOptions: next.configOptions.map((option) =>
-            option.id === patch.configId
-              ? { ...option, currentValue: patch.value as string | boolean }
-              : option,
-          ),
+      const result = response.result
+      if (Array.isArray(result?.configOptions)) {
+        next = { ...next, configOptions: result.configOptions }
+      }
+      if (Array.isArray(result?.modes)) {
+        next = { ...next, modes: result.modes }
+      }
+      if (typeof result?.currentModeId === 'string' || result?.currentModeId === null) {
+        next = { ...next, currentMode: result.currentModeId }
+      }
+      if (!result) {
+        if (patch.modeId) next = { ...next, currentMode: patch.modeId }
+        if (patch.configId) {
+          next = {
+            ...next,
+            configOptions: next.configOptions.map((option) =>
+              option.id === patch.configId
+                ? { ...option, currentValue: patch.value as string | boolean }
+                : option,
+            ),
+          }
         }
       }
       setRoleSnapshot(role, next)

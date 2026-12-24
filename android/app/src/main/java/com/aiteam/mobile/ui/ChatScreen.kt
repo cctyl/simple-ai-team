@@ -1319,8 +1319,11 @@ private fun RoleChatTab(
     val ui = vm.roleFeeds[role]
     val loaded = ui?.loaded == true
     val loading = ui?.loading == true || !loaded
+    // PM 的聊天气泡来自 /chat：等首次聊天记录也回来再渲染，避免先拿「只有轮次」的
+    // 短列表滚底、随后气泡插入上部把视口顶到旧消息。
+    val waitingChat = role == "pm" && !vm.chatLoaded
 
-    if (loading && !loaded) {
+    if ((loading && !loaded) || waitingChat) {
         // 快照没回来之前只显示骨架屏；命中本地缓存时直接有 feed，不走这里。
         RoleChatSkeleton(roleLabel)
         return
@@ -1366,10 +1369,12 @@ private fun RoleChatTab(
             if (turn.steps.size >= turn.stepCount) return@forEach
             val win = ui.stepWindows[turnId]
             when {
-                win == null -> vm.loadTurnSteps(role, turnId, maxOf(0, turn.stepCount - STEP_WINDOW))
+                // 自动展开/首次进入始终取服务端末尾最新一页（offset=null）：
+                // 本地缓存里的 stepCount 可能是半小时前的旧值，不能拿它算页码。
+                win == null -> vm.loadTurnSteps(role, turnId, null)
                 win.loading || win.error != null -> Unit
                 win.total != turn.stepCount && win.offset + win.steps.size >= win.total ->
-                    vm.loadTurnSteps(role, turnId, maxOf(0, turn.stepCount - STEP_WINDOW))
+                    vm.loadTurnSteps(role, turnId, null)
             }
         }
     }
@@ -1598,8 +1603,8 @@ private fun RoleChatTab(
                             }
                         }
                     }
-                    items(displayRows.size) { index ->
-                        when (val row = displayRows[index]) {
+                    items(displayRows, key = { it.key }) { row ->
+                        when (row) {
                             is RoleDisplayRow.Base -> {
                                 when (val item = row.item) {
                                     is RoleFeedDay -> DayDivider(item.label)
@@ -1658,10 +1663,10 @@ private fun RoleChatTab(
                         }
                     }
                     if (pendingText != null) {
-                        item { PendingBubble(text = pendingText) }
+                        item(key = "pending") { PendingBubble(text = pendingText) }
                     }
                     if (showTyping) {
-                        item { TypingBubble() }
+                        item(key = "typing") { TypingBubble() }
                     }
                 }
                 if (userAnchors.isNotEmpty()) {
@@ -1924,8 +1929,21 @@ private fun RoleStepsHeaderRow(
                     }
                     Spacer(Modifier.weight(1f))
                     if (canNewer) {
+                        if (header.end < maxOffset) {
+                            Text(
+                                "跳到最新",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onPage(maxOffset) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         Text(
-                            "更新 $STEP_WINDOW 步 ›",
+                            "更新 $STEP_WINDOW 条 ›",
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = colors.primary,

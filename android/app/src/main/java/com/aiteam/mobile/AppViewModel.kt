@@ -92,6 +92,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var messages by mutableStateOf<List<ChatMessageDto>>(emptyList())
         private set
+    /** 首次聊天记录是否已取回：PM 窗口要等气泡和轮次一起就绪后再做首次滚底。 */
+    var chatLoaded by mutableStateOf(false)
+        private set
     var events by mutableStateOf<List<ActivityEventDto>>(emptyList())
         private set
     var traceTotal by mutableStateOf(0)
@@ -135,11 +138,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var pollJob: Job? = null
     private var refreshJob: Job? = null
     private var draftSaveJob: Job? = null
+    /** 草稿代次：任何编辑/发送/切会话都递增，旧的防抖任务和异步恢复据此自我作废。 */
+    private var draftEpoch = 0L
     private var notifyJob: Job? = null
     private var pendingBaseline = 0
     private var lastTaskRestored = false
     /** 当前角色窗口页大小：首屏/翻页只取 3 轮，更早的滚到顶部按需拉。 */
     private val rolePageSize = 3
+    private val stepPageSize = 50
 
     val visibleTasks: List<TaskDto>
         get() = tasks.filter { task ->
@@ -270,9 +276,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString(KEY_LAST_TASK, id).apply()
         current = tasks.firstOrNull { it.id == id }
         messages = emptyList()
+        chatLoaded = false
         events = emptyList()
         traceTotal = 0
         traceStart = 0
+        cancelDraftSave()
         draft = ""
         pendingText = null
         activeTab = 0
@@ -290,6 +298,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         selectedTaskId = null
         current = null
         messages = emptyList()
+        chatLoaded = false
+        cancelDraftSave()
         events = emptyList()
         activeTab = 0
         activeRole = "pm"
@@ -299,9 +309,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun pollTask(id: String) {
-        loadChat(id)
-        loadTraceLatest(id)
-        loadDraft(id)
+        runCatching { loadChat(id) }
+        runCatching { loadTraceLatest(id) }
+        runCatching { loadDraft(id) }
         runCatching { refreshTaskSnapshot(id) }
         var index = 0
         while (viewModelScope.isActive && selectedTaskId == id) {
@@ -365,16 +375,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (list.size != messages.size || list.lastOrNull()?.text != messages.lastOrNull()?.text) {
             messages = list
         }
+        chatLoaded = true
         val pending = pendingText
         if (pending != null && list.drop(pendingBaseline).any { it.role == "user" && it.text == pending }) {
             pendingText = null
         }
     }
 
+    private fun cancelDraftSave() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        draftEpoch++
+    }
+
     private suspend fun loadDraft(id: String) {
         try {
+            val epochAtStart = draftEpoch
             val remote = api.draft(id)
-            if (selectedTaskId == id && draft.isEmpty() && remote.text.isNotEmpty()) draft = remote.text
+            // 只在打开后用户还没动过输入框时恢复，避免异步 GET 覆盖正在输入的内容。
+            if (selectedTaskId == id && draft.isEmpty() && draftEpoch == epochAtStart &&
+                remote.text.isNotEmpty()
+            ) {
+                draft = remote.text
+            }
         } catch (_: Exception) {
         }
     }
@@ -382,9 +405,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateDraft(text: String) {
         draft = text
         val id = selectedTaskId ?: return
+        val epoch = ++draftEpoch
         draftSaveJob?.cancel()
         draftSaveJob = viewModelScope.launch {
             delay(700)
+            // 触发时再校验一次：期间发送/切换任务/继续编辑都让这个旧快照作废。
+            if (epoch != draftEpoch || selectedTaskId != id || draft != text) return@launch
             runCatching { api.saveDraft(id, text) }
         }
     }
@@ -393,6 +419,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val id = selectedTaskId ?: return
         val text = draft.trim()
         if (text.isEmpty() || sending) return
+        // 先取消挂起的草稿防抖并推进代次：旧快照不会再写回服务端。
+        cancelDraftSave()
+        val sendEpoch = draftEpoch
         sending = true
         pendingBaseline = messages.size
         pendingText = text
@@ -405,7 +434,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 delay(350)
                 runCatching { loadChat(id) }
             } catch (e: Exception) {
-                draft = text
+                // 失败才恢复草稿；若期间用户又输入了新内容则不动。
+                if (selectedTaskId == id && draftEpoch == sendEpoch && draft.isEmpty()) {
+                    draft = text
+                }
                 pendingText = null
                 notice = messageOf(e)
             } finally {
@@ -573,46 +605,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun lightSteps(steps: List<RoleStepDto>): List<RoleStepDto> =
         steps.filter { it.kind != "tool" && it.kind != "thought" }
 
+    private fun summaryFor(state: String, startAt: String, endAt: String?, count: Int): String {
+        if (state == "running") return "已 $count 步"
+        val start = TimeFmt.parse(startAt)
+        val end = TimeFmt.parse(endAt)
+        val elapsed = if (start != null && end != null && !end.isBefore(start)) {
+            val sec = java.time.Duration.between(start, end).seconds.coerceAtLeast(0)
+            val h = sec / 3600
+            val m = (sec % 3600) / 60
+            val r = sec % 60
+            when {
+                h > 0 -> "$h 小时 $m 分 $r 秒"
+                m > 0 -> "$m 分 $r 秒"
+                else -> "$r 秒"
+            }
+        } else ""
+        val parts = mutableListOf<String>()
+        if (count > 0) parts.add("$count 步")
+        if (elapsed.isNotEmpty()) parts.add("用时 $elapsed")
+        return parts.joinToString(" · ").ifEmpty { "本轮无步骤" }
+    }
+
+    /**
+     * 增量轮次合并（afterOffset 响应只含游标之后的新条目折出的轮次）：
+     * - `partial=false`：服务端给了完整轮次（同 id 或新轮），整体以服务端为准；
+     * - `partial=true`：游标落在轮内，这是既有轮次的续写片段，按步骤 id 并入并累计步数。
+     */
     private fun mergeFeedDelta(current: RoleFeedDto, delta: RoleFeedDto): RoleFeedDto {
         val turns = current.turns.toMutableList()
         delta.turns.forEachIndexed { position, incoming ->
+            val incomingIds = incoming.steps.map { it.id }.distinct()
             val same = turns.indexOfFirst { it.id == incoming.id }
             if (same >= 0) {
                 val old = turns[same]
-                val steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
-                val newUnique = incoming.steps.count { inc -> old.steps.none { it.id == inc.id } }
-                val count = maxOf(old.stepCount + newUnique, steps.size)
-                turns[same] = incoming.copy(
-                    id = old.id,
-                    startAt = old.startAt,
-                    startOffset = old.startOffset,
-                    stepCount = count,
-                    summary = if (incoming.state == "running") "已 $count 步" else incoming.summary,
-                    steps = steps,
-                )
+                if (incoming.partial) {
+                    val known = (old.knownStepIds + old.steps.map { it.id }).toSet()
+                    val newUnique = incomingIds.count { it !in known }
+                    val count = old.stepCount + newUnique
+                    val endAt = incoming.endAt ?: old.endAt
+                    turns[same] = incoming.copy(
+                        id = old.id,
+                        startAt = old.startAt,
+                        startOffset = old.startOffset,
+                        endAt = endAt,
+                        stepCount = count,
+                        summary = summaryFor(incoming.state, old.startAt, endAt, count),
+                        steps = mergeStepsById(old.steps, lightSteps(incoming.steps)),
+                        partial = false,
+                        knownStepIds = (known + incomingIds).toList(),
+                    )
+                } else {
+                    // 完整轮次（服务端权威值）：整轮替换，不再 maxOf 冻结旧计数。
+                    turns[same] = incoming.copy(
+                        steps = lightSteps(incoming.steps),
+                        partial = false,
+                        knownStepIds = incomingIds,
+                    )
+                }
                 return@forEachIndexed
             }
-            if (position == 0) {
+            if (incoming.partial && position == 0) {
                 val running = turns.indexOfFirst { it.state == "running" }
                 if (running >= 0) {
                     val old = turns[running]
-                    val steps = mergeStepsById(old.steps, lightSteps(incoming.steps))
-                    val newUnique = incoming.steps.count { inc -> old.steps.none { it.id == inc.id } }
+                    val known = (old.knownStepIds + old.steps.map { it.id }).toSet()
+                    val newUnique = incomingIds.count { it !in known }
                     val count = old.stepCount + newUnique
-                    val state = incoming.state
+                    val endAt = incoming.endAt ?: old.endAt
                     turns[running] = incoming.copy(
                         id = old.id,
                         startAt = old.startAt,
                         startOffset = old.startOffset,
-                        endAt = incoming.endAt,
+                        endAt = endAt,
                         stepCount = count,
-                        summary = if (state == "running") "已 $count 步" else incoming.summary,
-                        steps = steps,
+                        summary = summaryFor(incoming.state, old.startAt, endAt, count),
+                        steps = mergeStepsById(old.steps, lightSteps(incoming.steps)),
+                        partial = false,
+                        knownStepIds = (known + incomingIds).toList(),
                     )
                     return@forEachIndexed
                 }
             }
-            turns.add(incoming.copy(steps = lightSteps(incoming.steps)))
+            turns.add(
+                incoming.copy(
+                    steps = lightSteps(incoming.steps),
+                    partial = false,
+                    knownStepIds = incomingIds,
+                )
+            )
         }
         val bubbles = current.bubbles.toMutableList()
         delta.bubbles.forEach { bubble ->
@@ -691,8 +771,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 展开某轮 / 翻步骤页：只向 /steps 要一页（默认 50 条），不再一次下载整轮上千步。
      * 页面数据存在 stepWindows 里，不写进 feed 缓存（缓存保持轻量）。
+     *
+     * `offset == null` 表示「取轮次末尾最新一页」：请求不带 offset，让后端按实际总步数
+     * 计算最后一页。不能用缓存里的旧 stepCount 算 offset——杀进程半小时后缓存可能停在
+     * 72 步，实际已经 832 步，按旧计数算出的 22 会把用户锁在旧页并被迫反复点更新。
      */
-    fun loadTurnSteps(role: String, turnId: String, offset: Int) {
+    fun loadTurnSteps(role: String, turnId: String, offset: Int?) {
         val id = selectedTaskId ?: return
         val existing = roleFeeds[role] ?: return
         val currentFeed = existing.feed ?: return
@@ -700,16 +784,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val previous = existing.stepWindows[turnId]
         if (previous?.loading == true) return
         if (previous != null && !previous.loading && previous.error == null &&
-            previous.offset == offset && previous.steps.isNotEmpty() &&
-            previous.total == turn.stepCount
+            previous.total == turn.stepCount && previous.steps.isNotEmpty() &&
+            (if (offset == null) {
+                previous.offset + previous.steps.size >= previous.total
+            } else {
+                previous.offset == offset.coerceAtLeast(0)
+            })
         ) return
-        val safeOffset = offset.coerceAtLeast(0)
+        val safeOffset = offset?.coerceAtLeast(0)
         updateRoleFeed(role) {
             it.copy(
                 stepWindows = it.stepWindows + (turnId to RoleStepWindow(
                     turnId = turnId,
-                    // 加载中继续显示上一页的 offset/步骤，页头和内容一致，行数也不变。
-                    offset = previous?.offset ?: safeOffset,
+                    offset = previous?.offset ?: safeOffset ?: 0,
                     total = maxOf(turn.stepCount, it.stepWindows[turnId]?.total ?: turn.stepCount),
                     steps = previous?.steps ?: emptyList(),
                     loading = true,
@@ -719,20 +806,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             try {
-                val page = api.roleTurnSteps(id, role, turnId, safeOffset, limit = 50)
+                val page = api.roleTurnSteps(id, role, turnId, safeOffset, limit = stepPageSize)
                 if (selectedTaskId != id) return@launch
                 val latest = roleFeeds[role] ?: return@launch
                 val latestFeed = latest.feed ?: return@launch
-                val total = maxOf(page.stepCount, latestFeed.turns.firstOrNull { it.id == turnId }?.stepCount ?: 0)
+                // 服务端是步数/分页的权威：不再拿旧 turn.stepCount 做 maxOf 冻结错误计数。
+                val total = page.stepCount
+                val oldTurn = latestFeed.turns.firstOrNull { it.id == turnId }
+                if (safeOffset != null && page.steps.isEmpty() && total > 0 && safeOffset >= total) {
+                    // 旧缓存计数偏大导致 offset 越界：按权威 total 重取最后一页。
+                    val reconciled = latestFeed.copy(
+                        turns = latestFeed.turns.map { item ->
+                            if (item.id == turnId) {
+                                item.copy(
+                                    stepCount = total,
+                                    summary = summaryFor(item.state, item.startAt, item.endAt, total),
+                                    partial = false,
+                                )
+                            } else item
+                        },
+                    )
+                    updateRoleFeed(role) {
+                        it.copy(
+                            feed = reconciled,
+                            stepWindows = it.stepWindows + (turnId to RoleStepWindow(
+                                turnId = turnId,
+                                offset = previous?.offset ?: safeOffset,
+                                total = total,
+                                steps = emptyList(),
+                                loading = false,
+                            )),
+                        )
+                    }
+                    loadTurnSteps(role, turnId, null)
+                    return@launch
+                }
+                // 不带 offset 时后端返回最后一页；响应不带 page offset，用 total - 本页条数反推。
+                val resolvedOffset = safeOffset ?: (total - page.steps.size).coerceAtLeast(0)
+                val replacedSteps = oldTurn != null && oldTurn.steps.size > total
+                val reconciled = latestFeed.copy(
+                    turns = latestFeed.turns.map { item ->
+                        if (item.id != turnId) item
+                        else if (item.stepCount != total || replacedSteps) {
+                            item.copy(
+                                stepCount = total,
+                                summary = summaryFor(item.state, item.startAt, item.endAt, total),
+                                steps = if (replacedSteps) page.steps else item.steps,
+                                knownStepIds = if (replacedSteps) page.steps.map { it.id } else item.knownStepIds,
+                                partial = false,
+                            )
+                        } else item
+                    },
+                )
                 updateRoleFeed(role) {
                     it.copy(
+                        feed = reconciled,
                         stepWindows = it.stepWindows + (turnId to RoleStepWindow(
                             turnId = turnId,
-                            offset = safeOffset,
+                            offset = resolvedOffset,
                             total = total,
                             steps = page.steps,
                             loading = false,
-                        ))
+                        )),
                     )
                 }
             } catch (e: Exception) {
@@ -742,7 +877,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         stepWindows = it.stepWindows + (turnId to RoleStepWindow(
                             turnId = turnId,
-                            offset = old?.offset ?: safeOffset,
+                            offset = old?.offset ?: safeOffset ?: 0,
                             total = old?.total ?: turn.stepCount,
                             steps = old?.steps ?: emptyList(),
                             loading = false,
