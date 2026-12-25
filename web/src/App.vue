@@ -71,6 +71,9 @@ const roleFeeds = shallowRef<Record<RoleKey, RoleFeedState | null>>({
 })
 /** feed 加载/重拉代号：切会话后旧响应一律丢弃。 */
 const roleFeedSeq: Record<RoleKey, number> = { pm: 0, dev: 0, test: 0 }
+/** 每轮步骤请求的独立序号：切换页/重新展开时忽略迟到的旧响应。 */
+const stepWindowReq = new Map<string, number>()
+let stepWindowReqSeq = 0
 /** 增量待刷新的角色（SSE entry 到达时标记，节流后统一拉增量）。 */
 const feedDirty = new Set<RoleKey>()
 let feedRefreshTimer: number | undefined
@@ -327,6 +330,7 @@ async function loadRoleFeed(role: RoleKey, id = currentId.value ?? '', force = f
   try {
     const feed = await api.getRoleTurns(id, role, { limit: ROLE_FEED_PAGE })
     if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    stepWindowReq.clear()
     setRoleFeed(role, {
       feed,
       loadingOlder: false,
@@ -514,7 +518,7 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
   if (!turn) return
   const targetOffset = offset ?? Math.max(0, turn.stepCount - 50)
   const existing = state.stepWindows[turnId]
-  if (existing?.loading) return
+  if (existing?.loading && existing.offset === targetOffset) return
   if (
     existing &&
     !existing.error &&
@@ -524,6 +528,9 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
     return
   }
   const seq = roleFeedSeq[role]
+  const reqKey = `${role}:${turnId}`
+  const req = ++stepWindowReqSeq
+  stepWindowReq.set(reqKey, req)
   setRoleFeed(role, {
     ...state,
     stepWindows: {
@@ -541,6 +548,7 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
   try {
     const page = await api.getRoleTurnSteps(id, role, turnId, targetOffset, 50)
     if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    if (stepWindowReq.get(reqKey) !== req) return
     const current = roleFeeds.value[role]
     if (!current) return
     // 服务端是步数/分页的权威，不再拿旧 turn.stepCount 做 Math.max 冻结错误计数。
@@ -603,6 +611,7 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
       },
     })
   } catch (error) {
+    if (stepWindowReq.get(reqKey) !== req) return
     const current = roleFeeds.value[role]
     if (current) {
       const old = current.stepWindows[turnId]

@@ -2962,6 +2962,10 @@ body.panel-resizing {
 }
 
 .composer {
+  /* 定位参照：`.slash-menu` 用 absolute + bottom: 100% 挂在输入区上方。
+     少了这一行，它会以更外层的 .layout 为参照定位到视口左上角（实测 y=-266），
+     DOM 里有菜单但屏幕上永远看不到。 */
+  position: relative;
   flex: none;
   padding: 8px 22px 12px;
   border-top: 1px solid var(--border);

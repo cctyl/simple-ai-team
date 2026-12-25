@@ -733,8 +733,24 @@ function isTurnOpen(key: string): boolean {
 }
 
 function toggleTurn(key: string): void {
-  openTurns[key] = !openTurns[key]
-  maybeEnsureTurnSteps(key)
+  const next = !openTurns[key]
+  openTurns[key] = next
+  // 每次手动展开都回到最新一页 50 条，不能停在收起前翻到的旧页。
+  if (next) ensureLatestTurnSteps(key)
+  else maybeEnsureTurnSteps(key)
+}
+
+/** 展开轮次：只要远端步骤还没恰好是末尾最新一页，就让上层重新拉最后一页 50 条。 */
+function ensureLatestTurnSteps(key: string): void {
+  if (!openTurns[key]) return
+  const state = props.feed
+  const turn = state?.feed.turns.find((item) => item.id === key)
+  if (!state || !turn || turn.stepCount <= turn.steps.length) return
+  const win = state.stepWindows[key]
+  const latestOffset = Math.max(0, turn.stepCount - 50)
+  if (win?.loading && win.offset === latestOffset) return
+  if (win && !win.loading && win.offset === latestOffset && win.total === turn.stepCount) return
+  emit('ensureTurnSteps', key)
 }
 
 /** 展开的这一轮需要步骤页（有 tool/thought）但还没有窗口：让上层拉最后一页 50 条。 */

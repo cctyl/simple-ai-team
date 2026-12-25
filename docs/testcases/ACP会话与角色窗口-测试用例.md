@@ -24,7 +24,7 @@
 | T-A02 | PM 会话建立与规则只下发一次 | 新建会话，发送一条文字消息并等回复 | `sessions/pm.jsonl` 中 `brief` 只出现一次且在首轮；`user` 条目 `text` 等于用户原话（无固定规则/HISTORY/RECENT 包裹）；`logs/prompts.jsonl` 的 user 轮 prompt 与原话一致 |
 | T-A03 | 同会话第二轮不再重发规则 | 同一会话继续发送第二条消息 | 不开新会话；`sessions/pm.jsonl` 不新增 `brief`；`acp-pm.jsonl` 中 `session/prompt` 的 `prompt` 仅为第二条消息 |
 | T-A04 | 三角色标签页与右栏跳转 | 打开会话，依次点击中栏 `PM / 开发 / 测试`，点击右栏「执行者」三行 | 三个标签页共用同一个 `ChatPanel` 会话窗口（页签、头部工具栏、时间轴、气泡、坐标条、输入区完全一致）；三个标签页都显示：角色过程按轮折叠块（默认收起）、对话气泡、不可折叠的框架事件；开发/测试窗口展示各自 transcript、上下文用量、config/mode 下拉、刷新/新会话与输入框；PM 的过程折叠来自 PM transcript、气泡来自 `chat.jsonl`；切换与会话记录不串台；右栏点击跳到对应标签 |
-| T-A05 | 原生命令面板与发送 | 在开发/PM 输入框键入 `/` | 出现该 agent 宣告的 `available_commands_update` 命令列表；选中后填入或发送；回答/回执出现在会话 transcript |
+| T-A05 | 原生命令面板与发送 | 在开发/PM 输入框键入 `/` | 出现该 agent 宣告的 `available_commands_update` 命令列表；命令面板必须在输入框上方**可见**地弹出（不能只检查 DOM 是否存在：`document.querySelector('.slash-menu')` 有元素但定位错到视口外也算失败；`getBoundingClientRect()` 的 y/bottom 应落在视口内、紧贴 `.composer` 上沿）；选中后填入或发送；回答/回执出现在会话 transcript |
 | T-A06 | 会话级配置切换 | 在角色窗口切换模型下拉（如 pi 的 `shangtang-lite/sensenova-6.8-flash-lite`）或模式 | `session/set_config_option` 成功，AI 后续回复使用新配置；失败时界面提示错误且不静默成功 |
 | T-A07 | 停止与队列 | 角色正在执行时再发一条消息，再点停止 | 新消息排队（界面显示排队数）；停止发送 `session/cancel`，当前 turn 以 `cancelled` 结束；队列随后继续执行 |
 | T-A08 | 新会话与规则重发 | 在角色窗口点「新会话」并确认 | 旧 transcript 保留；`state.json` 对应 role 的会话 ID 被清空/重置；下一次执行新建 ACP 会话并重新下发一次 `brief_*` |
@@ -49,6 +49,7 @@
 | T-A26 | 思考先于工具/计划落盘 | 跑一轮含思考 + 工具调用（`tool_call`/`tool_call_update`）的 dev/test 轮，查看 `sessions/<role>.jsonl` 顺序与折叠块展开顺序 | 思考在对应工具调用之前写入 transcript（工具到达前先 flush）；turn_end 不重复写；折叠块展开后「思考」位于其后的工具/计划之前；纯思考无工具时仍在最终 agent 之前。验证：单测 `flush_turn_buffers_writes_thought_before_agent`、`flush_pending_thought_writes_once_before_tools` + E2E dev 轮 transcript 实跑 |
 | T-A27 | 超大 transcript 分层按需加载与增量 | 选择一个开发会话 `sessions/dev.jsonl` 已上百 MB 的任务，从 PM 切到开发标签；展开末尾大轮次并翻步骤页；点开一个工具步骤；再执行一次增量轮询 | 首屏只请求 `GET /sessions/{role}/turns?limit=3`（响应只含 3 轮摘要 + 轻步骤，不含 tool/thought 单行；`task-27` dev 首屏约 36KB，PM 约 7KB），客户端不再下载/解析原始 transcript；向上翻页带 `beforeOffset`、滚动到底部自动加载更早轮次；展开某轮时才请求 `/steps?turn=t<offset>&offset=&limit=50`（只返回一页 50 条，约 10KB，不再一次下载整轮 1209 条），翻页时按新 offset 再取 50 条；点步骤才请求 `/step?offsets=...` 回读完整 rawInput/rawOutput（64KB 封顶）；运行中自动展开、结束后自动折叠；增量轮询只带 `afterOffset`，无新增时响应约百字节；时间线事件不单独铺行，已并入轮次步骤；验证：`cargo test turns`（解析/轮次/分页/裁剪/详情）、`npm run build` |
 | T-A28 | 实时思考归入运行轮次与详情完整展示 | 开发/测试/PM 运行中进入思考阶段，观察时间轴；待思考落盘后在展开的轨迹列表点击该「思考」步骤（以及任一带省略号的工具步骤） | 流式思考显示在当前运行轮次折叠块内部末尾（标「思考中…」），不再作为独立消息行游离在轮次外；点击实时思考可看当前全文；思考落盘/轮结束自动折叠后由正式「思考」步骤替换且不重复；点击轨迹步骤弹出的「轨迹详情」必须显示 `/step?offsets=` 返回的完整正文（不再只有行内 60 字省略预览），超过 64KB 才提示截断；验证：`npm run build` + 浏览器实测（task-27 dev `s140037211` 思考详情 10433 字全量显示） |
+| T-A29 | 原生命令列表在重启/空闲后恢复 | 后端重启后（或打开 ACP 进程已退出的旧任务、尚未跑过的角色），不先发消息，切到 PM/开发/测试角色标签并读取 `GET /tasks/{id}/sessions/{role}/meta`，再在输入框键入 `/` | `meta` 的 `commands`/`availableCommands` 仍为 agent 宣告的命令（pi-acp 10 条）；输入 `/` 立即弹出命令面板（含 `/compact`）；旧任务从 `logs/acp-<role>.jsonl` 尾部恢复或在无 meta 时做一次 `initialize+session/new` 能力探测（等待异步 `available_commands_update`，不调模型）并落盘，meta 的 `commandsKnown=true` 后不再重复探测；验证：`cargo test acp::session::tests` + 浏览器实测（task-27-20261220-185328 修复前无面板、修复后 10 条；task-29-20261210-110113 无 meta 首次探测三角色均 10 条） |
 | T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置、或仅在设置库配了 CLI/模型时，完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`（本地 pi-acp 声明 resume 时走 `session/resume`），不再重发 `brief` |
 
 ## 结果记录表
@@ -62,10 +63,12 @@
 
 | 2026-12-23 | 本地前端 HMR + 后端重启（任务已暂停）；EKA2L1 会话 `task-27-20261220-202814`（dev transcript 约 119MB / 4.1 万条） | 不调用模型（只读会话与单测） | T-A27 验证：`cargo test reads_transcript_tail_from_file_end` 通过；`npm run build` 通过；重启后 `/sessions/dev/transcript?tail=5000` 返回 200（约 8.4MB）；实际界面按原型实现用户消息靠右、运行轨迹展开、完成后折叠、点开前不渲染、超过 50 条只保留 50 条滑动窗口 | 旧后端 404 实时缓存兜底保留；轨迹详情改为弹窗查看 |
 | 2026-12-24 | 本地 Vite HMR（不改后端）；浏览器 + task-27 开发运行中 | 不调用模型（只读会话与实测流式渲染） | T-A28 通过：修复详情弹窗对象代理比较 bug 后，思考步骤弹窗显示完整 10433 字（`pre` 长度 66+10433 或完整正文），不再只有 60 字预览；实时思考显示在运行中轮次折叠块内（`.turn-live-step` 位于 `.row.r-turn` 内，独立 `.row.r-trace.live` 为 0）且点击可看当前全文；落盘后由正式步骤替换；`npm run build` 通过 | 不涉及后端改动；Android 端无独立实时思考行，详情 Sheet 已按 key 守卫回填全文，无需改动 |
+| 2026-12-25 | 本地 Vite HMR + 后端重新编译重启；浏览器实测 `task-27-20261220-185328`（空闲旧任务）、`task-29-20261210-110113`（无 meta 旧任务）、`task-27-20261220-202814`（已交付，重启后 ACP 进程不在） | 不调用模型（只做 `/meta` 能力探测与命令面板检查） | T-A29 通过：修复前 185328 输入 `/` 无面板（meta `commands=[]`）；修复后 pm/dev/test 的 meta 均 10 条命令，输入 `/` 弹出 8 条匹配（含 `/compact`）；110113 首次探测三角色均 10 条（每次约 1.9s，不调模型）；202814 重启后仍 10 条；`cargo test acp::session::tests` 16 passed | 根因：会话能力探测只读 `session/new` 响应，漏掉 pi-acp 响应后异步发送的 `available_commands_update`；旧任务从日志恢复时也不含 commands。修复：探测等待通知并兼容响应字段、日志恢复解析命令、meta 增加 `commandsKnown` 并对旧 meta 补探测一次 |
+| 2026-12-25 08:55 | 本地 8788（Vite）与 8787（生产 dist，重新 `npm run build`）；`task-27-20261220-202814` PM 标签 | 不调用模型 | T-A05 可见性回归通过：修复前 `.slash-menu` 在 DOM 中且 8 条，但 `rect.y=-266`（定位到视口外，屏幕上不可见）；给 `.composer` 补 `position: relative` 后，8788 与 8787 的菜单均在下输入框上方可见（`rect.y=512`，`bottom=772`，视口高 897），截图确认，8 条含 `/compact` | 根因：`.slash-menu` 使用 `position:absolute; bottom:100%`，但 `.composer` 不是定位元素，菜单以 `.layout` 为参照跑到左上角；之前只检查了 DOM 存在，漏掉了可见性 |
 
 ## 判定标准
 
-- T-A01~T-A26 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
+- T-A01~T-A29 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
 - 重点回归：T-A02/T-A03（不允许每轮重复注入固定提示词）、T-A05/T-A08（原生命令与新会话）、T-A10（旧任务不崩）。
 
 ## 已知边界
@@ -82,3 +85,5 @@
 - 思考等级单一入口与持久化（2026-12-24）：ACP 会话的 configOptions/modes 落盘到 `sessions/<role>.meta.json`（旧任务首次从 `logs/acp-<role>.jsonl` 尾部恢复）；后端重启/会话空闲时 `/meta` 仍返回 last known 配置；Web 头部只渲染一个「✦ 思考」专用下拉（`ThinkingLevelSelect.vue`），不再同时显示 modes 与 thought_level 两个思考开关；切换时后端同步 configOptions/currentMode 并落盘，新会话连接后自动恢复。
 
 - 未启动角色（如尚未进入测试阶段的测试角色）的思考等级入口：`/sessions/{role}/meta` 首次读取时若没有 meta 文件，后端按该角色有效 CLI/模型做一次 ACP `initialize + session/new` 能力探测（不发送 prompt、不消耗模型额度），写入 `sessions/<role>.meta.json` 后返回；测试页签未跑测试前即可看到并切换思考等级。
+
+- 原生命令列表同样随 `sessions/<role>.meta.json` 持久化：`commands` 保存 agent 宣告的命令，`commandsKnown` 区分「agent 确实不宣告命令」与「还没探测到」。`/meta` 遇到旧 meta（`commands` 为空且 `commandsKnown=false`）会补探测一次并落盘；探测会在 `session/new` 响应后短暂等待异步 `available_commands_update`，不调用模型。

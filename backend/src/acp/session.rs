@@ -7,7 +7,7 @@
 //! - 角色规则（brief）只在新建会话时下发一次（systemPrompt 或首条内部消息），
 //!   压缩后/换会话/换 agent 时再补发一次。
 
-use super::client::{Connection, Incoming, RpcError};
+use super::client::{Connection, ConnectionHandle, Incoming, RpcError};
 use crate::agent::command::{self, ResolvedCommand};
 use crate::agent::{AgentKind, AgentRunResult, ContextUsage};
 use crate::config::{AgentConfig, CliKind, CommandSpec, LoadedConfig, Role};
@@ -125,6 +125,8 @@ struct Live {
     cli: CliKind,
     caps: Caps,
     commands: Vec<Value>,
+    /// 是否已经收到过 available_commands_update（或等价响应）：区分「agent 没宣告命令」与「还没探测过」。
+    commands_known: bool,
     config_options: Vec<Value>,
     modes: Vec<Value>,
     current_mode: Option<String>,
@@ -356,7 +358,7 @@ impl SessionManager {
 
     /// 首次打开某个角色（例如还没开始过的测试角色）时，ACP 会话尚未建立、
     /// 也没有任何记录可恢复：此时做一次 initialize + session/new 能力探测
-    /// （不调用模型、不消耗额度），拿到 configOptions/modes 并落盘。
+    /// （不调用模型、不消耗额度），拿到 configOptions/modes/原生命令并落盘。
     pub async fn ensure_persisted_meta(
         &self,
         loaded: &LoadedConfig,
@@ -365,16 +367,95 @@ impl SessionManager {
         kind: AgentKind,
     ) -> Option<PersistedSessionMeta> {
         if let Some(meta) = read_session_meta(&ws.root, kind) {
-            return Some(meta);
+            if meta.commands_known || !meta.commands.is_empty() {
+                return Some(meta);
+            }
+            // 旧任务或旧版探测可能只落了 configOptions/modes 而没有落原生命令
+            // （meta 里的 commands 为空且未标记 known）。先看当前 live 会话是否已经收到，
+            // 没有就补一次能力探测，避免后端重启后斜杠命令面板一直为空。
+            if let Some(snapshot) = self.snapshot(&ws.task_id, kind)
+                && !snapshot.commands.is_empty()
+            {
+                let mut upgraded = meta;
+                upgraded.commands = snapshot.commands;
+                upgraded.commands_known = true;
+                upgraded.updated_at = timestamp();
+                write_session_meta(&ws.root, kind, &upgraded);
+                return Some(upgraded);
+            }
+            let key = format!("{}:{}", ws.task_id, kind.id());
+            let lock = {
+                let mut locks = self
+                    .meta_probe_locks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                locks
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            let _guard = lock.lock().await;
+            if let Some(latest) = read_session_meta(&ws.root, kind)
+                && (latest.commands_known || !latest.commands.is_empty())
+            {
+                return Some(latest);
+            }
+            let mut upgraded = read_session_meta(&ws.root, kind).unwrap_or(meta);
+            match probe_session_capabilities(loaded, ws, state, kind).await {
+                Ok(fresh) => {
+                    upgraded.commands = fresh.commands;
+                    upgraded.commands_known = fresh.commands_known;
+                    if upgraded.config_options.is_empty() {
+                        upgraded.config_options = fresh.config_options;
+                    }
+                    if upgraded.modes.is_empty() {
+                        upgraded.modes = fresh.modes;
+                    }
+                    if upgraded.current_mode.is_none() {
+                        upgraded.current_mode = fresh.current_mode;
+                    }
+                    if upgraded.agent_info.is_none() {
+                        upgraded.agent_info = fresh.agent_info;
+                    }
+                    if upgraded.capabilities.is_none() {
+                        upgraded.capabilities = fresh.capabilities;
+                    }
+                    if upgraded.thinking_level.is_none() {
+                        upgraded.thinking_level = fresh.thinking_level;
+                    }
+                    upgraded.updated_at = timestamp();
+                    write_session_meta(&ws.root, kind, &upgraded);
+                    Some(upgraded)
+                }
+                Err(err) => {
+                    eprintln!("[ACP] 补探测 {} 会话原生命令失败：{err:#}", kind.id());
+                    Some(upgraded)
+                }
+            }
+        } else {
+            self.ensure_persisted_meta_fresh(loaded, ws, state, kind)
+                .await
         }
+    }
+
+    /// 落盘 meta 完全不存在时的首次探测路径。
+    async fn ensure_persisted_meta_fresh(
+        &self,
+        loaded: &LoadedConfig,
+        ws: &TaskWorkspace,
+        state: &TaskState,
+        kind: AgentKind,
+    ) -> Option<PersistedSessionMeta> {
         if let Some(snapshot) = self.snapshot(&ws.task_id, kind)
             && (!snapshot.config_options.is_empty() || !snapshot.modes.is_empty())
         {
+            let commands_known = !snapshot.commands.is_empty();
             let mut meta = PersistedSessionMeta {
                 config_options: snapshot.config_options,
                 modes: snapshot.modes,
                 current_mode: snapshot.current_mode,
                 commands: snapshot.commands,
+                commands_known,
                 agent_info: snapshot.agent_info,
                 capabilities: snapshot.capabilities,
                 ..Default::default()
@@ -875,6 +956,10 @@ pub struct PersistedSessionMeta {
     pub current_mode: Option<String>,
     #[serde(default)]
     pub commands: Vec<Value>,
+    /// 命令列表是否已确认过：旧 meta 没有该字段时为 false，下次 /meta 会补探测一次；
+    /// agent 确实不宣告任何命令时也写 true，避免每次打开角色页都重复探测。
+    #[serde(default)]
+    pub commands_known: bool,
     #[serde(default)]
     pub agent_info: Option<Value>,
     #[serde(default)]
@@ -948,6 +1033,12 @@ fn recover_meta_from_logs(task_dir: &Path, kind: AgentKind) -> Option<PersistedS
                 meta.current_mode = Some(current.to_string());
             }
         }
+        if let Some(commands) = value.get("result").and_then(session_available_commands)
+            && meta.commands.is_empty()
+        {
+            meta.commands = commands;
+            meta.commands_known = true;
+        }
         if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
             match update
                 .get("sessionUpdate")
@@ -967,10 +1058,18 @@ fn recover_meta_from_logs(task_dir: &Path, kind: AgentKind) -> Option<PersistedS
                         meta.current_mode = Some(mode.to_string());
                     }
                 }
+                "available_commands_update" if meta.commands.is_empty() => {
+                    meta.commands = session_available_commands(update).unwrap_or_default();
+                    meta.commands_known = true;
+                }
                 _ => {}
             }
         }
-        if found_config && !meta.modes.is_empty() && meta.current_mode.is_some() {
+        if found_config
+            && !meta.modes.is_empty()
+            && meta.current_mode.is_some()
+            && meta.commands_known
+        {
             break;
         }
     }
@@ -1122,8 +1221,9 @@ fn persist_live_meta(live: &Live) {
         meta.modes = live.modes.clone();
         meta.current_mode = live.current_mode.clone();
     }
-    if !live.commands.is_empty() {
+    if live.commands_known || !live.commands.is_empty() {
         meta.commands = live.commands.clone();
+        meta.commands_known = true;
     }
     if live.agent_info.is_some() {
         meta.agent_info = live.agent_info.clone();
@@ -1703,6 +1803,7 @@ impl Live {
             cli,
             caps: Caps::default(),
             commands: Vec::new(),
+            commands_known: false,
             config_options: Vec::new(),
             modes: Vec::new(),
             current_mode: None,
@@ -2002,8 +2103,60 @@ fn synthesize_model_option(models: &Value) -> Option<Value> {
     }))
 }
 
+/// 从 ACP 响应 / session/update 取命令列表（字段名为 availableCommands，兼容 snake_case）。
+fn session_available_commands(value: &Value) -> Option<Vec<Value>> {
+    value
+        .get("availableCommands")
+        .or_else(|| value.get("available_commands"))
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+/// 一条通知若是 `available_commands_update`，返回其命令列表（空列表也算已知）。
+fn available_commands_from_note(note: &Incoming) -> Option<Vec<Value>> {
+    let Incoming::Notification { method, params } = note;
+    if method != "session/update" {
+        return None;
+    }
+    let update = params.get("update")?;
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
+        return None;
+    }
+    Some(session_available_commands(update).unwrap_or_default())
+}
+
+/// 探测会话能力时，`session/new` 的响应先回来、`available_commands_update` 通知随后才到
+/// （pi-acp 用 `setTimeout(..., 0)` 异步发送）。这里在响应之后短暂等待通知，避免把
+/// 「还没收到命令」记成「agent 没有命令」，让斜杠命令面板在重启/空闲后也能恢复。
+async fn wait_available_commands(
+    incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+    timeout: Duration,
+) -> Option<Vec<Value>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, incoming.recv()).await {
+            Ok(Some(note)) => {
+                if let Some(commands) = available_commands_from_note(&note) {
+                    return Some(commands);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn apply_session_response(live: &mut Live, res: &Value) {
     let has_config_options = res.get("configOptions").is_some();
+    // ACP 规范里命令走 available_commands_update 通知；个别适配器会直接放进 session/new
+    // 的响应，兼容读取，避免只依赖通知。
+    if let Some(commands) = session_available_commands(res) {
+        live.commands = commands;
+        live.commands_known = true;
+    }
     let mut options = res
         .get("configOptions")
         .and_then(Value::as_array)
@@ -2214,7 +2367,8 @@ pub async fn probe_session_capabilities(
     let stamp = format!("{}-{seq}", std::process::id());
     let log = std::env::temp_dir().join(format!("ai-team-acp-meta-{stamp}.jsonl"));
     let stderr_log = std::env::temp_dir().join(format!("ai-team-acp-meta-{stamp}.stderr.log"));
-    let handle = Connection::spawn(&resolved, &args, &cwd, &log, &stderr_log).await?;
+    let ConnectionHandle { conn, mut incoming } =
+        Connection::spawn(&resolved, &args, &cwd, &log, &stderr_log).await?;
     let cwd_str = cwd.to_string_lossy().to_string();
     let outcome = async {
         let init_params = json!({
@@ -2226,15 +2380,10 @@ pub async fn probe_session_capabilities(
                 "version": env!("CARGO_PKG_VERSION")
             }
         });
-        let init = acp_request_once(
-            &handle.conn,
-            "initialize",
-            init_params,
-            Duration::from_secs(30),
-        )
-        .await?;
+        let init =
+            acp_request_once(&conn, "initialize", init_params, Duration::from_secs(30)).await?;
         let mut res = acp_request_once(
-            &handle.conn,
+            &conn,
             "session/new",
             json!({ "cwd": cwd_str, "mcpServers": [] }),
             Duration::from_secs(90),
@@ -2279,7 +2428,7 @@ pub async fn probe_session_capabilities(
                 .unwrap_or(false);
             if current != Some(wanted) && known {
                 if let Ok(updated) = acp_request_once(
-                    &handle.conn,
+                    &conn,
                     "session/set_config_option",
                     json!({
                         "sessionId": session_id,
@@ -2311,16 +2460,21 @@ pub async fn probe_session_capabilities(
                 current_mode = Some(current.to_string());
             }
         }
-        let commands = res
-            .get("availableCommands")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut commands = session_available_commands(&res).unwrap_or_default();
+        if commands.is_empty() {
+            // pi-acp 等适配器在 session/new 响应之后才异步发 available_commands_update。
+            if let Some(found) =
+                wait_available_commands(&mut incoming, Duration::from_secs(2)).await
+            {
+                commands = found;
+            }
+        }
         let mut meta = PersistedSessionMeta {
             config_options: options,
             modes,
             current_mode,
             commands,
+            commands_known: true,
             agent_info: init.get("agentInfo").cloned(),
             capabilities: init.get("agentCapabilities").cloned(),
             thinking_level: None,
@@ -2356,7 +2510,7 @@ pub async fn probe_session_capabilities(
         Ok::<_, anyhow::Error>(meta)
     }
     .await;
-    handle.conn.shutdown().await;
+    conn.shutdown().await;
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(&stderr_log);
     outcome
@@ -3317,6 +3471,7 @@ fn handle_update(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            live.commands_known = true;
             if let Ok(mut guard) = shared.lock() {
                 guard.snapshot.commands = live.commands.clone();
             }
@@ -3446,6 +3601,7 @@ fn handle_incoming_quiet(live: &mut Live, incoming: Incoming) {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            live.commands_known = true;
             persist_live_meta(live);
         }
         "config_option_update" => {
@@ -4020,17 +4176,69 @@ mod tests {
                 "modes": {"currentModeId": "high", "availableModes": [{"id": "low", "name": "Thinking: low"}, {"id": "high", "name": "Thinking: high"}]}
             }
         });
+        let commands = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact", "description": "Manually compact"}]
+                }
+            }
+        });
         std::fs::write(
             dir.join("logs").join("acp-pm.jsonl"),
-            format!(
-                "{line}
-"
-            ),
+            format!("{line}\n{commands}\n"),
         )
         .unwrap();
         let meta = read_session_meta(&dir, AgentKind::Pm).unwrap();
         assert_eq!(meta.thinking_level.as_deref(), Some("high"));
+        assert_eq!(meta.commands.len(), 1);
+        assert_eq!(meta.commands[0]["name"], "compact");
+        assert!(meta.commands_known);
         assert!(dir.join("sessions").join("pm.meta.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_available_commands_from_update_and_note() {
+        let update = json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "compact", "description": "Manually compact"}]
+        });
+        let note = Incoming::Notification {
+            method: "session/update".to_string(),
+            params: json!({"update": update}),
+        };
+        let commands = available_commands_from_note(&note).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["name"], "compact");
+        assert!(session_available_commands(&update).is_some());
+
+        let other = Incoming::Notification {
+            method: "session/update".to_string(),
+            params: json!({"update": {"sessionUpdate": "usage_update", "used": 1}}),
+        };
+        assert!(available_commands_from_note(&other).is_none());
+    }
+
+    #[test]
+    fn old_meta_without_commands_known_is_upgradable() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-team-meta-commands-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::write(
+            dir.join("sessions").join("pm.meta.json"),
+            r#"{"configOptions":[],"modes":[],"currentMode":null,"commands":[],"updatedAt":""}"#,
+        )
+        .unwrap();
+        let meta = read_session_meta(&dir, AgentKind::Pm).unwrap();
+        assert!(meta.commands.is_empty());
+        assert!(!meta.commands_known);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
