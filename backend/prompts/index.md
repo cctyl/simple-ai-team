@@ -8,7 +8,7 @@
 |---|---|---|---|
 | `brief_pm.md` | PM 固定规则：职责、控制接口、目录、行为约束、技能 | `CONTROL_RULE` `SKILL_BRIEF` `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `TESTS_FILE` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` | 新建 PM ACP 会话时下发一次：agent 支持 `sessionCapabilities.systemPrompt` 则随 `session/new` 以 append 传入，否则作为首条内部消息；压缩后（非 systemPrompt 会话）、换 agent/换会话时再下发一次 |
 | `brief_dev.md` | 开发角色固定规则：目录边界、每轮流程、报告格式、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换开发 ACP 会话时下发一次，规则同 `brief_pm` |
-| `brief_test.md` | 测试角色固定规则：只写测试报告、逐条执行、报告格式与 CHECK 结论、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `ASSIGN_FILE` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换测试 ACP 会话时下发一次，规则同 `brief_pm` |
+| `brief_test.md` | 测试角色固定规则：只写测试报告、正式验收逐条执行、探索摸底自由探索、报告格式与 CHECK 结论、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `ASSIGN_FILE` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换测试 ACP 会话时下发一次，规则同 `brief_pm` |
 
 **注意**：用户聊天消息原样作为 `session/prompt` 发送，不再包裹任何固定提示词或历史块；只有「压缩后 / 切换 agent / 切换会话」时才会重新下发对应 `brief_*`。
 
@@ -27,13 +27,15 @@
 | `dev_implement.md` | 开发首次实现本轮指令 | `ASSIGN_FILE` `WORK_DIR` `REPORT_FILE` `STEP_BRIEF` `HARD_RULES` | DevRunning 首次派单（末行 `DEV: DONE`） |
 | `dev_fix.md` | 开发打回修复本轮指令 | `REJECT_COUNT` `DEV_INSTRUCTION` `ASSIGN_FILE` `WORK_DIR` `REPORT_FILE` `PREV_REPORT_FILE` `REVIEW_FILE` `STEP_BRIEF` `HARD_RULES` | 开发修复轮（末行 `DEV: FIXED`） |
 | `test_exec.md` | 独立测试验收本轮指令 | `DOCS_DIR` `ASSIGN_FILE` `WORK_DIR` `TEST_FILE` `TEST_NO` | 检查 PASS 且存在 `TESTS.md` 时；报告缺失补发 `test_remind.md` |
+| `test_direct.md` | PM 直接派发的探索/摸底测试（不经过开发与检查，不要求 TC/AC 条目） | `TASK_DIR` `WORK_DIR` `TESTS_FILE` `TESTS_CONTENT` `TEST_FILE` `TEST_NO` | `/control/test`（PM 直接派测试摸底）；报告缺失补发 `test_remind.md` |
+| `pm_test_result.md` | 直接测试完成后的结果通知：通知 PM 测试结果已生成、去接收并读报告继续处理（不交付、不打回） | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `TEST_FILE` `VERDICT` | 直接测试产出 `CHECK` 结论并回到讨论态后，由框架调用 PM |
 
 ## 片段模板
 
 | 模板 | 用途 | 占位符 | 使用时机 |
 |---|---|---|---|
 | `brief_frame.md` | 角色规则以普通提示词下发时的外层说明：声明这是会话初始化规则、不是用户提问，要求不要调用工具或执行任务，只回复确认 | `BRIEF` | agent 不支持 `systemPrompt`（如 pi-acp）时包在 `brief_pm` / `brief_dev` / `brief_test` 外层；该轮模型输出与工具动作静默，不进 transcript/界面 |
-| `control_rule.md` | PM 控制接口完整说明（嵌入在 `brief_pm` 中；含「同一轮一个 PM 长任务、调用后立即结束本轮、文档/原型不会自动续跑」时序硬规则） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 渲染进 `brief_pm` 的 `CONTROL_RULE` |
+| `control_rule.md` | PM 控制接口完整说明（嵌入在 `brief_pm` 中；含 `/test` 直接派测试、`/retest` 重跑测试、同一轮一个 PM 长任务、调用后立即结束本轮、文档/原型不会自动续跑等时序硬规则） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 渲染进 `brief_pm` 的 `CONTROL_RULE` |
 | `background_rule.md` | 长跑进程托管规则 | `EXEC_BASE` `TOKEN` | 渲染进 `brief_pm` / `brief_dev` / `brief_test` 的 `BACKGROUND_RULE` |
 | `skill_brief.md` / `skill_brief_none.md` | 技能清单段（有/空） | `SKILL_LIST` / 无 | 渲染进各 `brief_*` 的 `SKILL_BRIEF` |
 | `history_replay.md` | 切换 PM agent / 轮换会话后的一次性历史回放（与用户新消息一起发送） | `HISTORY` `MESSAGE` | 仅 `pm_full_replay` 为真的那一轮聊天；发完即清标记 |

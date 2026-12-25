@@ -41,6 +41,10 @@ pub const DEV_IMPLEMENT: &str = include_str!("../prompts/dev_implement.md");
 pub const DEV_FIX: &str = include_str!("../prompts/dev_fix.md");
 /// 独立测试阶段：按 `TESTS.md` 逐条执行并写 `report/TEST-<n>.md`。
 pub const TEST_EXEC: &str = include_str!("../prompts/test_exec.md");
+/// PM 直接派发的独立测试：不经过开发与检查，按 `TESTS.md` 执行并写 `report/TEST-<n>.md`。
+pub const TEST_DIRECT: &str = include_str!("../prompts/test_direct.md");
+/// 直接测试完成后把报告交回 PM 分析（给用户方案建议，不交付、不打回）。
+pub const PM_TEST_RESULT: &str = include_str!("../prompts/pm_test_result.md");
 
 /// 片段模板：由 orchestrator 按运行时状态选择或追加。正文同样只存在于 md，
 /// 代码只负责判断「发不发、发哪份」并填占位符；索引见 backend/prompts/index.md。
@@ -337,6 +341,51 @@ mod tests {
         assert!(PM_TEST_FAIL_NOTE.contains("不要改它"));
     }
 
+    /// PM 直接派发的测试：不引用任务书、不引用开发/检查报告；结果回合只分析不交付。
+    #[test]
+    fn direct_test_prompts_are_self_contained() {
+        let direct = render(
+            TEST_DIRECT,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TESTS_CONTENT", "- 把首页点一遍"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("TEST_NO", "1"),
+            ],
+        );
+        assert!(direct.contains("T/TESTS.md"));
+        assert!(direct.contains("- 把首页点一遍"));
+        assert!(direct.contains("CHECK: PASS"));
+        assert!(!direct.contains("{{"));
+        assert!(!direct.contains("ASSIGN"));
+        for forbidden in ["REPORT", "REVIEW", "检查报告", "开发报告"] {
+            assert!(
+                !direct.contains(forbidden),
+                "直接测试提示词不该出现 {forbidden}"
+            );
+        }
+
+        let result = render(
+            PM_TEST_RESULT,
+            &[
+                ("TASK_DIR", "T"),
+                ("WORK_DIR", "W"),
+                ("DOCS_DIR", "D"),
+                ("TESTS_FILE", "T/TESTS.md"),
+                ("TEST_FILE", "T/TEST-1.md"),
+                ("VERDICT", "不通过（CHECK: FAIL）"),
+            ],
+        );
+        assert!(result.contains("T/TEST-1.md"));
+        assert!(result.contains("不通过（CHECK: FAIL）"));
+        assert!(result.contains("请接收结果"));
+        assert!(result.contains("不要宣称任务已完成"));
+        assert!(!result.contains("{{"));
+    }
+
     /// 测试用例硬校验用的两个补写/注入模板必须存在且占位符正确。
     #[test]
     fn tests_enforcement_prompts_are_present() {
@@ -445,6 +494,8 @@ mod tests {
             PM_REVIEW_TESTS_REMIND,
             PM_TESTS_INVALID,
             TEST_EXEC,
+            TEST_DIRECT,
+            PM_TEST_RESULT,
             TEST_REMIND,
             PM_TEST_FAIL_NOTE,
             PM_DELIVER,

@@ -1876,20 +1876,11 @@ impl Runner {
         }
 
         let round = self.ws.next_test_round();
-        self.set_status(StageStatus::Testing, &format!("第 {round} 次测试"))?;
-        self.state.begin_job("test", "test");
-        self.state.artifacts.tests_doc = Some(self.ws.tests_path().display().to_string());
-        self.save()?;
-        self.reporter
-            .stage(&format!("阶段 4/4：测试执行（第 {round} 次）"));
-
-        std::fs::create_dir_all(self.ws.report_dir()).ok();
         let test_path = self.ws.test_path(round);
-        let tests_file = self.ws.tests_display();
+        let test_file = display_forward(&test_path);
         // 用例正文直接注入提示词：弱模型不会主动去读路径，给了路径也常常只看开头。
         let tests_content = std::fs::read_to_string(self.ws.tests_path()).unwrap_or_default();
         let skill_brief = self.skill_brief_section(Role::Test);
-        let test_file = display_forward(&test_path);
         let rendered = prompts::render_meta(
             "test_exec",
             prompts::TEST_EXEC,
@@ -1904,6 +1895,94 @@ impl Runner {
                 ("SKILL_BRIEF", &skill_brief),
             ],
         );
+        self.run_test_round(
+            round,
+            rendered,
+            &format!("阶段 4/4：测试执行（第 {round} 次）"),
+        )
+        .await
+    }
+
+    /// PM 直接派发的独立测试（`/control/test`）：讨论态就能派，不经过开发与检查。
+    ///
+    /// 沿用同一份 `docs/TESTS.md`（内容可以是逐条用例，也可以是开放式的测试
+    /// 目标/关注点），报告仍写 `report/TEST-<n>.md`。测完回到讨论态并把报告
+    /// 交回 PM 分析——不交付、不打回、不消耗打回次数。
+    /// 返回值表示是否拿到了测试结论并需要交回 PM（被停止时返回 false）。
+    pub async fn direct_test(&mut self) -> Result<bool> {
+        if !self.ws.tests_path().is_file() {
+            bail!(
+                "会话里没有 {}：先把你打算怎么测写进这份文件，再调 /test",
+                self.ws.tests_display()
+            );
+        }
+        let tests_content = std::fs::read_to_string(self.ws.tests_path()).unwrap_or_default();
+        if tests_content.trim().is_empty() {
+            bail!(
+                "{} 是空的：先写清这次要怎么测再调 /test",
+                self.ws.tests_display()
+            );
+        }
+        // 与只重跑测试一致：直接派测试从新的测试会话开始，避免旧测试上下文影响结论。
+        self.state.start_new_test_session();
+        self.save()?;
+
+        let round = self.ws.next_test_round();
+        let test_path = self.ws.test_path(round);
+        let test_file = display_forward(&test_path);
+        let tests_file = self.ws.tests_display();
+        let skill_brief = self.skill_brief_section(Role::Test);
+        let rendered = prompts::render_meta(
+            "test_direct",
+            prompts::TEST_DIRECT,
+            &[
+                ("TASK_DIR", &self.ws.display_root()),
+                ("WORK_DIR", &self.ws.code_display()),
+                ("DOCS_DIR", &self.ws.docs_display()),
+                ("TESTS_FILE", &tests_file),
+                ("TESTS_CONTENT", &tests_content),
+                ("TEST_FILE", &test_file),
+                ("TEST_NO", &round.to_string()),
+                ("SKILL_BRIEF", &skill_brief),
+            ],
+        );
+        let outcome = self
+            .run_test_round(
+                round,
+                rendered,
+                &format!("PM 直接派发测试（第 {round} 次）"),
+            )
+            .await?;
+        match outcome {
+            TestOutcome::Stopped => Ok(false),
+            TestOutcome::Passed | TestOutcome::Failed => {
+                self.set_status(StageStatus::Chatting, "直接测试完成，等待 PM 分析结果")?;
+                self.reporter.info(
+                    "PM 直接派发的测试已完成：回到讨论态，报告交回 PM 分析（不交付、不打回）",
+                );
+                self.append_event("测试完成，结果已交回 PM 分析（本次不交付、不计入打回）。");
+                Ok(true)
+            }
+        }
+    }
+
+    /// 跑一轮测试并落盘报告：正式测试与 PM 直接派发的测试共用这一套流程。
+    async fn run_test_round(
+        &mut self,
+        round: u32,
+        rendered: prompts::RenderedPrompt,
+        stage_label: &str,
+    ) -> Result<TestOutcome> {
+        self.set_status(StageStatus::Testing, &format!("第 {round} 次测试"))?;
+        self.state.begin_job("test", "test");
+        self.state.artifacts.tests_doc = Some(self.ws.tests_path().display().to_string());
+        self.save()?;
+        self.reporter.stage(stage_label);
+
+        std::fs::create_dir_all(self.ws.report_dir()).ok();
+        let test_path = self.ws.test_path(round);
+        let tests_file = self.ws.tests_display();
+        let test_file = display_forward(&test_path);
 
         // 启动失败先自动重试一次：Windows 上 state.json 被瞬时占用很常见，
         // 不该让一次文件占用把测试阶段打回成「测试没通过」。
@@ -2977,6 +3056,30 @@ impl Runner {
             ),
             &self.state.status.label(),
         );
+        Ok(())
+    }
+
+    /// 直接测试完成后的 PM 分析回合：读报告、向用户说明问题与方案建议。
+    ///
+    /// 这个回合不收尾交付，也不打回；回复完仍停在讨论态，等用户决定是否派开发。
+    pub async fn analyze_test_result(&mut self, rendered: prompts::RenderedPrompt) -> Result<()> {
+        self.state.begin_job("test-result", "pm");
+        self.save()?;
+        let result = self.run_pm("test-result", rendered).await;
+        self.state.end_job();
+        self.save()?;
+        let result = result.context("调用 PM 分析测试结果失败")?;
+        if result.cancelled {
+            self.manual_stop("PM 测试结果分析", "", result.cancelled_by.as_deref())?;
+            return Ok(());
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+        let reply = result.final_text.trim();
+        if !reply.is_empty() {
+            self.append_chat(ChatMessage::new("pm", reply));
+        }
         Ok(())
     }
 

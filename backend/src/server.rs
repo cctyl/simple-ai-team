@@ -164,6 +164,8 @@ enum IntentKind {
     Prototype,
     /// `/control/retest`：检查已通过后只跑（或重跑）独立测试；聊天中受理，等本轮结束执行。
     Test,
+    /// `/control/test`：PM 直接把测试派给独立测试角色（不经过开发与检查）；聊天中受理，等本轮结束执行。
+    TestDirect,
 }
 
 /// PM 通过 `/control/dev`、`/control/plan` 登记的意图。
@@ -2394,6 +2396,10 @@ async fn send_chat(
                     spawn_retest(&app_bg, &task_id);
                     return;
                 }
+                if intent.kind == IntentKind::TestDirect {
+                    spawn_direct_test(&app_bg, &task_id);
+                    return;
+                }
                 spawn_pm_intent(&app_bg, &task_id, intent);
             }
             // 聊天里刚提交了执行清单、又没有派活：立刻按清单推进第一步。
@@ -3225,6 +3231,10 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
             spawn_retest(app, id);
             return;
         }
+        Some(intent) if intent.kind == IntentKind::TestDirect => {
+            spawn_direct_test(app, id);
+            return;
+        }
         Some(intent) => {
             spawn_pm_intent(app, id, intent);
             return;
@@ -3404,6 +3414,10 @@ fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
         spawn_retest(app, id);
         return;
     }
+    if intent.kind == IntentKind::TestDirect {
+        spawn_direct_test(app, id);
+        return;
+    }
     let Some(guard) = app.locks.try_acquire(id) else {
         return;
     };
@@ -3431,7 +3445,7 @@ fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
         let result = match intent.kind {
             IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
             IntentKind::Prototype => runner.run_prototype(&intent.goal, &intent.feature).await,
-            IntentKind::Dev | IntentKind::Test => Ok(()), // 已在入口分流，不会到这里
+            IntentKind::Dev | IntentKind::Test | IntentKind::TestDirect => Ok(()), // 已在入口分流，不会到这里
         };
         if let Err(err) = result {
             eprintln!("[调度] 执行失败：{err:#}");
@@ -4383,6 +4397,7 @@ fn intent_label(kind: IntentKind) -> &'static str {
         IntentKind::Plan => "整理文档",
         IntentKind::Prototype => "画原型",
         IntentKind::Test => "独立测试",
+        IntentKind::TestDirect => "直接测试",
     }
 }
 
@@ -4396,12 +4411,25 @@ fn conflicting_pm_intent(existing: Option<IntentKind>, incoming: IntentKind) -> 
     let existing = existing?;
     let both_pm_long = matches!(
         existing,
-        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test
+        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test | IntentKind::TestDirect
     ) && matches!(
         incoming,
-        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test
+        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test | IntentKind::TestDirect
     );
     (both_pm_long && existing != incoming).then_some(existing)
+}
+
+/// 同一轮只能挂起一个不同类型的 PM 长任务：先受理的保留，后来者 409。
+fn ensure_intent_slot(app: &Arc<AppState>, id: &str, kind: IntentKind) -> Result<(), ApiError> {
+    let Some(existing) = conflicting_pm_intent(app.pending_intent_kind(id), kind) else {
+        return Ok(());
+    };
+    Err(ApiError::conflict(format!(
+        "上一项任务「{}」已受理、将在本轮聊天结束后执行，不能在同一轮再提交「{}」；请先结束本轮，等「{}」完成后再提交下一项",
+        intent_label(existing),
+        intent_label(kind),
+        intent_label(existing)
+    )))
 }
 
 /// 校验并登记意图。
@@ -4409,7 +4437,7 @@ fn conflicting_pm_intent(existing: Option<IntentKind>, incoming: IntentKind) -> 
 /// 派单规则（设计文档「派单立即生效 / 最后说了算」）：
 /// - `/dev`：**一律受理即启动**，不等 PM 把话说完。开发空闲时直接拉起；
 ///   开发正在跑时「受理即替换」——停旧、换任务书、立刻重启，零 409。
-/// - `/plan`、`/prototype`、`/retest`：PM 侧长任务，必须等当前聊天轮次结束
+/// - `/plan`、`/prototype`、`/retest`、`/test`：PM 侧长任务，必须等当前聊天轮次结束
 ///   （释放 PM 串行锁）后才启动，登记意图由 `send_chat` 收尾接管；同一轮里
 ///   不同类型只能挂起一个，后来者 409，避免旧意图被静默覆盖。
 #[allow(clippy::too_many_arguments)]
@@ -4476,14 +4504,7 @@ fn register_intent(
 
     // 同一轮只能挂起一个不同类型的 PM 长任务：先受理的保留，后来者 409。
     // 必须在 set_intent 之前判断，否则旧意图已经被覆盖，回滚不回来。
-    if let Some(existing) = conflicting_pm_intent(app.pending_intent_kind(id), kind) {
-        return Err(ApiError::conflict(format!(
-            "上一项任务「{}」已受理、将在本轮聊天结束后执行，不能在同一轮再提交「{}」；请先结束本轮，等「{}」完成后再提交下一项",
-            intent_label(existing),
-            intent_label(kind),
-            intent_label(existing)
-        )));
-    }
+    ensure_intent_slot(app, id, kind)?;
 
     // 同类型 last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
     app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session, step);
@@ -4956,6 +4977,7 @@ async fn control_retest(
     // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
     // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
     if app.chat_running(&id) {
+        ensure_intent_slot(&app, &id, IntentKind::Test)?;
         app.set_intent(&id, IntentKind::Test, "", false, "", "", false, None);
         return Ok((
             StatusCode::ACCEPTED,
@@ -4967,6 +4989,198 @@ async fn control_retest(
         StatusCode::ACCEPTED,
         Json(json!({ "started": true, "intent": "test" })),
     ))
+}
+
+/// `POST /control/test`：PM 直接把测试派给独立测试角色（不经过开发与检查）。
+///
+/// 场景：用户想「先让测试测一遍有什么问题，再分析方案、再派开发改」。
+/// PM 先把「这次要怎么测」写进 `docs/TESTS.md`（沿用测试用例文件，内容可以是
+/// 逐条用例，也可以是开放式的测试目标/关注点），再调这里；测试把报告写到
+/// `report/TEST-<n>.md`，测完回到讨论态并把报告交回 PM 分析——不交付、不打回、
+/// 不消耗打回次数。
+async fn control_test(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let state = load_state(&ws)?;
+    if state.status.is_busy() {
+        return Err(ApiError::conflict("任务正在执行，等这一轮结束再派测试"));
+    }
+    let tests_path = ws.tests_path();
+    if !tests_path.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "会话里没有 {}：先把你打算怎么测写进这份文件，再调 /test",
+            ws.tests_display()
+        )));
+    }
+    let empty = std::fs::read_to_string(&tests_path)
+        .map(|text| text.trim().is_empty())
+        .unwrap_or(true);
+    if empty {
+        return Err(ApiError::bad_request(format!(
+            "{} 是空的：先写清这次要怎么测再调 /test",
+            ws.tests_display()
+        )));
+    }
+    // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
+    // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
+    if app.chat_running(&id) {
+        ensure_intent_slot(&app, &id, IntentKind::TestDirect)?;
+        app.set_intent(&id, IntentKind::TestDirect, "", false, "", "", false, None);
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "queued": true, "intent": "direct-test" })),
+        ));
+    }
+    spawn_direct_test(&app, &id);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "started": true, "intent": "direct-test" })),
+    ))
+}
+
+/// PM 直接派发测试的后台任务：拿任务锁 + 注册可停止的 job，测完叫醒 PM 分析报告。
+fn spawn_direct_test(app: &Arc<AppState>, id: &str) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            append_system_event(&app_bg, &task_id, "直接测试没能开始：任务锁被占用");
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "test");
+        let mut needs_review = false;
+        match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                match runner.direct_test().await {
+                    Ok(needs) => needs_review = needs,
+                    Err(err) => {
+                        eprintln!("[调度] 直接测试失败：{err:#}");
+                        append_system_event(&app_bg, &task_id, &format!("直接测试失败：{err:#}"));
+                    }
+                }
+            }
+            Err(err) => eprintln!("[调度] 直接测试打开任务失败：{err:#}"),
+        }
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        if needs_review {
+            spawn_test_result_review(&app_bg, &task_id);
+        }
+    });
+}
+
+/// 直接测试完成后，框架主动叫醒 PM 分析报告的一轮。
+///
+/// 与清单/目标追问同一条路径：等聊天锁、不持任务锁（PM 在分析回合里派开发
+/// 能立刻启动），通过 `chat_rx` 让停止按钮够得着这一轮。
+fn spawn_test_result_review(app: &Arc<AppState>, id: &str) {
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..120 {
+            if let Some(locked) = app_bg.chat_locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(_chat_guard) = guard else {
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let Ok(state) = load_state(&ws) else {
+            return;
+        };
+        // 只分析刚刚结束的直接测试：用户已经派开发/又起了别的任务就别插话。
+        if state.status != StageStatus::Chatting || app_bg.is_executing(&task_id) {
+            return;
+        }
+        let Some(test_file) = state.artifacts.test_reports.last().cloned() else {
+            return;
+        };
+        let test_path = std::path::PathBuf::from(&test_file);
+        let Some(verdict) = crate::protocol::verdict_from_file(&test_path) else {
+            return;
+        };
+        let verdict_text = format!(
+            "{}（CHECK: {}）",
+            verdict.label(),
+            if verdict == crate::protocol::CheckVerdict::Pass {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        let rendered = crate::prompts::render_meta(
+            "pm_test_result",
+            crate::prompts::PM_TEST_RESULT,
+            &[
+                ("TASK_DIR", &ws.display_root()),
+                ("WORK_DIR", &ws.code_display()),
+                ("DOCS_DIR", &ws.docs_display()),
+                ("TESTS_FILE", &ws.tests_display()),
+                ("TEST_FILE", &test_file),
+                ("VERDICT", &verdict_text),
+            ],
+        );
+        let cfg = app_bg.cfg();
+        let bus = app_bg.bus.clone();
+        let control_url = app_bg.control_url.clone();
+        let pm_gate = app_bg.pm_gate(&task_id);
+        let chat_rx = app_bg.register_chat(&task_id);
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(chat_rx);
+                runner.set_pm_gate(pm_gate);
+                runner.set_chat_mode(true);
+                runner.analyze_test_result(rendered).await
+            }
+            Err(err) => Err(err),
+        };
+        app_bg.clear_chat(&task_id);
+        match result {
+            Ok(()) => {
+                app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string());
+                // PM 可能在这一轮结果分析里又登记了长任务意图（/plan、/prototype、/test）：
+                // 这不是用户聊天，没有 send_chat 收尾来接管，这里补上。
+                if let Some(intent) = app_bg.take_intent(&task_id) {
+                    match intent.kind {
+                        IntentKind::Test => spawn_retest(&app_bg, &task_id),
+                        IntentKind::TestDirect => spawn_direct_test(&app_bg, &task_id),
+                        _ => spawn_pm_intent(&app_bg, &task_id, intent),
+                    }
+                }
+            }
+            Err(err) => {
+                app_bg.publish_chat_event(&task_id, format!("PM 测试结果分析失败：{err:#}"));
+                append_system_event(&app_bg, &task_id, &format!("PM 分析测试结果失败：{err:#}"));
+            }
+        }
+    });
 }
 
 /// 只重跑测试的后台任务：拿任务锁 + 注册可停止的 job，跑完再收尾。
@@ -5750,6 +5964,7 @@ pub async fn serve(
             post(control_step_update),
         )
         .route("/tasks/{id}/control/retest", post(control_retest))
+        .route("/tasks/{id}/control/test", post(control_test))
         .route("/tasks/{id}/plan/stop", post(stop_plan))
         .route("/tasks/{id}/control/stop", post(control_stop))
         .route("/tasks/{id}/control/commit", post(control_commit))
@@ -5906,6 +6121,21 @@ mod tests {
             conflicting_pm_intent(Some(Test), Prototype),
             Some(Test),
             "重测已受理时不能再画原型"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(Plan), TestDirect),
+            Some(Plan),
+            "文档已受理时不能再直接派测试"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(TestDirect), Test),
+            Some(TestDirect),
+            "直接测试已受理时不能再重跑正式测试"
+        );
+        assert_eq!(
+            conflicting_pm_intent(Some(TestDirect), TestDirect),
+            None,
+            "同一轮重复登记直接测试仍允许覆盖"
         );
         assert_eq!(
             conflicting_pm_intent(Some(Plan), Plan),

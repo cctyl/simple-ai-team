@@ -82,6 +82,8 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 | POST | `/steps` | 提交 / 替换执行清单（只提交未完成的部分，已完成的自动保留）；1–20 步 |
 | GET | `/steps/current` | 查当前该做哪一步（第几步 / 共几步 / 标题 / 验收 / 前几步证据）；停止后、换会话后用它接上下文 |
 | POST | `/steps/{n}` | 只接受 `blocked`（写清卡在哪）；`done` 返回 400——完成由框架按检查结论自动标记 |
+| POST | `/test` | 直接把测试派给独立测试角色（不经过开发与检查）；要求 `docs/TESTS.md` 存在非空；测完回讨论态并把报告交回 PM 分析，不交付、不打回 |
+| POST | `/retest` | 只重跑独立测试（要求最近一次检查 PASS 且用例通过校验）；PASS 后交付、FAIL 回讨论态 |
 | POST | `/pause` | 停掉当前任务；任务已暂停时返回 409（不会「反向解锁」） |
 | POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
 | POST | `/commit` | 受控 git 提交；body 必填 `comment`（一句话说明改了什么，原样作为 commit message） |
@@ -204,6 +206,20 @@ ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管
 还可再展开详情；框架事件不可折叠、直接按时间顺序穿插。旧时间线中的角色动作行已由
 `/activity` 忽略，角色过程改由对应 transcript 提供。
 
+### 直接派测试（讨论态即可，不经过开发与检查）
+
+`POST /api/tasks/{id}/control/test`（PM 控制接口，需要 `X-AiTeam-Token`）：用户想「先让测试测一遍
+有什么问题，再分析方案、再派开发改」时用。PM 先把「这次要怎么测」写进 `docs/TESTS.md`（沿用
+测试用例文件，内容可以是逐条 TC，也可以是开放式的测试目标/关注点，本入口不做 TC 格式校验），
+再调本接口。前提：任务空闲（`chatting`/`delivered` 等非 busy 状态）且 `docs/TESTS.md` 存在非空；
+受理即 202（PM 正在聊天时登记意图，本轮结束后执行）。
+
+测试角色按 `test_direct.md` 执行（新的测试会话），报告写到 `report/TEST-<n>.md`（与正式测试相同的
+编号与格式，末行 `CHECK: PASS/FAIL`）。**无论 PASS/FAIL**，测完都回到讨论态并把报告交回 PM
+（`pm_test_result.md` 分析回合：读报告、给用户方案建议），**不交付、不打回、不消耗打回次数**。
+与 `/retest` 的区别：`/retest` 是检查 PASS 后重跑正式测试（PASS 会交付），`/test` 是任何时候都
+能派的摸底测试。
+
 ### 只重跑测试（检查已 PASS）
 
 `POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS、
@@ -301,6 +317,7 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 会话能力全部按 `initialize` / `session/new` 返回值协商：`session/resume` 优先（不重放历史），
 没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；
 `available_commands_update` 驱动前端的 `/` 命令面板；`session/request_permission` 自动批准并记入 transcript。
+`configOptions`/`modes`/`availableCommands` 会落盘到 `sessions/<role>.meta.json`，后端重启或 ACP 进程还没启动时 `/sessions/{role}/meta` 仍能返回；旧任务没有 meta（或旧版 meta 里 `commands` 为空且 `commandsKnown=false`）时，后端会从 `logs/acp-<role>.jsonl` 恢复，或做一次 `initialize` + `session/new` 能力探测（等待响应后异步到达的 `available_commands_update`，不调用模型），再写回 meta。
 `codebuddy`/`opencode` 的 `command` 显式配置时原样使用（需要自行带上 `--acp`/`acp` 等参数），
 缺省时由后端按 CLI 预设补齐。测试角色没单独配 `command` 且与开发同 CLI 时继承开发的启动命令
 （设置库里的 `test` 行只存 CLI/模型，不存命令；否则 pi 的本地适配器路径只配在 pm/dev 上，测试会回落到 PATH 的 `pi-acp`）。
