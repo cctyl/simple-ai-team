@@ -88,9 +88,6 @@ impl CliKind {
     }
 }
 pub const DEFAULT_MAX_REJECT: u32 = 3;
-/// 连续打回到上限后，允许「停下来反思重排、换新开发会话再试」的次数。
-/// 用满之后不再自动重试，直接停下等用户接管。
-pub const DEFAULT_MAX_CAP_REFLECTIONS: u32 = 2;
 pub const DEFAULT_ARTIFACT_RETRY: u32 = 2;
 
 /// agent 启动命令：可以是单个字符串（`"pi"`），也可以是数组（`["node", "C:/.../codebuddy"]`）。
@@ -249,10 +246,6 @@ pub struct Config {
     #[serde(default = "default_max_reject")]
     pub max_reject_count: u32,
 
-    /// 打回上限触发后，最多自动「反思重排 + 换新开发会话再试」几次。
-    #[serde(default = "default_max_cap_reflections")]
-    pub max_cap_reflections: u32,
-
     #[serde(default = "default_artifact_retry")]
     pub artifact_retry: u32,
 
@@ -277,7 +270,6 @@ impl Default for Config {
             dev: default_dev_agent(),
             test: default_test_agent(),
             max_reject_count: default_max_reject(),
-            max_cap_reflections: default_max_cap_reflections(),
             artifact_retry: default_artifact_retry(),
             compact_tokens: default_compact_tokens(),
             compact_log_bytes: default_compact_log_bytes(),
@@ -302,10 +294,6 @@ fn default_workspace_root() -> String {
 
 fn default_max_reject() -> u32 {
     DEFAULT_MAX_REJECT
-}
-
-fn default_max_cap_reflections() -> u32 {
-    DEFAULT_MAX_CAP_REFLECTIONS
 }
 
 fn default_artifact_retry() -> u32 {

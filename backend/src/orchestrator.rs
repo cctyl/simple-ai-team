@@ -63,11 +63,17 @@ pub fn session_agent_cfg(
 /// 三类：
 /// - 模型与绑定的 CLI：只在 API 层改。开发跑着的时候用户换了模型，下一次阶段
 ///   落盘不能把它写回旧值，否则「只影响下次运行」会变成「改了等于没改」；
-/// - 目标模式：只在 API 层开启 / 结束。长任务往往在目标开启**之前**就打开了，
-///   它手里那份状态里 `goal` 还是 `None`，收尾落盘会把刚设的目标写没。
+/// - 目标模式与信号/防遗忘字段：只在 API 层（控制接口、`/signal`）改，Runner
+///   只读不写（或仅在阶段开始前通过 patch 更新磁盘）；不能用 Runner 内存里的旧
+///   快照覆盖；
 /// - 执行清单：PM 通过 `/control/steps` 在别的进程里改。但 Runner 现在也会写它
 ///   （检查通过后按结论自动标完成），所以不能无条件用磁盘覆盖：两边都带
 ///   `updatedAt`，取较新的那一份；Runner 刚写过的会更晚，外部提交也会更新它。
+///
+/// 注意：**Runner 自己写的字段（`formal_test_rounds`、`dev_expected_report`、
+/// `test_expected_report` 等）绝不能放进这里**——它们只存在于 Runner 内存，
+/// 磁盘上还是旧值，覆盖回来会把本轮刚写的标记清掉（曾经导致正式测试永远
+/// 判成直接测试、交付永远 409、预期报告校验失效）。
 fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
@@ -76,6 +82,19 @@ fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> Tas
     next.dev_model = disk.dev_model.clone();
     next.test_model = disk.test_model.clone();
     next.goal = disk.goal.clone();
+    next.dev_signal = disk.dev_signal.clone();
+    next.test_signal = disk.test_signal.clone();
+    next.dev_watchdog_level = disk.dev_watchdog_level;
+    next.test_watchdog_level = disk.test_watchdog_level;
+    next.dev_signal_consumed = disk.dev_signal_consumed;
+    next.test_signal_consumed = disk.test_signal_consumed;
+    next.signal_action_chase = disk.signal_action_chase;
+    next.signal_burst = disk.signal_burst;
+    next.last_signal_marker = disk.last_signal_marker.clone();
+    next.reject_counted_review = disk.reject_counted_review;
+    next.reject_counted_test = disk.reject_counted_test;
+    next.dev_control_token = disk.dev_control_token.clone();
+    next.test_control_token = disk.test_control_token.clone();
     let disk_plan_newer = match (&next.plan, &disk.plan) {
         (Some(mine), Some(theirs)) => theirs.updated_at > mine.updated_at,
         (None, Some(_)) => true,
@@ -148,8 +167,20 @@ impl Runner {
         control_url: impl Into<String>,
     ) -> Result<Self> {
         let mut state = TaskState::load(&ws.state_path())?;
+        let mut changed = false;
         if state.control_token.is_empty() {
             state.control_token = ws.ensure_control_token()?;
+            changed = true;
+        }
+        if state.dev_control_token.is_empty() {
+            state.dev_control_token = ws.ensure_dev_control_token()?;
+            changed = true;
+        }
+        if state.test_control_token.is_empty() {
+            state.test_control_token = ws.ensure_test_control_token()?;
+            changed = true;
+        }
+        if changed {
             state.save(&ws.state_path())?;
         }
         let reporter = match bus {
@@ -187,6 +218,8 @@ impl Runner {
             cfg.config.dev.cli_kind(CliKind::Codebuddy),
         );
         state.control_token = ws.ensure_control_token()?;
+        state.dev_control_token = ws.ensure_dev_control_token()?;
+        state.test_control_token = ws.ensure_test_control_token()?;
         state.transition(StageStatus::Chatting, "创建会话");
         state.save(&ws.state_path())?;
         reporter.info("会话已创建，进入需求讨论");
@@ -231,6 +264,23 @@ impl Runner {
         kind: AgentKind,
         message: &str,
     ) -> Result<AgentRunResult> {
+        match kind {
+            AgentKind::Dev => {
+                let _ = crate::state::TaskState::patch_try(&self.ws.state_path(), |state| {
+                    state.arm_role_turn(true);
+                    state.dev_expected_report = None;
+                    Ok(())
+                });
+            }
+            AgentKind::Test => {
+                let _ = crate::state::TaskState::patch_try(&self.ws.state_path(), |state| {
+                    state.arm_role_turn(false);
+                    state.test_expected_report = None;
+                    Ok(())
+                });
+            }
+            AgentKind::Pm => {}
+        }
         let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
         let brief = match kind {
             AgentKind::Pm => self.pm_brief()?,
@@ -431,18 +481,12 @@ impl Runner {
     /// `reason` 会同时写进台账（last_error）与聊天事件，必须写明
     /// 「谁停的、停了什么」，例如「用户停止了开发」「PM 通过控制接口停止了开发」。
     ///
-    /// 默认按「出错」记一条手机通知；正常的主动停止走 [`Self::manual_stop`]，
-    /// 反思重试的中间态用 [`Self::stop_without_notify`] 避免误报。
+    /// 默认按「出错」记一条手机通知；正常的主动停止走 [`Self::manual_stop`]。
     fn stop(&mut self, reason: impl Into<String>) -> Result<()> {
         self.finish_stop(reason, Some("error"))
     }
 
-    /// 停下但不发手机通知：用于「马上还会自动接着跑」的中间态。
-    fn stop_without_notify(&mut self, reason: impl Into<String>) -> Result<()> {
-        self.finish_stop(reason, None)
-    }
-
-    /// 停下并按指定类别发通知（`stopped` / `takeover` 等）。
+    /// 停下并按指定类别发通知（`stopped` / `reflection` / `takeover` 等）。
     fn stop_with_kind(&mut self, reason: impl Into<String>, kind: &'static str) -> Result<()> {
         self.finish_stop(reason, Some(kind))
     }
@@ -461,7 +505,7 @@ impl Runner {
         Ok(())
     }
 
-    /// 写一条手机端通知（交付 / 停止 / 出错 / 需要接管）。
+    /// 写一条手机端通知（交付 / 停止 / 出错 / 反思 / 需要接管）。
     ///
     /// 失败只打日志：通知是旁路能力，不能因为它写不进去就影响任务本身的收尾。
     fn notify(&self, kind: &str, text: &str, status_label: &str) {
@@ -477,28 +521,24 @@ impl Runner {
         }
     }
 
-    /// 打回打到上限：还有反思额度就停下来让 PM 重排，否则收摊等人接管。
+    /// 打回打到上限：停下来让 PM 反思重排（不设次数上限，永远不自动停死）。
     ///
     /// 反思不是「再打回一次」，而是换框架：停下来、压缩 PM 会话、以用户口吻
     /// 追问方向、重写执行清单，再换一个干净的开发会话重试。反思本身由后台任务
     /// 接着跑（要等这条 Runner 收尾、任务锁释放），这里只负责落标记与停。
+    /// 每次反思发一条手机通知（`reflection`），避免无限打回空转时用户不知情。
     fn cap_reached(&mut self) -> Result<()> {
         let max = self.state.max_reject_count;
-        let allowed = self.cfg.config.max_cap_reflections;
-        if self.state.cap_reflections < allowed {
-            let used = self.state.begin_cap_reflection();
-            // 旧开发会话已经把错误方向记住了，反思后的重试必须从新会话开始。
-            self.state.start_new_dev_session();
-            self.save()?;
-            self.stop_without_notify(format!(
-                "打回次数已达上限（{max} 次）：已让 PM 停下来反思并重排方案（第 {used}/{allowed} 次），随后换新开发会话再试"
-            ))?;
-            return Ok(());
-        }
-        let text = format!(
-            "打回次数已达上限（{max} 次），且 {allowed} 次「反思重排 + 换新会话」重试都没能解决，已停止：请检查最新检查报告后给 PM 明确指示"
-        );
-        self.stop_with_kind(text, "takeover")
+        let used = self.state.begin_cap_reflection();
+        // 旧开发会话已经把错误方向记住了，反思后的重试必须从新会话开始。
+        self.state.start_new_dev_session();
+        self.save()?;
+        self.stop_with_kind(
+            format!(
+                "打回次数已达上限（{max} 次）：已让 PM 停下来反思并重排方案（第 {used} 次），随后换新开发会话再试"
+            ),
+            "reflection",
+        )
     }
 
     /// 手动停止的收尾：写台账（last_error）+ 调度日志 + 对话事件，且按
@@ -682,15 +722,20 @@ impl Runner {
     }
 
     fn dev_brief(&mut self) -> Result<String> {
-        let token = self.ensure_control_token()?;
+        let signal_token = self.ensure_dev_signal_token()?;
         let base = self.control_base();
-        let background = background_rule(&format!("{base}/exec"), &token);
+        let signal_base = self.signal_base();
+        // 后台进程规则只给角色自己的信号令牌（可调 /signal 与 /control/exec），
+        // 不能把 PM 的 control.token 写进开发提示词——那会让开发能调全部控制接口。
+        let background = background_rule(&format!("{base}/exec"), &signal_token);
         let skill = self.skill_brief_section(Role::Dev);
         Ok(prompts::render(
             prompts::BRIEF_DEV,
             &[
                 ("WORK_DIR", &self.ws.code_display()),
                 ("TASK_DIR", &self.ws.display_root()),
+                ("SIGNAL_BASE", &signal_base),
+                ("SIGNAL_TOKEN", &signal_token),
                 ("BACKGROUND_RULE", &background),
                 ("SKILL_BRIEF", &skill),
             ],
@@ -698,9 +743,10 @@ impl Runner {
     }
 
     fn test_brief(&mut self) -> Result<String> {
-        let token = self.ensure_control_token()?;
+        let signal_token = self.ensure_test_signal_token()?;
         let base = self.control_base();
-        let background = background_rule(&format!("{base}/exec"), &token);
+        let signal_base = self.signal_base();
+        let background = background_rule(&format!("{base}/exec"), &signal_token);
         let skill = self.skill_brief_section(Role::Test);
         let assign = self.ws.assign_display();
         Ok(prompts::render(
@@ -709,6 +755,8 @@ impl Runner {
                 ("WORK_DIR", &self.ws.code_display()),
                 ("TASK_DIR", &self.ws.display_root()),
                 ("ASSIGN_FILE", &assign),
+                ("SIGNAL_BASE", &signal_base),
+                ("SIGNAL_TOKEN", &signal_token),
                 ("BACKGROUND_RULE", &background),
                 ("SKILL_BRIEF", &skill),
             ],
@@ -720,6 +768,10 @@ impl Runner {
         stage: &str,
         rendered: prompts::RenderedPrompt,
     ) -> Result<AgentRunResult> {
+        let _ = TaskState::patch_try(&self.ws.state_path(), |state| {
+            state.arm_role_turn(true);
+            Ok(())
+        });
         let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
         let brief = self.dev_brief()?;
         let result = sessions
@@ -755,6 +807,10 @@ impl Runner {
         stage: &str,
         rendered: prompts::RenderedPrompt,
     ) -> Result<AgentRunResult> {
+        let _ = TaskState::patch_try(&self.ws.state_path(), |state| {
+            state.arm_role_turn(false);
+            Ok(())
+        });
         let cli = self.test_cli();
         if self.state.test_cli.is_none() {
             // 首次进测试阶段时把 CLI 绑定下来：之后改设置不影响已在跑的会话。
@@ -789,6 +845,49 @@ impl Runner {
             self.save()?;
         }
         Ok(result)
+    }
+
+    /// 给开发/测试发一轮框架指令（防遗忘提醒、报告缺失提醒、中途调整等）。
+    /// 不改阶段状态，只登记 job 让 UI 的停止键够得着；返回结果后由调用方决定后续。
+    pub async fn send_framework_role_prompt(
+        &mut self,
+        kind: AgentKind,
+        stage: &str,
+        rendered: prompts::RenderedPrompt,
+    ) -> Result<AgentRunResult> {
+        let (label, job_kind) = match kind {
+            AgentKind::Dev => ("dev", "dev-remind"),
+            AgentKind::Test => ("test", "test-remind"),
+            AgentKind::Pm => ("pm", "pm-remind"),
+        };
+        self.state.begin_job(job_kind, label);
+        let _ = self.save();
+        let result = match kind {
+            AgentKind::Dev => self.run_dev(stage, rendered).await,
+            AgentKind::Test => self.run_test(stage, rendered).await,
+            AgentKind::Pm => self.run_pm(stage, rendered).await,
+        };
+        self.state.end_job();
+        let _ = self.save();
+        result
+    }
+
+    /// 框架给 PM 的一轮通知（不当作聊天用户消息落 chat.jsonl，只写 PM 回复）。
+    /// 调用方的 Runner 应处于 chat_mode，避免覆盖外部控制接口刚写的状态。
+    pub async fn signal_notice_pm(&mut self, rendered: prompts::RenderedPrompt) -> Result<()> {
+        let result = self.run_pm("signal-notice", rendered).await?;
+        if result.cancelled {
+            self.manual_stop("PM 信号响应", "", result.cancelled_by.as_deref())?;
+            return Ok(());
+        }
+        if let Some(err) = &result.error {
+            self.reporter.warn(err);
+        }
+        let reply = result.final_text.trim();
+        if !reply.is_empty() {
+            self.append_chat(ChatMessage::new("pm", reply));
+        }
+        Ok(())
     }
 
     // ---------------- 聊天 ----------------
@@ -1010,6 +1109,28 @@ impl Runner {
             self.state.control_token = self.ws.ensure_control_token()?;
         }
         Ok(self.state.control_token.clone())
+    }
+
+    fn ensure_dev_signal_token(&mut self) -> Result<String> {
+        if self.state.dev_control_token.trim().is_empty() {
+            self.state.dev_control_token = self.ws.ensure_dev_control_token()?;
+        }
+        Ok(self.state.dev_control_token.clone())
+    }
+
+    fn ensure_test_signal_token(&mut self) -> Result<String> {
+        if self.state.test_control_token.trim().is_empty() {
+            self.state.test_control_token = self.ws.ensure_test_control_token()?;
+        }
+        Ok(self.state.test_control_token.clone())
+    }
+
+    fn signal_base(&self) -> String {
+        format!(
+            "{}/api/tasks/{}/signal",
+            self.control_url.trim_end_matches('/'),
+            self.state.task_id
+        )
     }
 
     /// 执行清单的轻量片段（本轮范围 / 检查范围 / 聊天提醒）：只填当前步信息，
@@ -1622,7 +1743,8 @@ impl Runner {
         self.save()?;
         self.reporter.stage("阶段 2/3：开发实现");
 
-        let background = background_rule(&self.exec_base(), &self.state.control_token);
+        let signal_token = self.ensure_dev_signal_token()?;
+        let background = background_rule(&self.exec_base(), &signal_token);
         // 关键约束直接进提示词：开发实测不会认真读任务书，硬约束藏在 ASSIGN 里等于没写。
         let hard_rules = self
             .ws
@@ -1631,6 +1753,7 @@ impl Runner {
         // 每次拉起开发都新开一份编号报告：开发不写，本轮就没有完成证据。
         let report_round = self.ws.next_dev_report_round();
         let report_file = self.ws.dev_report_display(report_round);
+        self.state.dev_expected_report = Some(self.ws.dev_report_relative(report_round));
         // 清单派单：把当前步标成「进行中」并记下开发轮次，报告就能归到这一步。
         if let Some(step) = self.state.dev_step {
             if let Err(err) = self.state.begin_step(step, report_round) {
@@ -1705,14 +1828,17 @@ impl Runner {
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
-            // 没写报告 = 这一轮什么都没留下，旧会话里的失败过程不值得续用。
-            self.state.start_new_dev_session();
+            // 不直接停死：信号/防遗忘检查会提醒开发补报告并补发信号。
             self.state.end_job();
-            self.stop(format!(
-                "开发未产出 {}，无法判定完成；事件流：{}。已弃用当前开发会话，下次派单从新会话开始",
-                self.ws.dev_report_relative(report_round),
-                result.stdout_log.display()
-            ))?;
+            self.set_status(StageStatus::Chatting, "开发本轮结束，未产出报告")?;
+            self.reporter.warn(&format!(
+                "开发未产出 {}；等待信号检查或提醒开发补写",
+                self.ws.dev_report_relative(report_round)
+            ));
+            self.append_event(&format!(
+                "开发本轮结束，但未找到报告 {}，框架将检查并提醒开发补写。",
+                self.ws.dev_report_relative(report_round)
+            ));
             return Ok(false);
         }
         if !protocol::has_marker(&result.final_text, "DEV: DONE") {
@@ -1842,11 +1968,14 @@ impl Runner {
         Ok(())
     }
 
+    /// 派发开发后的入口：只跑开发这一轮（不再自动进入检查/打回/测试）。
+    /// 开发结束后的完成信号、检查、打回、派测试、交付都由信号唤醒 PM 主动调用接口。
     pub async fn dev_and_review(&mut self) -> Result<()> {
         if !self.dev_phase().await? {
             return Ok(());
         }
-        self.review_loop().await
+        self.set_status(StageStatus::Chatting, "开发完成，等待 PM 检查")?;
+        Ok(())
     }
 
     /// 独立测试阶段：按 `TESTS.md` 逐条执行，写 `report/TEST-<n>.md`。
@@ -1983,6 +2112,8 @@ impl Runner {
         let test_path = self.ws.test_path(round);
         let tests_file = self.ws.tests_display();
         let test_file = display_forward(&test_path);
+        self.state.test_expected_report = Some(self.ws.test_relative(round));
+        let _ = self.save();
 
         // 启动失败先自动重试一次：Windows 上 state.json 被瞬时占用很常见，
         // 不该让一次文件占用把测试阶段打回成「测试没通过」。
@@ -2131,35 +2262,51 @@ impl Runner {
             bail!("最近一次检查是 FAIL，不能只重跑测试：请先让 PM 重新规划");
         }
         // 手动重测一律从新的测试会话开始：走到这一步通常是因为上一轮测试崩了/
-        // 没写出报告，旧上下文已经不可信；测试的输入本来就是用例 + 任务书 + 项目，
-        // 不需要任何跨轮记忆。
+        // 没写出报告，旧上下文已经不可信；测试的输入本来就是用例 + 任务书 + 项目。
         self.state.start_new_test_session();
         self.save()?;
-        match self.testing_round().await? {
-            TestOutcome::Stopped => Ok(()),
-            // 只重跑测试时没有「规划下一轮」的上下文，交回讨论态让 PM 决定怎么改。
-            TestOutcome::Failed => self.stop("测试未通过：请让 PM 规划下一轮（改代码或改用例）"),
-            TestOutcome::Passed => {
-                if self.state.plan_active() {
-                    self.finish_current_step(round)?;
-                    if self.state.plan_active() {
-                        return Ok(());
-                    }
-                }
-                self.set_status(StageStatus::Delivered, "重跑测试通过，自动交付")?;
-                if let Err(err) = self.deliver() {
-                    self.reporter
-                        .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
-                }
-                if self.state.goal_active() {
-                    self.reporter.info("目标模式：交付完成，接着核对目标");
-                } else if let Err(err) = self.report_delivery().await {
-                    self.reporter
-                        .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
-                }
-                Ok(())
+        let outcome = self.testing_round().await?;
+        if outcome == TestOutcome::Stopped {
+            return Ok(());
+        }
+        let test_round = self.ws.next_test_round().saturating_sub(1);
+        if test_round > 0 && !self.state.formal_test_rounds.contains(&test_round) {
+            self.state.formal_test_rounds.push(test_round);
+            self.save()?;
+        }
+        // 测试完成后不再自动交付/打回：由信号通知 PM，PM 自己调接口决定。
+        self.set_status(StageStatus::Chatting, "测试完成，等待 PM 决定下一步")?;
+        Ok(())
+    }
+
+    /// PM 调 `/control/deliver` 后的交付：框架写 DELIVERY/CHANGELOG，再让 PM 汇报。
+    pub async fn deliver_approved(&mut self) -> Result<()> {
+        let review_round = self.ws.next_review_round().saturating_sub(1);
+        let Some(verdict) = protocol::verdict_from_file(&self.ws.review_path(review_round)) else {
+            bail!("最近一次检查没有 CHECK 结论，不能交付");
+        };
+        if verdict != CheckVerdict::Pass {
+            bail!("最近一次检查未通过，不能交付");
+        }
+        self.sync_flags_from_disk();
+        if self.state.plan_active() {
+            self.finish_current_step(review_round)?;
+            if self.state.plan_active() {
+                bail!("执行清单还有未完成的步骤，不能交付");
             }
         }
+        self.set_status(StageStatus::Delivered, "PM 确认交付")?;
+        if let Err(err) = self.deliver() {
+            self.reporter
+                .warn(&format!("写交付摘要失败（不影响交付判定）：{err:#}"));
+        }
+        if self.state.goal_active() {
+            self.reporter.info("目标模式：交付完成，接着核对目标");
+        } else if let Err(err) = self.report_delivery().await {
+            self.reporter
+                .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+        }
+        Ok(())
     }
 
     /// 当前步是不是清单里最后一个未完成的步骤。没有清单时返回 true。
@@ -2218,6 +2365,7 @@ impl Runner {
         Ok(())
     }
 
+    #[allow(dead_code)]
     async fn review_loop(&mut self) -> Result<()> {
         loop {
             let Some((round, verdict)) = self.review_round().await? else {
@@ -2280,11 +2428,7 @@ impl Runner {
             self.state.reject_count += 1;
             // 目标可能在这次开发跑起来之后才开启，先刷新再判断要不要受上限约束。
             self.sync_flags_from_disk();
-            if reject_limit_reached(
-                self.state.goal_active(),
-                self.state.reject_count,
-                self.state.max_reject_count,
-            ) {
+            if reject_limit_reached(self.state.reject_count, self.state.max_reject_count) {
                 return self.cap_reached();
             }
 
@@ -2299,6 +2443,27 @@ impl Runner {
                 return Ok(());
             }
         }
+    }
+
+    /// 信号驱动的单轮 PM 检查：只做检查、写并校验 `REVIEW-n.md`，不再自动分流。
+    /// 检查结论由调用方（server）转成 PM 决策通知，由 PM 自己调接口决定下一步。
+    pub async fn review_only(&mut self) -> Result<Option<(u32, CheckVerdict)>> {
+        let Some((round, verdict)) = self.review_round().await? else {
+            return Ok(None);
+        };
+        self.sync_flags_from_disk();
+        if verdict == CheckVerdict::Pass {
+            let requires_test = self.ws.tests_path().is_file() && self.ws.validate_tests().ok;
+            if self.state.plan_active() {
+                if !self.is_last_open_step() || !requires_test {
+                    self.finish_current_step(round)?;
+                }
+            }
+        }
+        if self.state.status != StageStatus::Delivered {
+            self.set_status(StageStatus::Chatting, "检查完成，等待 PM 决定下一步")?;
+        }
+        Ok(Some((round, verdict)))
     }
 
     /// 单轮 PM 检查。返回 None 表示已停止（错误已落盘）。
@@ -2752,10 +2917,12 @@ impl Runner {
         self.reporter
             .stage(&format!("开发修复（第 {reject_no} 次打回）"));
 
-        let background = background_rule(&self.exec_base(), &self.state.control_token);
+        let signal_token = self.ensure_dev_signal_token()?;
+        let background = background_rule(&self.exec_base(), &signal_token);
         // 修复轮也写新报告：只记本轮改了什么，上一份报告留作参考。
         let report_round = self.ws.next_dev_report_round();
         let report_file = self.ws.dev_report_display(report_round);
+        self.state.dev_expected_report = Some(self.ws.dev_report_relative(report_round));
         let prev_report = if report_round > 1 && self.ws.dev_report_path(report_round - 1).is_file()
         {
             self.ws.dev_report_path(report_round - 1)
@@ -2818,13 +2985,16 @@ impl Runner {
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
-            self.state.start_new_dev_session();
             self.state.end_job();
-            self.stop(format!(
-                "开发修复后未产出 {}，无法判定修复完成；事件流：{}。已弃用当前开发会话，下次派单从新会话开始",
-                self.ws.dev_report_relative(report_round),
-                fix_result.stdout_log.display()
-            ))?;
+            self.set_status(StageStatus::Chatting, "开发修复结束，未产出报告")?;
+            self.reporter.warn(&format!(
+                "开发修复未产出 {}；等待信号检查或提醒开发补写",
+                self.ws.dev_report_relative(report_round)
+            ));
+            self.append_event(&format!(
+                "开发修复结束，但未找到报告 {}，框架将检查并提醒开发补写。",
+                self.ws.dev_report_relative(report_round)
+            ));
             return Ok(false);
         }
 
@@ -3188,8 +3358,8 @@ fn is_output_truncated(err: &str) -> bool {
         || lower.contains("max output")
 }
 
-fn reject_limit_reached(goal_active: bool, reject_count: u32, max: u32) -> bool {
-    !goal_active && reject_count >= max
+fn reject_limit_reached(reject_count: u32, max: u32) -> bool {
+    reject_count >= max
 }
 
 /// 三份文档在会话目录里的相对路径，供 `ChatMessage.files` 使用。
@@ -3376,15 +3546,14 @@ mod tests {
         );
     }
 
-    /// 打回上限只约束普通模式：目标模式要做到达成为止，次数不设红线。
+    /// 打回上限对普通模式与目标模式一视同仁：打满上限就停一轮让 PM 反思重排。
     ///
     /// `>=` 语义：打满上限就停，不再发起第 `max + 1` 次派单。
     #[test]
-    fn reject_limit_only_applies_outside_goal_mode() {
-        assert!(reject_limit_reached(false, 5, 5));
-        assert!(reject_limit_reached(false, 6, 5));
-        assert!(!reject_limit_reached(false, 4, 5));
-        assert!(!reject_limit_reached(true, 99, 5));
+    fn reject_limit_applies_to_goal_mode_too() {
+        assert!(reject_limit_reached(5, 5));
+        assert!(reject_limit_reached(6, 5));
+        assert!(!reject_limit_reached(4, 5));
     }
 
     /// 目标在别处结束后，长任务收尾落盘也不能把它写回「进行中」。
@@ -3403,6 +3572,81 @@ mod tests {
             merged.goal.as_ref().unwrap().ended_reason.as_deref(),
             Some("目标已达成")
         );
+    }
+
+    /// Runner 自己写的字段不能被落盘合并用磁盘旧值覆盖：正式测试轮次、
+    /// 本轮预期报告都要真实落到 state.json。
+    #[test]
+    fn runner_save_keeps_formal_test_rounds_and_expected_reports() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-team-save-owned-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, Some("ws-1"), Some("保存")).unwrap();
+        let cfg = LoadedConfig {
+            config: crate::config::Config::default(),
+            path: base.join("config.json"),
+            base_dir: base.clone(),
+            existed: false,
+            store: crate::store::SettingsStore::new(base.join("ai-team.db")),
+        };
+        let mut runner = Runner::start_session(&cfg, ws.clone(), "保存", None, "").unwrap();
+        runner.state.formal_test_rounds = vec![1, 2];
+        runner.state.dev_expected_report = Some("report/REPORT-3.md".to_string());
+        runner.state.test_expected_report = Some("report/TEST-2.md".to_string());
+        runner.save().unwrap();
+        let disk = TaskState::load(&ws.state_path()).unwrap();
+        assert_eq!(disk.formal_test_rounds, vec![1, 2]);
+        assert_eq!(
+            disk.dev_expected_report.as_deref(),
+            Some("report/REPORT-3.md")
+        );
+        assert_eq!(
+            disk.test_expected_report.as_deref(),
+            Some("report/TEST-2.md")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 开发/测试提示词只带各自的角色令牌，不能泄露 PM 的 control.token。
+    #[test]
+    fn role_briefs_do_not_leak_pm_control_token() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-team-brief-token-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = TaskWorkspace::create_in(&base, 1, Some("ws-1"), Some("令牌")).unwrap();
+        let cfg = LoadedConfig {
+            config: crate::config::Config::default(),
+            path: base.join("config.json"),
+            base_dir: base.clone(),
+            existed: false,
+            store: crate::store::SettingsStore::new(base.join("ai-team.db")),
+        };
+        let mut runner = Runner::start_session(&cfg, ws.clone(), "令牌", None, "").unwrap();
+        let dev_brief = runner.dev_brief().unwrap();
+        let test_brief = runner.test_brief().unwrap();
+        let pm_token = runner.state.control_token.clone();
+        let dev_token = runner.state.dev_control_token.clone();
+        let test_token = runner.state.test_control_token.clone();
+        assert!(!pm_token.is_empty());
+        assert!(
+            !dev_brief.contains(&pm_token),
+            "开发提示词泄露了 PM 控制令牌"
+        );
+        assert!(
+            !test_brief.contains(&pm_token),
+            "测试提示词泄露了 PM 控制令牌"
+        );
+        assert!(dev_brief.contains(&dev_token));
+        assert!(test_brief.contains(&test_token));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 全量回放标记在聊天收尾时必须落盘清掉，否则每轮都回放全部历史。
@@ -3491,6 +3735,23 @@ mod tests {
             "不能留「不知道就不填」的免责口子"
         );
         assert!(!rule.contains("{{"));
+    }
+
+    /// 控制说明里的 curl 示例必须单行：折行会把 \n 拆成真实换行，模型照抄会坏。
+    #[test]
+    fn control_rule_curl_examples_keep_escaped_newline() {
+        let rule = control_rule(
+            "http://127.0.0.1:8787/api/tasks/t-1/control",
+            "tok",
+            "D",
+            "T",
+        );
+        assert!(rule.contains("-w '\\n%{http_code}'"));
+        assert!(
+            !rule.contains("-w '\n%{http_code}'"),
+            "示例里出现了真实换行"
+        );
+        assert!(rule.contains("accept_test_risk"));
     }
 
     /// PM 的控制接口说明里要有「起服务」这一档，否则用户说「跑起来」时它会卡住。

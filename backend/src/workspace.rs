@@ -850,6 +850,7 @@ impl TaskWorkspace {
         self.root.join("control.token")
     }
 
+    #[allow(dead_code)]
     pub fn control_token(&self) -> String {
         std::fs::read_to_string(self.control_token_path())
             .map(|text| text.trim().to_string())
@@ -858,14 +859,53 @@ impl TaskWorkspace {
 
     /// 读取或生成会话控制令牌（每个会话一份，PM 从这里拿）。
     pub fn ensure_control_token(&self) -> Result<String> {
-        let existing = self.control_token();
-        if existing.len() >= 16 {
-            return Ok(existing);
+        self.ensure_named_token(self.control_token_path(), "pm")
+    }
+
+    /// 开发角色专用的信号令牌文件（只能调 `/signal`，拿不到 PM 的控制接口）。
+    pub fn dev_control_token_path(&self) -> PathBuf {
+        self.root.join("control-dev.token")
+    }
+
+    /// 测试角色专用的信号令牌文件。
+    pub fn test_control_token_path(&self) -> PathBuf {
+        self.root.join("control-test.token")
+    }
+
+    #[allow(dead_code)]
+    pub fn dev_control_token(&self) -> String {
+        std::fs::read_to_string(self.dev_control_token_path())
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn test_control_token(&self) -> String {
+        std::fs::read_to_string(self.test_control_token_path())
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn ensure_dev_control_token(&self) -> Result<String> {
+        self.ensure_named_token(self.dev_control_token_path(), "dev")
+    }
+
+    pub fn ensure_test_control_token(&self) -> Result<String> {
+        self.ensure_named_token(self.test_control_token_path(), "test")
+    }
+
+    fn ensure_named_token(&self, path: PathBuf, label: &str) -> Result<String> {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let existing = existing.trim().to_string();
+            if existing.len() >= 16 {
+                return Ok(existing);
+            }
         }
         use std::hash::{Hash, Hasher};
         let seed = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             self.task_id,
+            label,
             std::process::id(),
             Local::now().timestamp_nanos_opt().unwrap_or_default()
         );
@@ -875,8 +915,7 @@ impl TaskWorkspace {
         seed.chars().rev().collect::<String>().hash(&mut hasher);
         let second = hasher.finish();
         let token = format!("{first:016x}{second:016x}");
-        std::fs::write(self.control_token_path(), &token)
-            .with_context(|| format!("写入 {} 失败", self.control_token_path().display()))?;
+        std::fs::write(&path, &token).with_context(|| format!("写入 {} 失败", path.display()))?;
         Ok(token)
     }
 
@@ -3349,6 +3388,26 @@ mod tests {
             "归属应由扫描到的目录决定，而不是 state.json 里的旧 ID"
         );
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn role_signal_tokens_are_distinct_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("ai-team-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("令牌")).unwrap();
+        let pm = ws.ensure_control_token().unwrap();
+        let dev = ws.ensure_dev_control_token().unwrap();
+        let test = ws.ensure_test_control_token().unwrap();
+        assert_ne!(pm, dev);
+        assert_ne!(pm, test);
+        assert_ne!(dev, test);
+        assert!(ws.root.join("control.token").is_file());
+        assert!(ws.root.join("control-dev.token").is_file());
+        assert!(ws.root.join("control-test.token").is_file());
+        assert_eq!(ws.ensure_dev_control_token().unwrap(), dev);
+        assert_eq!(ws.ensure_test_control_token().unwrap(), test);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

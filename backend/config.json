@@ -11,6 +11,5 @@
     "extraArgs": []
   },
   "maxRejectCount": 3,
-  "maxCapReflections": 2,
   "artifactRetry": 2
 }

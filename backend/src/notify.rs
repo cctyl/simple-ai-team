@@ -1,4 +1,4 @@
-//! 任务终态通知：交付 / 被停止 / 出错 / 反复打回需要人接管。
+//! 任务通知：交付 / 被停止 / 出错 / 打回上限触发反思 / 需要人接管。
 //!
 //! 事件写在一份全局 JSONL 里（`<配置目录>/data/notifications.jsonl`），和具体
 //! 会话目录无关，手机端换工作区也能收到。手机端按 `seq` 增量拉取：在线时轮询到
@@ -27,7 +27,7 @@ pub struct NotifyEvent {
     pub at: String,
     pub task_id: String,
     pub title: String,
-    /// `done` / `stopped` / `error` / `takeover`
+    /// `done` / `stopped` / `error` / `reflection` / `takeover`
     pub kind: String,
     pub text: String,
     pub status_label: String,

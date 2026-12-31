@@ -6,8 +6,10 @@ use crate::chat::{self, ChatMessage};
 use crate::config::{AgentSettings, CliKind, LoadedConfig, Role, normalize};
 use crate::opener;
 use crate::orchestrator::Runner;
+use crate::prompts;
 use crate::state::{
-    Artifacts, GoalState, PlanState, PlanStep, StageStatus, StepStatus, TaskState, Transition,
+    Artifacts, GoalState, PlanState, PlanStep, RoleSignal, StageStatus, StepStatus, TaskState,
+    Transition,
 };
 use crate::store::{SettingsStore, WorkspaceRecord, workspace_seq};
 use crate::timeline::{EventBus, Reporter, TimelineEvent};
@@ -82,6 +84,8 @@ pub struct AppState {
     instance: u64,
     /// 各工作区最近一次技能副本同步结果（workspace_id → 状态），右侧面板展示。
     skill_sync: Mutex<HashMap<String, crate::skills::SkillSyncStatus>>,
+    /// 各任务 PM 成功调用控制接口的序号：信号通知回合据此判断「PM 是否真的行动了」。
+    action_seqs: Mutex<HashMap<String, u64>>,
 }
 
 /// 追问（目标 / 执行清单）在途标记的自动清理：成功、放弃、出错任何一条退出路径都要放开，
@@ -166,6 +170,8 @@ enum IntentKind {
     Test,
     /// `/control/test`：PM 直接把测试派给独立测试角色（不经过开发与检查）；聊天中受理，等本轮结束执行。
     TestDirect,
+    /// `/control/deliver`：PM 主动确认交付。
+    Deliver,
 }
 
 /// PM 通过 `/control/dev`、`/control/plan` 登记的意图。
@@ -483,6 +489,22 @@ impl AppState {
     }
 
     /// 是否有 agent 正在为这个会话执行。
+    /// 记录一次 PM 成功的控制接口调用（信号通知回合据此判断是否已行动）。
+    fn bump_action(&self, id: &str) {
+        if let Ok(mut map) = self.action_seqs.lock() {
+            let slot = map.entry(id.to_string()).or_insert(0);
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    fn action_seq(&self, id: &str) -> u64 {
+        self.action_seqs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).copied())
+            .unwrap_or(0)
+    }
+
     fn is_executing(&self, id: &str) -> bool {
         let job = self
             .jobs
@@ -2376,31 +2398,8 @@ async fn send_chat(
         // 这里只接 plan / prototype 这类 PM 侧长任务：它们要等 PM 把话说完、
         // 且是 PM 进程，必须等聊天收尾释放 PM 串行锁后才能启动。
         if !readonly && reply_result.is_ok() {
-            if let Some(intent) = app_bg.take_intent(&task_id) {
-                // Dev 意图若意外残留（例如换单降级排队），补一次立即启动。
-                if intent.kind == IntentKind::Dev {
-                    app_bg.set_intent(
-                        &task_id,
-                        intent.kind,
-                        &intent.feature,
-                        intent.fresh,
-                        &intent.goal,
-                        &intent.reason,
-                        intent.new_session,
-                        intent.step,
-                    );
-                    spawn_dev_now(&app_bg, &task_id);
-                    return;
-                }
-                if intent.kind == IntentKind::Test {
-                    spawn_retest(&app_bg, &task_id);
-                    return;
-                }
-                if intent.kind == IntentKind::TestDirect {
-                    spawn_direct_test(&app_bg, &task_id);
-                    return;
-                }
-                spawn_pm_intent(&app_bg, &task_id, intent);
+            if dispatch_pending_intent(&app_bg, &task_id) {
+                // 意图已交给对应后台任务，不再走下面的清单自动追问。
             }
             // 聊天里刚提交了执行清单、又没有派活：立刻按清单推进第一步。
             // 目标模式下不在这里补追问——它仍走「长任务正常结束」那一个触发点，
@@ -2862,12 +2861,29 @@ async fn role_session_prompt(
             }
         };
         runner.set_sessions(SessionManager::global());
-        if let Err(err) = runner.send_role_prompt(kind, &message).await {
-            let _ = append_system_event_checked(
-                &app_bg,
-                &task_id,
-                &format!("{} 会话调用失败：{err:#}", kind.label()),
-            );
+        let result = runner.send_role_prompt(kind, &message).await;
+        let mut normal = false;
+        match result {
+            Ok(run) => {
+                normal = !run.cancelled && run.error.is_none();
+                if let Some(err) = &run.error {
+                    let _ = append_system_event_checked(
+                        &app_bg,
+                        &task_id,
+                        &format!("{} 会话调用失败：{err}", kind.label()),
+                    );
+                }
+            }
+            Err(err) => {
+                let _ = append_system_event_checked(
+                    &app_bg,
+                    &task_id,
+                    &format!("{} 会话调用失败：{err:#}", kind.label()),
+                );
+            }
+        }
+        if matches!(kind, AgentKind::Dev | AgentKind::Test) {
+            role_turn_finished(&app_bg, &task_id, kind, normal);
         }
     });
     Ok((
@@ -3235,6 +3251,10 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
             spawn_direct_test(app, id);
             return;
         }
+        Some(intent) if intent.kind == IntentKind::Deliver => {
+            spawn_deliver(app, id);
+            return;
+        }
         Some(intent) => {
             spawn_pm_intent(app, id, intent);
             return;
@@ -3332,6 +3352,33 @@ fn give_up_plan_chase(app: &Arc<AppState>, id: &str) {
     }
 }
 
+/// 取出并执行当前挂起的 PM 意图（聊天/信号通知/追问收尾统一走这里）。
+fn dispatch_pending_intent(app: &Arc<AppState>, id: &str) -> bool {
+    let Some(intent) = app.take_intent(id) else {
+        return false;
+    };
+    match intent.kind {
+        IntentKind::Dev => {
+            app.set_intent(
+                id,
+                intent.kind,
+                &intent.feature,
+                intent.fresh,
+                &intent.goal,
+                &intent.reason,
+                intent.new_session,
+                intent.step,
+            );
+            spawn_dev_now(app, id);
+        }
+        IntentKind::Test => spawn_retest(app, id),
+        IntentKind::TestDirect => spawn_direct_test(app, id),
+        IntentKind::Deliver => spawn_deliver(app, id),
+        IntentKind::Plan | IntentKind::Prototype => spawn_pm_intent(app, id, intent),
+    }
+    true
+}
+
 /// 一次长任务正常收尾后的推进：有错误就结束目标（清单只暂停），否则追问 PM。
 ///
 /// 只有**正常结束**才追问：停止、失败、打回超限都会在 `last_error` 里留下原因，
@@ -3418,6 +3465,10 @@ fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
         spawn_direct_test(app, id);
         return;
     }
+    if intent.kind == IntentKind::Deliver {
+        spawn_deliver(app, id);
+        return;
+    }
     let Some(guard) = app.locks.try_acquire(id) else {
         return;
     };
@@ -3445,7 +3496,9 @@ fn spawn_pm_intent(app: &Arc<AppState>, id: &str, intent: Intent) {
         let result = match intent.kind {
             IntentKind::Plan => runner.run_plan(intent.fresh, &intent.goal).await,
             IntentKind::Prototype => runner.run_prototype(&intent.goal, &intent.feature).await,
-            IntentKind::Dev | IntentKind::Test | IntentKind::TestDirect => Ok(()), // 已在入口分流，不会到这里
+            IntentKind::Dev | IntentKind::Test | IntentKind::TestDirect | IntentKind::Deliver => {
+                Ok(())
+            } // 已在入口分流，不会到这里
         };
         if let Err(err) = result {
             eprintln!("[调度] 执行失败：{err:#}");
@@ -4344,6 +4397,1182 @@ fn check_control_token(
     }
 }
 
+/// `/control/exec*` 的鉴权：PM 令牌与开发/测试的角色令牌都可以（角色只需要
+/// 起停自己的长跑进程）；其余 `/control/*` 仍只认 PM 令牌。
+fn check_exec_token(ws: &TaskWorkspace, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let provided = header_token(headers);
+    let provided = provided.trim();
+    let control = ws.ensure_control_token().map_err(ApiError::internal)?;
+    let dev = ws.ensure_dev_control_token().map_err(ApiError::internal)?;
+    let test = ws.ensure_test_control_token().map_err(ApiError::internal)?;
+    if !provided.is_empty() && (provided == control || provided == dev || provided == test) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "后台进程接口鉴权失败：缺少或错误的 X-AiTeam-Token",
+        ))
+    }
+}
+
+// ---------------- 角色信号与 PM 主动决策 ----------------
+
+fn signal_role_label(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Dev => "开发",
+        AgentKind::Test => "测试",
+        AgentKind::Pm => "PM",
+    }
+}
+
+fn signal_role_agent(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Dev => "dev",
+        AgentKind::Test => "test",
+        AgentKind::Pm => "pm",
+    }
+}
+
+fn latest_role_report(ws: &TaskWorkspace, kind: AgentKind) -> (std::path::PathBuf, String) {
+    match kind {
+        AgentKind::Dev => {
+            let path = ws.latest_dev_report();
+            let text = ws.relative_display(&path.display().to_string());
+            (path, text)
+        }
+        AgentKind::Test => {
+            let round = ws.next_test_round().saturating_sub(1).max(1);
+            let path = ws.test_path(round);
+            let text = ws.test_relative(round);
+            (path, text)
+        }
+        AgentKind::Pm => {
+            let round = ws.next_review_round().saturating_sub(1).max(1);
+            let path = ws.review_path(round);
+            let text = ws.review_relative(round);
+            (path, text)
+        }
+    }
+}
+
+fn role_report_valid(ws: &TaskWorkspace, state: &TaskState, kind: AgentKind) -> (bool, String) {
+    let expected = match kind {
+        AgentKind::Dev => state.dev_expected_report.clone(),
+        AgentKind::Test => state.test_expected_report.clone(),
+        AgentKind::Pm => None,
+    };
+    let (path, text) = match expected {
+        Some(rel) if !rel.trim().is_empty() => {
+            let path = ws.root.join(rel.trim());
+            let text = ws.relative_display(&path.display().to_string());
+            (path, text)
+        }
+        _ => latest_role_report(ws, kind),
+    };
+    let ok = match kind {
+        AgentKind::Dev => workspace::file_is_non_empty(&path, 50),
+        AgentKind::Test => {
+            workspace::file_is_non_empty(&path, 20)
+                && crate::protocol::verdict_from_file(&path).is_some()
+        }
+        AgentKind::Pm => workspace::file_is_non_empty(&path, 50),
+    };
+    (ok, text)
+}
+
+/// 读取角色 transcript 尾部，抽最后 N 条动作摘要（不是角色自述，来自会话记录）。
+fn transcript_tail_actions(ws: &TaskWorkspace, kind: AgentKind, max: usize) -> String {
+    let path = ws
+        .root
+        .join("sessions")
+        .join(format!("{}.jsonl", kind.id()));
+    let Ok(raw) = std::fs::read(&path) else {
+        return "（没有可用的会话动作记录）".to_string();
+    };
+    let start = raw.len().saturating_sub(128 * 1024);
+    let tail = String::from_utf8_lossy(&raw[start..]);
+    let mut lines: Vec<String> = Vec::new();
+    for line in tail.lines().rev() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let ty = value
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !matches!(
+            ty,
+            "tool_call" | "tool_call_update" | "thought" | "agent" | "plan" | "tool"
+        ) {
+            continue;
+        }
+        let title = value
+            .get("title")
+            .or_else(|| value.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("text").and_then(|v| v.as_str()))
+            .unwrap_or(ty);
+        let title: String = title.chars().take(100).collect();
+        lines.push(format!("- {ty}：{title}"));
+        if lines.len() >= max {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return "（最近没有工具/思考动作记录）".to_string();
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn append_role_signal_event(app: &Arc<AppState>, ws: &TaskWorkspace, text: &str) {
+    if let Ok(reporter) = Reporter::with_bus(&ws.logs_dir(), &ws.task_id, app.bus.clone()) {
+        reporter.info(text);
+    }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
+    app.publish_sync_event(&ws.task_id);
+}
+
+fn stop_role_stalled(app: &Arc<AppState>, id: &str, text: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    let stage = state.status.label().to_string();
+    let _ = TaskState::patch_try(&ws.state_path(), |state| {
+        state.signal_action_chase = 0;
+        state.dev_expected_report = None;
+        state.test_expected_report = None;
+        state.stop_to_chat(text);
+        Ok(())
+    });
+    append_system_event(app, id, text);
+    if let Err(err) = crate::notify::emit(
+        &app.cfg().base_dir,
+        id,
+        &state.title,
+        "takeover",
+        text,
+        &stage,
+    ) {
+        eprintln!("[通知] 写入失败：{err:#}");
+    }
+}
+
+/// 一轮开发/测试正常结束后统一入口：处理信号；没有信号则走防遗忘提醒。
+/// `watchdog` 为 false 时只处理已到达的信号，不对「没有信号」发提醒（中途调整轮）。
+fn role_turn_finished(app: &Arc<AppState>, id: &str, kind: AgentKind, normal: bool) {
+    role_turn_finished_ex(app, id, kind, normal, true);
+}
+
+fn role_turn_finished_ex(
+    app: &Arc<AppState>,
+    id: &str,
+    kind: AgentKind,
+    normal: bool,
+    watchdog: bool,
+) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let dev = kind == AgentKind::Dev;
+    if !normal {
+        let _ = TaskState::patch_try(&ws.state_path(), |state| {
+            let _ = state.take_role_signal(dev);
+            state.reset_watchdog(dev);
+            if dev {
+                state.dev_expected_report = None;
+            } else {
+                state.test_expected_report = None;
+            }
+            Ok(())
+        });
+        app.publish_sync_event(id);
+        return;
+    }
+    let mut taken: Option<RoleSignal> = None;
+    let mut already_consumed = false;
+    let patched = TaskState::patch_try(&ws.state_path(), |state| {
+        taken = state.take_role_signal(dev);
+        if taken.is_some() {
+            state.reset_watchdog(dev);
+            state.mark_role_signal_consumed(dev);
+        } else {
+            already_consumed = state.role_signal_consumed(dev);
+        }
+        if let Some(sig) = &taken {
+            let marker = format!(
+                "{}:{}:{}:{}",
+                ws.next_dev_report_round(),
+                ws.next_review_round(),
+                ws.next_test_round(),
+                ws.assign_round()
+            );
+            if state.last_signal_marker.as_deref() == Some(marker.as_str()) {
+                state.signal_burst = state.signal_burst.saturating_add(1);
+            } else {
+                state.signal_burst = 0;
+            }
+            state.last_signal_marker = Some(marker);
+            let _ = sig;
+        }
+        Ok(())
+    });
+    let Ok(state) = patched else {
+        return;
+    };
+    app.publish_sync_event(id);
+    let Some(sig) = taken else {
+        if !watchdog || already_consumed || state.signal_burst >= 5 {
+            return;
+        }
+        let level = if dev {
+            state.dev_watchdog_level
+        } else {
+            state.test_watchdog_level
+        };
+        if level == 0 {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                if dev {
+                    state.dev_watchdog_level = 1;
+                } else {
+                    state.test_watchdog_level = 1;
+                }
+                Ok(())
+            });
+            let (_, report_file) = latest_role_report(&ws, kind);
+            let prompt = prompts::render_meta(
+                "round_end_remind",
+                prompts::ROUND_END_REMIND,
+                &[
+                    ("ROLE_LABEL", signal_role_label(kind)),
+                    ("REPORT_FILE", &report_file),
+                ],
+            );
+            spawn_role_reminder(app, id, kind, prompt);
+        } else if level == 1 {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                if dev {
+                    state.dev_watchdog_level = 2;
+                } else {
+                    state.test_watchdog_level = 2;
+                }
+                Ok(())
+            });
+            spawn_pm_level2_notice(app, id, kind);
+        } else {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                if dev {
+                    state.dev_watchdog_level = 3;
+                } else {
+                    state.test_watchdog_level = 3;
+                }
+                Ok(())
+            });
+            let label = signal_role_label(kind);
+            let text =
+                format!("{label}连续两轮正常结束后没有发信号也没有产出新文件，已停下等你处理");
+            stop_role_stalled(app, id, &text);
+        }
+        return;
+    };
+
+    if state.signal_burst >= 5 {
+        let text = format!(
+            "{} 连续 5 次发送信号但没有新的产出文件，已停下等你处理",
+            signal_role_label(kind)
+        );
+        stop_role_stalled(app, id, &text);
+        return;
+    }
+
+    if sig.signal == "blocked" {
+        let _ = TaskState::patch_try(&ws.state_path(), |state| {
+            if dev {
+                state.dev_expected_report = None;
+            } else {
+                state.test_expected_report = None;
+            }
+            Ok(())
+        });
+        let kind_text = sig.kind.unwrap_or_else(|| "未说明".to_string());
+        spawn_pm_blocked_notice(app, id, kind, &kind_text);
+        return;
+    }
+
+    // done：校验本轮报告文件；不齐则回角色提醒，不通知 PM。
+    let (ok, report_file) = role_report_valid(&ws, &state, kind);
+    if !ok {
+        let level = if dev {
+            state.dev_watchdog_level
+        } else {
+            state.test_watchdog_level
+        };
+        if level == 0 {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                if dev {
+                    state.dev_watchdog_level = 1;
+                } else {
+                    state.test_watchdog_level = 1;
+                }
+                Ok(())
+            });
+            let prompt = prompts::render_meta(
+                "role_report_missing",
+                prompts::ROLE_REPORT_MISSING,
+                &[
+                    ("ROLE_LABEL", signal_role_label(kind)),
+                    ("REPORT_FILE", &report_file),
+                ],
+            );
+            spawn_role_reminder(app, id, kind, prompt);
+        } else {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                if dev {
+                    state.dev_watchdog_level = 2;
+                } else {
+                    state.test_watchdog_level = 2;
+                }
+                Ok(())
+            });
+            spawn_pm_level2_notice(app, id, kind);
+        }
+        return;
+    }
+
+    let _ = TaskState::patch_try(&ws.state_path(), |state| {
+        if dev {
+            state.dev_expected_report = None;
+        } else {
+            state.test_expected_report = None;
+        }
+        Ok(())
+    });
+    if kind == AgentKind::Dev {
+        spawn_dev_review_job(app, id);
+    } else {
+        let test_round = ws.next_test_round().saturating_sub(1);
+        let formal = state.formal_test_rounds.contains(&test_round);
+        if formal {
+            if let Some(verdict) = crate::protocol::verdict_from_file(&ws.test_path(test_round)) {
+                spawn_pm_test_notice(app, id, test_round, verdict);
+            } else {
+                spawn_test_result_review(app, id);
+            }
+        } else {
+            spawn_test_result_review(app, id);
+        }
+    }
+}
+
+fn spawn_role_reminder(
+    app: &Arc<AppState>,
+    id: &str,
+    kind: AgentKind,
+    rendered: prompts::RenderedPrompt,
+) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            append_system_event(&app_bg, &task_id, "提醒角色没能送达：任务锁被占用");
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, signal_role_agent(kind));
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                runner
+                    .send_framework_role_prompt(kind, "role-remind", rendered)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        match result {
+            Ok(run) => {
+                let normal = !run.cancelled && run.error.is_none();
+                role_turn_finished(&app_bg, &task_id, kind, normal);
+            }
+            Err(err) => {
+                append_system_event(&app_bg, &task_id, &format!("角色提醒失败：{err:#}"));
+            }
+        }
+    });
+}
+
+fn spawn_dev_review_job(app: &Arc<AppState>, id: &str) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            append_system_event(&app_bg, &task_id, "PM 检查没能开始：任务锁被占用");
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "pm");
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                runner.review_only().await
+            }
+            Err(err) => Err(err),
+        };
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        match result {
+            Ok(Some((round, verdict))) => {
+                spawn_pm_review_notice(&app_bg, &task_id, round, verdict);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                append_system_event(&app_bg, &task_id, &format!("PM 检查失败：{err:#}"));
+            }
+        }
+    });
+}
+
+fn spawn_pm_review_notice(
+    app: &Arc<AppState>,
+    id: &str,
+    round: u32,
+    verdict: crate::protocol::CheckVerdict,
+) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    let review_file = ws.review_display(round);
+    let report_file = ws.latest_dev_report().display().to_string();
+    let prompt = match verdict {
+        crate::protocol::CheckVerdict::Fail => prompts::render_meta(
+            "pm_review_fail",
+            prompts::PM_REVIEW_FAIL,
+            &[
+                ("TASK_DIR", &ws.display_root()),
+                ("WORK_DIR", &ws.code_display()),
+                ("DOCS_DIR", &ws.docs_display()),
+                ("ASSIGN_FILE", &ws.assign_display()),
+                ("REVIEW_FILE", &review_file),
+                ("REPORT_FILE", &report_file),
+                ("REJECT_COUNT", &state.reject_count.to_string()),
+                ("MAX_REJECT", &state.max_reject_count.to_string()),
+            ],
+        ),
+        crate::protocol::CheckVerdict::Pass => {
+            let requires_test = ws.tests_path().is_file() && ws.validate_tests().ok;
+            let plan = state.plan.as_ref().filter(|plan| plan.is_active());
+            let current = plan.and_then(|plan| plan.current());
+            if requires_test && state.dev_step.is_some() {
+                prompts::render_meta(
+                    "pm_review_pass_test",
+                    prompts::PM_REVIEW_PASS_TEST,
+                    &[
+                        ("TESTS_FILE", &ws.tests_display()),
+                        ("REVIEW_FILE", &review_file),
+                        ("WORK_DIR", &ws.code_display()),
+                        ("DOCS_DIR", &ws.docs_display()),
+                    ],
+                )
+            } else if let (Some(plan), Some(step)) = (plan, current) {
+                prompts::render_meta(
+                    "pm_review_pass_next_step",
+                    prompts::PM_REVIEW_PASS_NEXT_STEP,
+                    &[
+                        ("DOCS_DIR", &ws.docs_display()),
+                        ("WORK_DIR", &ws.code_display()),
+                        ("REVIEW_FILE", &review_file),
+                        ("STEP_ID", &step.id.to_string()),
+                        ("STEP_TITLE", &step.title),
+                        ("STEP_TOTAL", &plan.steps.len().to_string()),
+                    ],
+                )
+            } else if requires_test {
+                prompts::render_meta(
+                    "pm_review_pass_test",
+                    prompts::PM_REVIEW_PASS_TEST,
+                    &[
+                        ("TESTS_FILE", &ws.tests_display()),
+                        ("REVIEW_FILE", &review_file),
+                        ("WORK_DIR", &ws.code_display()),
+                        ("DOCS_DIR", &ws.docs_display()),
+                    ],
+                )
+            } else {
+                prompts::render_meta(
+                    "pm_review_pass_deliver",
+                    prompts::PM_REVIEW_PASS_DELIVER,
+                    &[
+                        ("REVIEW_FILE", &review_file),
+                        ("WORK_DIR", &ws.code_display()),
+                        ("DOCS_DIR", &ws.docs_display()),
+                    ],
+                )
+            }
+        }
+    };
+    spawn_pm_notice_loop(app, id, prompt);
+}
+
+fn spawn_pm_test_notice(
+    app: &Arc<AppState>,
+    id: &str,
+    test_round: u32,
+    verdict: crate::protocol::CheckVerdict,
+) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let review_round = ws.next_review_round().saturating_sub(1);
+    let review_file = ws.review_display(review_round.max(1));
+    let test_file = ws.test_path(test_round).display().to_string();
+    let prompt = match verdict {
+        crate::protocol::CheckVerdict::Pass => prompts::render_meta(
+            "pm_test_pass",
+            prompts::PM_TEST_PASS,
+            &[
+                ("TEST_NO", &test_round.to_string()),
+                ("TEST_FILE", &test_file),
+                ("REVIEW_FILE", &review_file),
+                ("WORK_DIR", &ws.code_display()),
+                ("DOCS_DIR", &ws.docs_display()),
+            ],
+        ),
+        crate::protocol::CheckVerdict::Fail => prompts::render_meta(
+            "pm_test_fail",
+            prompts::PM_TEST_FAIL,
+            &[
+                ("TEST_NO", &test_round.to_string()),
+                ("TEST_FILE", &test_file),
+                ("REVIEW_FILE", &review_file),
+                ("TESTS_FILE", &ws.tests_display()),
+                ("WORK_DIR", &ws.code_display()),
+                ("DOCS_DIR", &ws.docs_display()),
+            ],
+        ),
+    };
+    spawn_pm_notice_loop(app, id, prompt);
+}
+
+fn spawn_pm_blocked_notice(app: &Arc<AppState>, id: &str, kind: AgentKind, blocked_kind: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let actions = transcript_tail_actions(&ws, kind, 20);
+    let prompt = prompts::render_meta(
+        "pm_signal_blocked",
+        prompts::PM_SIGNAL_BLOCKED,
+        &[
+            ("ROLE_LABEL", signal_role_label(kind)),
+            ("KIND", blocked_kind),
+            ("TASK_DIR", &ws.display_root()),
+            ("WORK_DIR", &ws.code_display()),
+            ("ACTIONS", &actions),
+        ],
+    );
+    spawn_pm_notice_loop(app, id, prompt);
+}
+
+fn spawn_pm_level2_notice(app: &Arc<AppState>, id: &str, kind: AgentKind) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    let Ok(state) = load_state(&ws) else {
+        return;
+    };
+    let actions = transcript_tail_actions(&ws, kind, 20);
+    let (ok, report_file) = role_report_valid(&ws, &state, kind);
+    let report_state = if ok {
+        format!("{report_file} 已存在但该角色没有发信号")
+    } else {
+        format!("{report_file} 不存在")
+    };
+    let prompt = prompts::render_meta(
+        "pm_signal_level2",
+        prompts::PM_SIGNAL_LEVEL2,
+        &[
+            ("ROLE_LABEL", signal_role_label(kind)),
+            ("TASK_DIR", &ws.display_root()),
+            ("WORK_DIR", &ws.code_display()),
+            ("REPORT_STATE", &report_state),
+            ("ACTIONS", &actions),
+        ],
+    );
+    spawn_pm_notice_loop(app, id, prompt);
+}
+
+/// 给 PM 发一条固定通知并跑一轮；如果 PM 只回复文字没调接口，最多再催 2 次，
+/// 仍无动作就停下并通知用户接管。
+fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::RenderedPrompt) {
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..120 {
+            if let Some(locked) = app_bg.chat_locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(_chat_guard) = guard else {
+            append_system_event(&app_bg, &task_id, "PM 信号通知没能送达：聊天锁被占用");
+            return;
+        };
+        let mut current = initial;
+        for _attempt in 0..3 {
+            let Ok(ws) = open_ws(&app_bg, &task_id) else {
+                return;
+            };
+            let Ok(state) = load_state(&ws) else {
+                return;
+            };
+            if state.hidden {
+                return;
+            }
+            let before = app_bg.action_seq(&task_id);
+            let state_path = ws.state_path();
+            let task_dir = ws.display_root();
+            let cfg = app_bg.cfg();
+            let bus = app_bg.bus.clone();
+            let control_url = app_bg.control_url.clone();
+            let pm_gate = app_bg.pm_gate(&task_id);
+            let chat_rx = app_bg.register_chat(&task_id);
+            let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+                Ok(mut runner) => {
+                    runner.set_cancel(chat_rx);
+                    runner.set_pm_gate(pm_gate);
+                    runner.set_chat_mode(true);
+                    runner.signal_notice_pm(current).await
+                }
+                Err(err) => Err(err),
+            };
+            app_bg.clear_chat(&task_id);
+            match &result {
+                Ok(()) => app_bg.publish_chat_event(&task_id, "PM 回复完成".to_string()),
+                Err(err) => {
+                    app_bg.publish_chat_event(&task_id, format!("PM 信号回复失败：{err:#}"))
+                }
+            }
+            if let Err(err) = &result {
+                append_system_event(
+                    &app_bg,
+                    &task_id,
+                    &format!("PM 信号通知回合调用失败：{err:#}"),
+                );
+                return;
+            }
+            let after_state = open_ws(&app_bg, &task_id)
+                .and_then(|ws| load_state(&ws))
+                .ok();
+            let stopped = after_state
+                .as_ref()
+                .and_then(|state| state.last_error.as_deref())
+                .is_some_and(|err| err.contains("停止"));
+            if stopped {
+                return;
+            }
+            let had_intent = dispatch_pending_intent(&app_bg, &task_id);
+            let acted =
+                app_bg.action_seq(&task_id) > before || had_intent || app_bg.is_executing(&task_id);
+            if acted {
+                if let Ok(ws) = open_ws(&app_bg, &task_id) {
+                    let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                        state.signal_action_chase = 0;
+                        Ok(())
+                    });
+                }
+                return;
+            }
+            let misses = TaskState::patch_try(&state_path, |state| {
+                state.signal_action_chase = state.signal_action_chase.saturating_add(1);
+                Ok(())
+            })
+            .map(|state| state.signal_action_chase)
+            .unwrap_or(3);
+            if misses <= 2 {
+                append_system_event(
+                    &app_bg,
+                    &task_id,
+                    &format!("PM 收到信号通知后没有调用接口，框架再提醒一次（第 {misses}/2 次）"),
+                );
+                current = prompts::render_meta(
+                    "pm_signal_action_remind",
+                    prompts::PM_SIGNAL_ACTION_REMIND,
+                    &[("TASK_DIR", &task_dir)],
+                );
+                continue;
+            }
+            let text = "PM 收到信号通知后连续 2 次没有调用控制接口，已停下等你处理".to_string();
+            stop_role_stalled(&app_bg, &task_id, &text);
+            return;
+        }
+    });
+}
+
+/// 写一条信号事件并记录待处理信号；body 解析失败返回中文 400。
+async fn role_signal(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<SignalRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let req = body
+        .map_err(|_| {
+            ApiError::bad_request(
+                "signal 接口只接受固定格式：{\"signal\":\"done\"} 或 {\"signal\":\"blocked\",\"kind\":\"任务书矛盾|环境问题|外部依赖\"}，不要带其他字段",
+            )
+        })?
+        .0;
+    let ws = open_ws(&app, &id)?;
+    let dev_token = ws.ensure_dev_control_token().map_err(ApiError::internal)?;
+    let test_token = ws.ensure_test_control_token().map_err(ApiError::internal)?;
+    let provided = header_token(&headers).trim().to_string();
+    let kind = if provided.is_empty() {
+        None
+    } else if provided == dev_token {
+        Some(AgentKind::Dev)
+    } else if provided == test_token {
+        Some(AgentKind::Test)
+    } else {
+        None
+    };
+    let Some(kind) = kind else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "信号接口鉴权失败：缺少或错误的开发/测试信号令牌",
+        ));
+    };
+    let signal = req.signal.trim().to_ascii_lowercase();
+    let kind_text = match signal.as_str() {
+        "done" => {
+            if req.kind.is_some() {
+                return Err(ApiError::bad_request(
+                    "done 信号不接受 kind 字段：只发 {\"signal\":\"done\"}",
+                ));
+            }
+            None
+        }
+        "blocked" => {
+            let Some(blocked) = req.kind.as_deref().map(str::trim) else {
+                return Err(ApiError::bad_request(
+                    "blocked 信号必须带 kind：任务书矛盾 / 环境问题 / 外部依赖",
+                ));
+            };
+            if !matches!(blocked, "任务书矛盾" | "环境问题" | "外部依赖") {
+                return Err(ApiError::bad_request(
+                    "kind 只能是：任务书矛盾 / 环境问题 / 外部依赖",
+                ));
+            }
+            Some(blocked.to_string())
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "signal 只能是 done 或 blocked，收到：{other}"
+            )));
+        }
+    };
+    let dev = kind == AgentKind::Dev;
+    let mut duplicate = false;
+    let state = TaskState::patch_try(&ws.state_path(), |state| {
+        let slot = if dev {
+            &mut state.dev_signal
+        } else {
+            &mut state.test_signal
+        };
+        if slot.is_some() {
+            duplicate = true;
+            return Ok(());
+        }
+        *slot = Some(RoleSignal {
+            signal: signal.clone(),
+            kind: kind_text.clone(),
+            at: crate::state::timestamp(),
+        });
+        state.reset_watchdog(dev);
+        Ok(())
+    });
+    if duplicate {
+        append_role_signal_event(
+            &app,
+            &ws,
+            &format!(
+                "忽略{}重复信号：本轮已经发过信号，等待框架处理",
+                signal_role_label(kind)
+            ),
+        );
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "ignored": true })),
+        ));
+    }
+    state.map_err(|err| ApiError::internal(format!("记录信号失败：{err:#}")))?;
+    let label = signal_role_label(kind);
+    let text = match signal.as_str() {
+        "done" => format!("{label}：已完成本轮"),
+        _ => format!("{label}：被卡住（{}）", kind_text.unwrap_or_default()),
+    };
+    append_role_signal_event(&app, &ws, &text);
+    let running = SessionManager::global()
+        .snapshot(&id, kind)
+        .map(|snapshot| snapshot.status == "running")
+        .unwrap_or(false);
+    if !running {
+        let app_bg = app.clone();
+        let task_id = id.to_string();
+        tokio::spawn(async move {
+            role_turn_finished(&app_bg, &task_id, kind, true);
+        });
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "role": signal_role_agent(kind) })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalRequest {
+    #[serde(default)]
+    signal: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// 交付前置校验：最近检查 PASS、清单没有未完成步骤、有正式测试要求时最近测试 PASS。
+/// `accept_test_risk` 为 true 时允许在最近正式测试 FAIL 的情况下显式确认风险交付。
+fn deliver_blocked_reason(
+    ws: &TaskWorkspace,
+    state: &TaskState,
+    accept_test_risk: bool,
+) -> Option<String> {
+    let review_round = ws.next_review_round().saturating_sub(1);
+    match crate::protocol::verdict_from_file(&ws.review_path(review_round)) {
+        Some(crate::protocol::CheckVerdict::Pass) => {}
+        Some(_) => return Some("最近一次检查未通过，不能交付".to_string()),
+        None => return Some("还没有可用的检查结论（CHECK: PASS），不能交付".to_string()),
+    }
+    if let Some(plan) = state.plan.as_ref().filter(|plan| plan.is_active()) {
+        let unfinished = plan
+            .steps
+            .iter()
+            .filter(|step| step.status != StepStatus::Done)
+            .count();
+        if unfinished > 1 || state.dev_step.is_none() {
+            return Some("执行清单还有未完成的步骤，不能交付".to_string());
+        }
+    }
+    if ws.tests_path().is_file() {
+        let tests = ws.validate_tests();
+        if tests.ok {
+            let test_round = ws.next_test_round().saturating_sub(1);
+            if test_round == 0 || !state.formal_test_rounds.contains(&test_round) {
+                return Some(
+                    "存在合规测试用例：需要先调用 /control/retest 完成正式测试".to_string(),
+                );
+            }
+            match crate::protocol::verdict_from_file(&ws.test_path(test_round)) {
+                Some(crate::protocol::CheckVerdict::Pass) => {}
+                Some(crate::protocol::CheckVerdict::Fail) if accept_test_risk => {}
+                Some(_) => {
+                    return Some(
+                        "最近一次正式测试未通过；如确认接受风险，请在请求体带 {\"accept_test_risk\":true} 重新调用 /control/deliver".to_string(),
+                    );
+                }
+                None => return Some("最近一次正式测试没有 CHECK 结论，不能交付".to_string()),
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliverRequest {
+    #[serde(default, alias = "acceptTestRisk")]
+    accept_test_risk: bool,
+}
+
+async fn control_deliver(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let req: DeliverRequest = if body.is_empty() {
+        DeliverRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::bad_request(format!("请求体不合法：{err}")))?
+    };
+    let state = load_state(&ws)?;
+    if state.status.is_busy() {
+        return Err(ApiError::conflict("任务正在执行，等这一轮结束再交付"));
+    }
+    if let Some(reason) = deliver_blocked_reason(&ws, &state, req.accept_test_risk) {
+        return Err(ApiError::conflict(reason));
+    }
+    if req.accept_test_risk {
+        let test_round = ws.next_test_round().saturating_sub(1);
+        if test_round > 0
+            && matches!(
+                crate::protocol::verdict_from_file(&ws.test_path(test_round)),
+                Some(crate::protocol::CheckVerdict::Fail)
+            )
+        {
+            append_system_event(
+                &app,
+                &id,
+                &format!(
+                    "PM 显式接受正式测试未通过的风险（TEST-{test_round} CHECK: FAIL），继续交付"
+                ),
+            );
+        }
+    }
+    app.bump_action(&id);
+    if app.chat_running(&id) || app.pending_intent_kind(&id).is_some() {
+        ensure_intent_slot(&app, &id, IntentKind::Deliver)?;
+        app.set_intent(&id, IntentKind::Deliver, "", false, "", "", false, None);
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "queued": true, "intent": "deliver" })),
+        ));
+    }
+    spawn_deliver(&app, &id);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "intent": "deliver" })),
+    ))
+}
+
+fn spawn_deliver(app: &Arc<AppState>, id: &str) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        let mut guard = None;
+        for _ in 0..20 {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                guard = Some(locked);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(guard) = guard else {
+            append_system_event(&app_bg, &task_id, "交付没能开始：任务锁被占用");
+            return;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, "pm");
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                runner.deliver_approved().await
+            }
+            Err(err) => Err(err),
+        };
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        if let Err(err) = result {
+            append_system_event(&app_bg, &task_id, &format!("交付失败：{err:#}"));
+        }
+        maybe_advance(&app_bg, &task_id);
+    });
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustRequest {
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    content: String,
+}
+
+/// `POST /control/adjust`：PM 中途调整已派出的角色；内容必须先落盘到
+/// `assign/ADJUST-<n>.md`，再排队注入角色会话（不打断当前 turn）。
+async fn control_adjust(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<AdjustRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let req = body
+        .map_err(|_| {
+            ApiError::bad_request(
+                "adjust 接口需要 JSON：{\"target\":\"dev\"|\"test\",\"content\":\"调整正文\"}",
+            )
+        })?
+        .0;
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let kind = match req.target.trim() {
+        "dev" => AgentKind::Dev,
+        "test" => AgentKind::Test,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "target 只能是 dev 或 test，收到：{other}"
+            )));
+        }
+    };
+    let content = req.content.trim();
+    if content.is_empty() {
+        return Err(ApiError::bad_request("content 不能为空：写清要调整什么"));
+    }
+    if content.chars().count() > 4000 {
+        return Err(ApiError::bad_request("content 太长（上限 4000 字）"));
+    }
+    let assign_dir = ws.assign_dir();
+    std::fs::create_dir_all(&assign_dir)
+        .map_err(|err| ApiError::internal(format!("创建任务书目录失败：{err:#}")))?;
+    let mut max = 0u32;
+    if let Ok(entries) = std::fs::read_dir(&assign_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name
+                .strip_prefix("ADJUST-")
+                .and_then(|r| r.strip_suffix(".md"))
+                && let Ok(number) = rest.parse::<u32>()
+            {
+                max = max.max(number);
+            }
+        }
+    }
+    let no = max + 1;
+    let path = assign_dir.join(format!("ADJUST-{no}.md"));
+    let body_text = format!(
+        "# PM 中途调整（第 {no} 号）\n\n- 时间：{}\n- 目标角色：{}\n\n## 调整内容\n\n{content}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        signal_role_label(kind)
+    );
+    std::fs::write(&path, body_text)
+        .map_err(|err| ApiError::internal(format!("写入调整文件失败：{err:#}")))?;
+    let adjust_file = ws.relative_display(&path.display().to_string());
+    app.bump_action(&id);
+    append_role_signal_event(
+        &app,
+        &ws,
+        &format!(
+            "PM 向{}发出中途调整：{}",
+            signal_role_label(kind),
+            adjust_file
+        ),
+    );
+    let prompt = prompts::render_meta(
+        "role_adjust",
+        prompts::ROLE_ADJUST,
+        &[
+            ("ADJUST_FILE", &adjust_file),
+            ("WORK_DIR", &ws.code_display()),
+            ("TASK_DIR", &ws.display_root()),
+            ("ROLE_LABEL", signal_role_label(kind)),
+        ],
+    );
+    spawn_adjust_turn(&app, &id, kind, prompt);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "file": adjust_file, "target": signal_role_agent(kind) })),
+    ))
+}
+
+fn spawn_adjust_turn(
+    app: &Arc<AppState>,
+    id: &str,
+    kind: AgentKind,
+    rendered: prompts::RenderedPrompt,
+) {
+    let cfg = app.cfg();
+    let bus = app.bus.clone();
+    let control_url = app.control_url.clone();
+    let pm_gate = app.pm_gate(id);
+    let app_bg = app.clone();
+    let task_id = id.to_string();
+    tokio::spawn(async move {
+        // 排队注入：等到当前角色轮次/框架阶段释放任务锁再送，不做 30 秒超时丢弃
+        // （模型长 turn 经常超过 30 秒，超时会让中途调整静默丢失）。
+        let guard = loop {
+            if let Some(locked) = app_bg.locks.try_acquire(&task_id) {
+                break locked;
+            }
+            let gone = open_ws(&app_bg, &task_id).is_err();
+            if gone {
+                append_system_event(&app_bg, &task_id, "中途调整取消：任务已不存在");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let Ok(ws) = open_ws(&app_bg, &task_id) else {
+            return;
+        };
+        let (job_rx, job_seq) = app_bg.register_job(&task_id, signal_role_agent(kind));
+        let result = match Runner::open(&cfg, ws, Some(bus), control_url) {
+            Ok(mut runner) => {
+                runner.set_cancel(job_rx);
+                runner.set_pm_gate(pm_gate);
+                runner
+                    .send_framework_role_prompt(kind, "role-adjust", rendered)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        drop(guard);
+        app_bg.clear_job(&task_id, job_seq);
+        match result {
+            Ok(run) => {
+                let normal = !run.cancelled && run.error.is_none();
+                role_turn_finished_ex(&app_bg, &task_id, kind, normal, false);
+            }
+            Err(err) => {
+                append_system_event(&app_bg, &task_id, &format!("中途调整送达失败：{err:#}"));
+            }
+        }
+    });
+}
+
 /// `GET /control/status`：PM 回答"进度怎么样"、判断能不能派发。
 async fn control_status(
     State(app): State<Arc<AppState>>,
@@ -4398,6 +5627,7 @@ fn intent_label(kind: IntentKind) -> &'static str {
         IntentKind::Prototype => "画原型",
         IntentKind::Test => "独立测试",
         IntentKind::TestDirect => "直接测试",
+        IntentKind::Deliver => "交付",
     }
 }
 
@@ -4411,10 +5641,18 @@ fn conflicting_pm_intent(existing: Option<IntentKind>, incoming: IntentKind) -> 
     let existing = existing?;
     let both_pm_long = matches!(
         existing,
-        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test | IntentKind::TestDirect
+        IntentKind::Plan
+            | IntentKind::Prototype
+            | IntentKind::Test
+            | IntentKind::TestDirect
+            | IntentKind::Deliver
     ) && matches!(
         incoming,
-        IntentKind::Plan | IntentKind::Prototype | IntentKind::Test | IntentKind::TestDirect
+        IntentKind::Plan
+            | IntentKind::Prototype
+            | IntentKind::Test
+            | IntentKind::TestDirect
+            | IntentKind::Deliver
     );
     (both_pm_long && existing != incoming).then_some(existing)
 }
@@ -4508,6 +5746,7 @@ fn register_intent(
 
     // 同类型 last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
     app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session, step);
+    app.bump_action(id);
 
     if kind == IntentKind::Dev {
         if dev_busy {
@@ -4535,6 +5774,52 @@ fn register_intent(
         spawn_dev_now(app, id);
     }
     Ok(())
+}
+
+/// 把最近一次尚未计入的检查/正式测试 FAIL 记进 `reject_count`。
+/// 检查 FAIL 与正式测试 FAIL 各自只计一次（按轮次号去重）。
+fn count_failed_rounds(ws: &TaskWorkspace, state: &mut TaskState) {
+    let review_round = ws.next_review_round().saturating_sub(1);
+    if review_round > state.reject_counted_review
+        && matches!(
+            crate::protocol::verdict_from_file(&ws.review_path(review_round)),
+            Some(crate::protocol::CheckVerdict::Fail)
+        )
+    {
+        state.reject_count = state.reject_count.saturating_add(1);
+        state.reject_counted_review = review_round;
+    }
+    let test_round = ws.next_test_round().saturating_sub(1);
+    if test_round > state.reject_counted_test
+        && state.formal_test_rounds.contains(&test_round)
+        && matches!(
+            crate::protocol::verdict_from_file(&ws.test_path(test_round)),
+            Some(crate::protocol::CheckVerdict::Fail)
+        )
+    {
+        state.reject_count = state.reject_count.saturating_add(1);
+        state.reject_counted_test = test_round;
+    }
+}
+
+/// 触发一次打回上限反思：停回讨论态由调用方保证，换新开发会话、发通知、起反思任务。
+fn trigger_cap_reflection(app: &Arc<AppState>, id: &str, state: &TaskState) {
+    let reason = format!(
+        "打回次数已达上限（{} 次）：已让 PM 停下来反思并重排方案（第 {} 次），随后换新开发会话再试",
+        state.max_reject_count, state.cap_reflections
+    );
+    append_system_event(app, id, &reason);
+    if let Err(err) = crate::notify::emit(
+        &app.cfg().base_dir,
+        id,
+        &state.title,
+        "reflection",
+        &reason,
+        &state.status.label(),
+    ) {
+        eprintln!("[通知] 写入失败：{err:#}");
+    }
+    spawn_cap_reflection(app, id);
 }
 
 /// 立即启动一次开发派单：取最新意图（last-wins），在后台等任务锁后
@@ -4601,6 +5886,30 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
         let Ok(ws) = open_ws(&app_bg, &task_id) else {
             return;
         };
+        // 打回计数：最近一次检查/正式测试 FAIL 尚未计入时在这里累计；到上限
+        // 就停下来让 PM 反思重排（不再自动停死），本次开发派单不执行。
+        let cap_state = TaskState::patch_try(&ws.state_path(), |state| {
+            count_failed_rounds(&ws, state);
+            if state.reject_count >= state.max_reject_count {
+                let reason = format!(
+                    "打回次数已达上限（{} 次）：已让 PM 停下来反思并重排方案（第 {} 次），随后换新开发会话再试",
+                    state.max_reject_count,
+                    state.cap_reflections + 1
+                );
+                state.begin_cap_reflection();
+                state.start_new_dev_session();
+                state.dev_expected_report = None;
+                state.stop_to_chat(reason);
+            }
+            Ok(())
+        });
+        if let Ok(state) = &cap_state
+            && state.cap_reflection_pending
+        {
+            drop(guard);
+            trigger_cap_reflection(&app_bg, &task_id, state);
+            return;
+        }
         let (job_rx, job_seq) = app_bg.register_job(&task_id, "dev");
         match Runner::open(&cfg, ws, Some(bus), control_url) {
             Ok(mut runner) => {
@@ -4635,7 +5944,14 @@ fn spawn_dev_now(app: &Arc<AppState>, id: &str) {
             spawn_cap_reflection(&app_bg, &task_id);
             return;
         }
-        maybe_advance(&app_bg, &task_id);
+        let normal = open_ws(&app_bg, &task_id)
+            .and_then(|ws| load_state(&ws))
+            .map(|state| state.last_error.is_none())
+            .unwrap_or(false);
+        role_turn_finished(&app_bg, &task_id, AgentKind::Dev, normal);
+        if !normal {
+            maybe_advance(&app_bg, &task_id);
+        }
     });
 }
 
@@ -4974,16 +6290,25 @@ async fn control_retest(
             "会话里没有 docs/TESTS.md，重跑测试没有输入",
         ));
     }
+    let tests = ws.validate_tests();
+    if !tests.ok {
+        return Err(ApiError::bad_request(format!(
+            "测试用例不合格，不能派正式测试：{}",
+            tests.describe()
+        )));
+    }
     // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
     // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
     if app.chat_running(&id) {
         ensure_intent_slot(&app, &id, IntentKind::Test)?;
         app.set_intent(&id, IntentKind::Test, "", false, "", "", false, None);
+        app.bump_action(&id);
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({ "accepted": true, "queued": true, "intent": "test" })),
         ));
     }
+    app.bump_action(&id);
     spawn_retest(&app, &id);
     Ok((
         StatusCode::ACCEPTED,
@@ -5030,11 +6355,13 @@ async fn control_test(
     if app.chat_running(&id) {
         ensure_intent_slot(&app, &id, IntentKind::TestDirect)?;
         app.set_intent(&id, IntentKind::TestDirect, "", false, "", "", false, None);
+        app.bump_action(&id);
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({ "accepted": true, "queued": true, "intent": "direct-test" })),
         ));
     }
+    app.bump_action(&id);
     spawn_direct_test(&app, &id);
     Ok((
         StatusCode::ACCEPTED,
@@ -5067,13 +6394,13 @@ fn spawn_direct_test(app: &Arc<AppState>, id: &str) {
             return;
         };
         let (job_rx, job_seq) = app_bg.register_job(&task_id, "test");
-        let mut needs_review = false;
+        let mut normal = false;
         match Runner::open(&cfg, ws, Some(bus), control_url) {
             Ok(mut runner) => {
                 runner.set_cancel(job_rx);
                 runner.set_pm_gate(pm_gate);
                 match runner.direct_test().await {
-                    Ok(needs) => needs_review = needs,
+                    Ok(needs) => normal = needs,
                     Err(err) => {
                         eprintln!("[调度] 直接测试失败：{err:#}");
                         append_system_event(&app_bg, &task_id, &format!("直接测试失败：{err:#}"));
@@ -5084,8 +6411,9 @@ fn spawn_direct_test(app: &Arc<AppState>, id: &str) {
         }
         drop(guard);
         app_bg.clear_job(&task_id, job_seq);
-        if needs_review {
-            spawn_test_result_review(&app_bg, &task_id);
+        role_turn_finished(&app_bg, &task_id, AgentKind::Test, normal);
+        if !normal {
+            maybe_advance(&app_bg, &task_id);
         }
     });
 }
@@ -5171,6 +6499,7 @@ fn spawn_test_result_review(app: &Arc<AppState>, id: &str) {
                     match intent.kind {
                         IntentKind::Test => spawn_retest(&app_bg, &task_id),
                         IntentKind::TestDirect => spawn_direct_test(&app_bg, &task_id),
+                        IntentKind::Deliver => spawn_deliver(&app_bg, &task_id),
                         _ => spawn_pm_intent(&app_bg, &task_id, intent),
                     }
                 }
@@ -5221,7 +6550,14 @@ fn spawn_retest(app: &Arc<AppState>, id: &str) {
         }
         drop(guard);
         app_bg.clear_job(&task_id, job_seq);
-        maybe_advance(&app_bg, &task_id);
+        let normal = open_ws(&app_bg, &task_id)
+            .and_then(|ws| load_state(&ws))
+            .map(|state| state.last_error.is_none())
+            .unwrap_or(false);
+        role_turn_finished(&app_bg, &task_id, AgentKind::Test, normal);
+        if !normal {
+            maybe_advance(&app_bg, &task_id);
+        }
     });
 }
 
@@ -5357,7 +6693,7 @@ async fn control_exec_start(
     Json(req): Json<ControlExecStart>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
-    check_control_token(&ws, &headers)?;
+    check_exec_token(&ws, &headers)?;
     let running = crate::procs::list(&ws).map_err(ApiError::internal)?;
     if let Some(existing) = running
         .iter()
@@ -5403,7 +6739,7 @@ async fn control_exec_list(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = open_ws(&app, &id)?;
-    check_control_token(&ws, &headers)?;
+    check_exec_token(&ws, &headers)?;
     let processes = crate::procs::list(&ws).map_err(ApiError::internal)?;
     Ok(Json(json!({ "processes": processes })))
 }
@@ -5416,7 +6752,7 @@ async fn control_exec_stop(
     Json(req): Json<ControlExecStop>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let ws = open_ws(&app, &id)?;
-    check_control_token(&ws, &headers)?;
+    check_exec_token(&ws, &headers)?;
     let stopped = crate::procs::stop(&ws, &req.name)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     if !stopped.is_empty() {
@@ -5838,6 +7174,7 @@ pub async fn serve(
         create_gate: tokio::sync::Mutex::new(()),
         created: Mutex::new(HashMap::new()),
         skill_sync: Mutex::new(HashMap::new()),
+        action_seqs: Mutex::new(HashMap::new()),
         instance: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -5965,6 +7302,9 @@ pub async fn serve(
         )
         .route("/tasks/{id}/control/retest", post(control_retest))
         .route("/tasks/{id}/control/test", post(control_test))
+        .route("/tasks/{id}/control/deliver", post(control_deliver))
+        .route("/tasks/{id}/control/adjust", post(control_adjust))
+        .route("/tasks/{id}/signal", post(role_signal))
         .route("/tasks/{id}/plan/stop", post(stop_plan))
         .route("/tasks/{id}/control/stop", post(control_stop))
         .route("/tasks/{id}/control/commit", post(control_commit))
@@ -6211,6 +7551,163 @@ mod tests {
         // 开发的停止键永远只认 dev 这一个登记名。
         assert_eq!(stop_labels("dev", Some("dev")).to_vec(), vec!["dev"]);
         assert_eq!(stop_labels("dev", Some("pm")).to_vec(), vec!["dev"]);
+    }
+
+    /// 信号接口请求体是严格固定格式：多字段、非法 signal/kind 都拒绝。
+    #[test]
+    fn signal_request_rejects_extra_and_invalid_fields() {
+        assert!(serde_json::from_str::<SignalRequest>(r#"{"signal":"done"}"#).is_ok());
+        assert!(
+            serde_json::from_str::<SignalRequest>(r#"{"signal":"blocked","kind":"环境问题"}"#)
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_str::<SignalRequest>(r#"{"signal":"done","text":"自定义"}"#).is_err(),
+            "不允许携带自由文字"
+        );
+    }
+
+    /// 交付前置：最近检查 PASS、清单最后一步、正式测试 PASS 才放行。
+    #[test]
+    fn deliver_preconditions_cover_review_plan_and_formal_tests() {
+        let dir = std::env::temp_dir().join(format!("ai-team-deliver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("交付")).unwrap();
+        std::fs::create_dir_all(ws.report_dir()).unwrap();
+        let mut state = TaskState::new(&ws.task_id, "交付", 3);
+        // 还没有检查结论：拒绝。
+        assert!(deliver_blocked_reason(&ws, &state, false).is_some());
+        std::fs::write(
+            ws.review_path(1),
+            "检查通过
+CHECK: PASS
+",
+        )
+        .unwrap();
+        // 无清单、无测试：允许。
+        assert!(deliver_blocked_reason(&ws, &state, false).is_none());
+        // 有合规测试用例但还没跑正式测试：拒绝。
+        std::fs::create_dir_all(ws.docs_dir()).unwrap();
+        let tests = "# 测试用例
+
+- TC-1：首页可打开
+  对应：AC-1
+  前置：无
+  步骤：打开首页
+  预期：显示标题
+  证据：截图
+";
+        std::fs::write(ws.tests_path(), tests).unwrap();
+        assert!(deliver_blocked_reason(&ws, &state, false).is_some());
+        std::fs::write(
+            ws.test_path(1),
+            "测试通过
+CHECK: PASS
+",
+        )
+        .unwrap();
+        state.formal_test_rounds.push(1);
+        assert!(deliver_blocked_reason(&ws, &state, false).is_none());
+        std::fs::write(
+            ws.test_path(1),
+            "测试失败
+CHECK: FAIL
+",
+        )
+        .unwrap();
+        assert!(deliver_blocked_reason(&ws, &state, false).is_some());
+        // PM 显式接受风险后可以交付。
+        assert!(deliver_blocked_reason(&ws, &state, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// done 校验必须认本轮预期报告，不能拿上一轮旧报告冒充。
+    #[test]
+    fn done_validation_uses_expected_report_not_old_one() {
+        let dir = std::env::temp_dir().join(format!("ai-team-expected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("预期报告")).unwrap();
+        std::fs::create_dir_all(ws.report_dir()).unwrap();
+        std::fs::write(
+            ws.dev_report_path(1),
+            "# 旧报告
+"
+            .repeat(20),
+        )
+        .unwrap();
+        let mut state = TaskState::new(&ws.task_id, "预期报告", 3);
+        state.dev_expected_report = Some(ws.dev_report_relative(2));
+        let (ok, file) = role_report_valid(&ws, &state, AgentKind::Dev);
+        assert!(!ok, "本轮 REPORT-2 没写时不能拿 REPORT-1 冒充");
+        assert!(file.ends_with("REPORT-2.md"));
+        state.dev_expected_report = Some(ws.dev_report_relative(1));
+        assert!(role_report_valid(&ws, &state, AgentKind::Dev).0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 检查/正式测试 FAIL 只在首次计入打回次数，同一轮不重复计数。
+    #[test]
+    fn failed_rounds_are_counted_once() {
+        let dir = std::env::temp_dir().join(format!("ai-team-reject-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("打回")).unwrap();
+        std::fs::create_dir_all(ws.report_dir()).unwrap();
+        std::fs::write(
+            ws.review_path(1),
+            "检查失败
+CHECK: FAIL
+",
+        )
+        .unwrap();
+        let mut state = TaskState::new(&ws.task_id, "打回", 3);
+        count_failed_rounds(&ws, &mut state);
+        assert_eq!(state.reject_count, 1);
+        count_failed_rounds(&ws, &mut state);
+        assert_eq!(state.reject_count, 1, "同一轮不重复计数");
+        std::fs::write(
+            ws.test_path(1),
+            "测试失败
+CHECK: FAIL
+",
+        )
+        .unwrap();
+        state.formal_test_rounds.push(1);
+        count_failed_rounds(&ws, &mut state);
+        assert_eq!(state.reject_count, 2, "正式测试 FAIL 另计一次");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/control/exec*` 接受 PM 与角色令牌，其余控制接口仍只认 PM 令牌。
+    #[test]
+    fn exec_token_accepts_role_tokens_but_control_token_is_strict() {
+        let dir = std::env::temp_dir().join(format!("ai-team-exec-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = TaskWorkspace::create_in(&dir, 1, None, Some("令牌")).unwrap();
+        let control = ws.ensure_control_token().unwrap();
+        let dev = ws.ensure_dev_control_token().unwrap();
+        let test = ws.ensure_test_control_token().unwrap();
+        assert_ne!(dev, control);
+        assert_ne!(test, control);
+        assert_ne!(dev, test);
+        for token in [&control, &dev, &test] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "x-aiteam-token",
+                axum::http::HeaderValue::from_str(token).unwrap(),
+            );
+            assert!(check_exec_token(&ws, &headers).is_ok());
+            assert_eq!(
+                check_control_token(&ws, &headers).is_ok(),
+                *token == control
+            );
+        }
+        let headers = axum::http::HeaderMap::new();
+        assert!(check_exec_token(&ws, &headers).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归：`X-AiTeam-Token` 规范化后是 `x-aiteam-token`，别写成 `x-ai-team-token`。

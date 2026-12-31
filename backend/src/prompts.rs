@@ -72,6 +72,19 @@ pub const SKILL_NONE: &str = include_str!("../prompts/skill_brief_none.md");
 pub const USER_CAP_REFLECT: &str = include_str!("../prompts/user_cap_reflect.md");
 /// 换 PM 会话后把旧聊天记录一次性回放给新会话（仅此一次，不是每轮注入）。
 pub const HISTORY_REPLAY: &str = include_str!("../prompts/history_replay.md");
+/// 角色信号与 PM 决策通知模板。
+pub const ROUND_END_REMIND: &str = include_str!("../prompts/round_end_remind.md");
+pub const ROLE_REPORT_MISSING: &str = include_str!("../prompts/role_report_missing.md");
+pub const ROLE_ADJUST: &str = include_str!("../prompts/role_adjust.md");
+pub const PM_SIGNAL_ACTION_REMIND: &str = include_str!("../prompts/pm_signal_action_remind.md");
+pub const PM_REVIEW_FAIL: &str = include_str!("../prompts/pm_review_fail.md");
+pub const PM_REVIEW_PASS_NEXT_STEP: &str = include_str!("../prompts/pm_review_pass_next_step.md");
+pub const PM_REVIEW_PASS_TEST: &str = include_str!("../prompts/pm_review_pass_test.md");
+pub const PM_REVIEW_PASS_DELIVER: &str = include_str!("../prompts/pm_review_pass_deliver.md");
+pub const PM_TEST_PASS: &str = include_str!("../prompts/pm_test_pass.md");
+pub const PM_TEST_FAIL: &str = include_str!("../prompts/pm_test_fail.md");
+pub const PM_SIGNAL_BLOCKED: &str = include_str!("../prompts/pm_signal_blocked.md");
+pub const PM_SIGNAL_LEVEL2: &str = include_str!("../prompts/pm_signal_level2.md");
 
 /// 占位符替换：`{{KEY}}` -> value。仅接受调度器生成的内部值，不拼接用户原话。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
@@ -386,6 +399,29 @@ mod tests {
         assert!(!result.contains("{{"));
     }
 
+    /// 信号流程：开发/测试规则必须教 curl 调用，PM 通知模板必须要求调接口。
+    #[test]
+    fn signal_prompts_point_at_fixed_endpoint() {
+        for tpl in [BRIEF_DEV, BRIEF_TEST] {
+            assert!(tpl.contains("{{SIGNAL_BASE}}"));
+            assert!(tpl.contains("{{SIGNAL_TOKEN}}"));
+            assert!(tpl.contains("blocked"));
+            assert!(tpl.contains("done"));
+        }
+        for tpl in [
+            PM_REVIEW_FAIL,
+            PM_REVIEW_PASS_NEXT_STEP,
+            PM_REVIEW_PASS_TEST,
+            PM_REVIEW_PASS_DELIVER,
+            PM_TEST_PASS,
+            PM_TEST_FAIL,
+        ] {
+            assert!(tpl.contains("/control/") || tpl.contains("`/control/"));
+        }
+        assert!(CONTROL_RULE.contains("/deliver"));
+        assert!(CONTROL_RULE.contains("/adjust"));
+    }
+
     /// 测试用例硬校验用的两个补写/注入模板必须存在且占位符正确。
     #[test]
     fn tests_enforcement_prompts_are_present() {
@@ -478,6 +514,14 @@ mod tests {
             ("TOTAL", "3"),
             ("REJECTS", "3"),
             ("BRIEF", "规则正文"),
+            ("SIGNAL_BASE", "http://base/signal"),
+            ("SIGNAL_TOKEN", "sig"),
+            ("ROLE_LABEL", "开发"),
+            ("KIND", "环境问题"),
+            ("ACTIONS", "1. 跑了构建"),
+            ("REPORT_STATE", "report/REPORT-1.md 不存在"),
+            ("ADJUST_FILE", "assign/ADJUST-1.md"),
+            ("MAX_REJECT", "3"),
         ];
         for template in [
             BRIEF_PM,
@@ -520,6 +564,18 @@ mod tests {
             SKILL_BRIEF,
             SKILL_NONE,
             USER_CAP_REFLECT,
+            ROUND_END_REMIND,
+            ROLE_REPORT_MISSING,
+            ROLE_ADJUST,
+            PM_SIGNAL_ACTION_REMIND,
+            PM_REVIEW_FAIL,
+            PM_REVIEW_PASS_NEXT_STEP,
+            PM_REVIEW_PASS_TEST,
+            PM_REVIEW_PASS_DELIVER,
+            PM_TEST_PASS,
+            PM_TEST_FAIL,
+            PM_SIGNAL_BLOCKED,
+            PM_SIGNAL_LEVEL2,
         ] {
             let rendered = render(template, &vars);
             assert!(

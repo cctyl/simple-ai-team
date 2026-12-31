@@ -64,36 +64,37 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 3. PM 判断：
    - 文档/README/CHANGELOG/文案类 → 自己动手；
    - 需要改代码 → 先把任务整理成任务书（目标 / 范围 / 不做 / 验收），再调 `POST /control/dev` 派发。
-4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），等 PM 本轮 turn 结束再后台执行「开发 → 检查」。
-   用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发本轮指令（`{{HARD_RULES}}`），不只依赖开发去读文件；固定开发规则在 `brief_dev.md` 中会话建立时下发一次。
-5. 检查 PASS 后，若会话里有 `TESTS.md`，先由独立测试角色执行测试（`report/TEST-<n>.md`）；测试 PASS 才自动交付。测试 FAIL 不交付，回到 PM 规划：改代码 / 改用例 / 接受风险。检查 FAIL 时框架不立刻打回，先让 PM 在检查报告里写《本轮开发指令》（目标 / 上轮问题 / 本轮动作 / 验收 / 剩余）和 `## 决策依据（审计）`，再写「下一步：打回开发 / 结束任务」；普通模式打回超 5 次停止回讨论态，目标模式不设上限。
-   检查报告是 PM 的审计/裁定记录，还包含「PM 对开发提出问题的裁定（审计记录）」「本轮进展判定」「测试用例执行」；框架把《本轮开发指令》原文注入 `dev_fix.md` 的 `{{DEV_INSTRUCTION}}`，开发不需要通读检查报告。指令只写在本轮 `REVIEW-<n>.md` 里，不新增文件。PM 可以在规划环节更新 `HANDOFF.md` / `ASSIGN.md` / `TESTS.md`，但不能改需求、验收标准或源码。
+4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），立即启动开发；固定开发规则在 `brief_dev.md` 中会话建立时下发一次，每轮结束前开发必须调用 `POST /api/tasks/{id}/signal` 发 `done` 或 `blocked`（开发/测试各有自己的令牌 `control-dev.token` / `control-test.token`，信号只收固定枚举，不能带自由文字）。用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发本轮指令（`{{HARD_RULES}}`）。
+5. **信号驱动（框架不再自动打回/自动测试/自动交付）**：开发发 `done` 且报告校验通过 → 框架跑一轮 `pm_review.md` 检查 → 生成 `REVIEW-<n>.md` 的 `CHECK: PASS/FAIL` → 给 PM 发固定通知（`pm_review_fail.md` 等），**PM 自己调接口决定下一步**：FAIL 调 `/control/dev` 打回并写新任务书（打回计数在此累计；打满 `maxRejectCount`（默认 3，按步骤统计：完成一步清零，目标模式同样适用）先触发反思重排，不设反思次数上限）；PASS 有清单下一步调 `/control/dev`；需正式验收调 `/control/retest`（独立测试角色写 `report/TEST-<n>.md`，完成后发 `done`，框架通知 PM 决策：PASS 调 `/control/deliver`，FAIL 由 PM 选改代码/改用例/接受风险）；不需要正式测试调 `/control/deliver`（框架写 `DELIVERY.md`/`docs/CHANGELOG.md` 并让 PM 汇报）。`blocked` 信号会通知 PM 并附该角色最后 20 条会话动作摘要。
+   **防遗忘**：开发/测试轮次正常结束但没发信号 → L1 框架直接提醒该角色补信号；下一轮仍无信号 → L2 通知 PM（附动作摘要）；再不行 → L3 停下并 `takeover` 通知用户。PM 收到通知后只回复文字不调接口也会被提醒最多 2 次后停下通知用户。同一角色连续 5 次信号但没有新产出文件也会停下通知用户。信号接口与轮次状态都在 `state.json`（`devSignal`/`testSignal`、`devWatchdogLevel`/`testWatchdogLevel`、`signalBurst` 等）。
+   中途调整已派出角色走 `/control/adjust`：内容先落盘 `assign/ADJUST-<n>.md`，再排队注入（不打断当前 turn）。检查报告仍是 PM 的审计/裁定记录（含「测试用例执行」「本轮进展判定」等）；PM 可改 `HANDOFF.md`/`ASSIGN.md`/`TESTS.md`，不能改需求/验收标准/源码。
 
 ## 5. 控制接口（PM 用 curl 调用）
 
-前缀 `/api/tasks/{id}/control`，请求头 `X-AiTeam-Token`（令牌在会话目录 `control.token`）。
+前缀 `/api/tasks/{id}/control`，请求头 `X-AiTeam-Token`（令牌在会话目录 `control.token`）。`/exec*` 额外接受开发/测试角色令牌（角色提示词只带自己的角色令牌），其余 `/control/*` 仍只认 PM 令牌。
 
 | 方法 | 路径 | 行为 |
 |---|---|---|
 | GET | `/status` | 查询运行态（idle/running/paused/delivered） |
-| POST | `/dev` | 派发开发，`goal` 是任务书正文；有执行清单时带 `step`（省略自动绑当前步，编号不符 409）；运行中 409，`goal` 不足 20 字 400 |
+| POST | `/dev` | 派发开发/打回修复，`goal` 是任务书正文；有执行清单时带 `step`（省略自动绑当前步，编号不符 409）；运行中替换旧单；`goal` 不足 20 字 400 |
 | POST | `/plan` | 只写三份文档（复杂任务另出一份 `TESTS.md` 测试用例），写完停下等审核；`goal` 作为本次范围写进提示词 |
 | POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
 | POST | `/steps` | 提交 / 替换执行清单（只提交未完成的部分，已完成的自动保留）；1–20 步 |
 | GET | `/steps/current` | 查当前该做哪一步（第几步 / 共几步 / 标题 / 验收 / 前几步证据）；停止后、换会话后用它接上下文 |
 | POST | `/steps/{n}` | 只接受 `blocked`（写清卡在哪）；`done` 返回 400——完成由框架按检查结论自动标记 |
-| POST | `/test` | 直接把测试派给独立测试角色（不经过开发与检查）；要求 `docs/TESTS.md` 存在非空；测完回讨论态并把报告交回 PM 分析，不交付、不打回 |
-| POST | `/retest` | 只重跑独立测试（要求最近一次检查 PASS 且用例通过校验）；PASS 后交付、FAIL 回讨论态 |
-| POST | `/pause` | 停掉当前任务；任务已暂停时返回 409（不会「反向解锁」） |
-| POST | `/resume` | 从暂停处继续；PM 在用户说「继续」时调它 |
+| POST | `/test` | 直接把测试派给独立测试角色（不经过开发与检查）；要求 `docs/TESTS.md` 存在非空；测完回讨论态并把报告交回 PM 分析，不交付、不打回；测试需发 `done` 信号 |
+| POST | `/retest` | 正式验收测试（检查 PASS 后调用；要求最近一次检查 PASS 且 `TESTS.md` 通过格式校验）；跑完发信号通知 PM 决策，不自动交付/打回 |
+| POST | `/deliver` | PM 主动交付；要求最近检查 PASS、清单无后续未完成步骤、有合规测试用例时最近正式测试 PASS；正式测试 FAIL 须显式带 body `{"accept_test_risk":true}` 确认风险；框架写 `DELIVERY.md`/`CHANGELOG.md` 并让 PM 汇报 |
+| POST | `/adjust` | 中途调整已派出角色：body `{"target":"dev"|"test","content":"..."}`；内容落盘 `assign/ADJUST-<n>.md` 后排队等待当前轮次释放任务锁再注入 |
+| POST | `/signal`（不在 `/control` 前缀下） | 开发/测试专用信号接口（`/api/tasks/{id}/signal`），用角色自己的 `control-dev.token` / `control-test.token`；body 只收 `{"signal":"done"}` 或 `{"signal":"blocked","kind":"任务书矛盾|环境问题|外部依赖"}` |
 | POST | `/commit` | 受控 git 提交；body 必填 `comment`（一句话说明改了什么，原样作为 commit message） |
 | GET | `/exec` | 列出框架托管的后台进程（`running` + 日志路径） |
 | POST | `/exec` | 托管启动长跑进程：`cmd` 必填，`name`/`cwd`/`port` 可选；同名在跑 409 |
 | POST | `/exec/stop` | 停止指定（`name`）或全部后台进程 |
 
-接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev`、`/plan`、`/prototype`
-的 **202 只代表“已受理/已排队”**，真正执行在本轮聊天结束、PM 退出之后；PM 收到 202
-只能说“已开始/已排队”，不能宣布“已生成/已完成”，完成以框架事件或文件为准。
+接口**一律立即返回**，长任务在后台执行，进度走 SSE。`/dev` 受理即启动（不等聊天结束）；
+`/plan`、`/prototype`、`/retest`、`/test`、`/deliver` 在 PM 聊天/通知回合内调用时登记意图、本轮结束后执行；
+所有 **202 只代表“已受理/已排队”**，PM 不能宣布“已生成/已完成/已交付”，完成以框架事件或文件为准。
 
 ### 执行清单（与目标模式相互独立）
 
@@ -103,8 +104,7 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 - **一步 = 一次能独立验收的派单**：`/dev` 带 `step`（省略自动绑当前步，编号不符 409），
   任务书头部由框架写「第 n 步 / 共 m 步 + 验收」，**开发只拿到这一步**——需求文档路径与后续
   步骤都不给它；
-- **完成由框架标记**：检查（+测试）通过后自动把当前步标 `done`（证据 = `REVIEW-n.md`），
-  `/steps/{n}` 只接受 `blocked`；清单没走完不交付，最后一步完成才写 `DELIVERY.md`；
+- **完成由框架标记**：检查通过时框架按结论标当前步 `done`（最后一步且需正式测试时等测试 PASS 后由 `/control/deliver` 标完成），证据 = `REVIEW-n.md`（有测试再加 `TEST-n.md`），`/steps/{n}` 只接受 `blocked`；清单没走完不交付，最后一步完成且 PM 调 `/control/deliver` 才写 `DELIVERY.md`；
 - 清单和目标模式可以同时用：`pm_goal_check.md` 注入同一份清单，**清单没做完时 `GOAL: DONE` 会被驳回**；
 - 停止开发只暂停清单（当前步退回待做），PM 的聊天提示词里带当前步与上一步证据；
   用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。
@@ -121,7 +121,7 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 
 ### 独立测试阶段（Testing）
 
-检查 PASS 且有 `TESTS.md` 时，框架拉起测试角色（`AgentKind::Test`，独立 ACP 会话，会话 ID 由 agent 生成；CLI/模型/ACP 启动命令在未单独配置时完整跟随开发，设置面板或任务级接口可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；提示词只给用例文件路径与任务书，由测试自己读取，测试的输入里不出现开发报告/检查报告。`Testing` 是独立状态，actor 显示「测试」。测试 PASS 才交付；FAIL 回流 PM 规划（`pm_replan.md` 注入 `{{TEST_FILE}}` + `pm_test_fail_note.md`），PM 决定改代码、改用例或接受风险。测试进程启动失败先自动重试一次，仍失败即停止，不会被当成「测试未通过」触发打回。没有 `TESTS.md` 的简单任务跳过该阶段。
+检查 PASS 后有 `TESTS.md` 时由 PM 调 `/control/retest` 拉起测试角色（`AgentKind::Test`，独立 ACP 会话，会话 ID 由 agent 生成；CLI/模型/ACP 启动命令在未单独配置时完整跟随开发，设置面板或任务级接口可单独配）执行 `test_exec.md`，写 `report/TEST-<n>.md`；提示词只给用例文件路径与任务书，由测试自己读取，测试的输入里不出现开发报告/检查报告。`Testing` 是独立状态，actor 显示「测试」。测试结束必须发 `done` 信号，框架校验报告后通知 PM 决策（`pm_test_pass.md` / `pm_test_fail.md`）：PASS 由 PM 调 `/control/deliver`，FAIL 由 PM 决定改代码（`/control/dev`）、改用例（改 `TESTS.md` 后 `/control/retest`）或接受风险交付。测试进程启动失败先自动重试一次，仍失败即停止，不会被当成「测试未通过」触发打回。没有 `TESTS.md` 的简单任务跳过该阶段。
 
 ### 长跑进程（`/exec`）
 
@@ -215,18 +215,19 @@ ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管
 受理即 202（PM 正在聊天时登记意图，本轮结束后执行）。
 
 测试角色按 `test_direct.md` 执行（新的测试会话），报告写到 `report/TEST-<n>.md`（与正式测试相同的
-编号与格式，末行 `CHECK: PASS/FAIL`）。**无论 PASS/FAIL**，测完都回到讨论态并把报告交回 PM
-（`pm_test_result.md` 分析回合：读报告、给用户方案建议），**不交付、不打回、不消耗打回次数**。
-与 `/retest` 的区别：`/retest` 是检查 PASS 后重跑正式测试（PASS 会交付），`/test` 是任何时候都
+编号与格式，末行 `CHECK: PASS/FAIL`），完成后必须调 `/signal` 发 `done`。信号校验报告有效后，
+框架用 `pm_test_result.md` 通知 PM 接收结果分析并给用户方案建议——**不交付、不打回、不消耗打回次数**。
+与 `/retest` 的区别：`/retest` 是检查 PASS 后的正式验收测试（结果走 PM 决策通知），`/test` 是任何时候都
 能派的摸底测试。
 
-### 只重跑测试（检查已 PASS）
+### 正式测试（检查已 PASS）
 
-`POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS、
-只有测试阶段崩了或没写出 `TEST-<n>.md` 时用，不重做开发与检查。校验最近一份 `REVIEW-<n>.md`
-必须是 `CHECK: PASS` 且 `docs/TESTS.md` 存在；受理即 202。测试 PASS 后由框架标完成清单步并交付，
-FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**（测试的输入只有用例、任务书和项目，
-不需要跨轮记忆），旧测试会话上下文坏掉时不会再把坏上下文拖进来。
+`POST /api/tasks/{id}/control/retest`（PM 控制接口，需要 `X-AiTeam-Token`）：检查已经 PASS 后由 PM
+主动派正式验收测试，或测试阶段崩了/没写出报告时重跑，不重做开发与检查。校验最近一份 `REVIEW-<n>.md`
+必须是 `CHECK: PASS` 且 `docs/TESTS.md` 存在并通过格式校验；受理即 202。测试写 `report/TEST-<n>.md`
+后必须发 `done` 信号，框架校验通过后通知 PM 决策（`pm_test_pass.md` / `pm_test_fail.md`）：PASS 由
+PM 调 `/control/deliver` 交付；FAIL 由 PM 决定修代码/改用例/接受风险。重测一律**从新的测试会话开始**
+（测试的输入只有用例、任务书和项目，不需要跨轮记忆），旧测试会话上下文坏掉时不会再把坏上下文拖进来。
 
 测试角色也支持**会话级** CLI 与模型：`PUT /api/tasks/{id}/agents` 的 `test` 字段与 pm/dev 同构，
 写入 `state.json` 的 `testCli`/`testModel`；换测试 CLI 会立即换新测试会话，改模型从下一次测试生效。
@@ -267,7 +268,7 @@ FAIL 则回讨论态让 PM 规划。重测一律**从新的测试会话开始**�
 ## 7. 配置
 
 - `config.json`（静态）：`pm`/`dev`/`test` 各自的 `cli`、`command`（ACP 启动命令，显式覆盖自动预设；pi 可配 `["node","d:/project/pi-acp/dist/index.js"]`）、`extraArgs`，
-  `maxRejectCount`（默认 3）、`maxCapReflections`（默认 2）、`artifactRetry`（默认 2）、`settingsDb`、
+  `maxRejectCount`（默认 3）、`artifactRetry`（默认 2）、`settingsDb`、
   `compactTokens`（默认 150000）、`compactLogBytes`（默认 4 MiB）。
 - 设置库 SQLite（`data/ai-team.db`）：设置面板里改的 CLI 类型、模型。
 
@@ -283,17 +284,19 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 
 ### 打回上限后的反思重试
 
-普通模式下打满 `maxRejectCount`（默认 3，即第 3 次打回后不再发起第 4 轮）时，只要
-`capReflections` 还没到 `maxCapReflections`（默认 2），框架会：停回讨论态、清零打回计数、
-换一个全新开发会话，然后压缩一次 PM 会话，再以**用户口吻**发一条追问
-（`prompts/user_cap_reflect.md`，`chat.jsonl` 里 `role=user` + `injected:true`），
-要求 PM 复盘方向、重写方案、重新派单。两次反思后用满仍打回，则停下并提示用户接管。
-反思标记落在 `state.json` 的 `capReflectionPending`，进程重启会补跑。
+打满 `maxRejectCount`（默认 3，即第 3 次打回后不再发起第 4 轮）时，框架会：停回讨论态、
+清零打回计数、换一个全新开发会话、发一条 `reflection` 通知，然后压缩一次 PM 会话，
+再以**用户口吻**发一条追问（`prompts/user_cap_reflect.md`，`chat.jsonl` 里
+`role=user` + `injected:true`），要求 PM 复盘方向、重写方案、重新派单。反思不设次数上限
+（`capReflections` 只记次数），不会自动停死；目标模式同样触发反思且 `stop_to_chat`
+不结束目标。打回计数按步骤统计：完成一步（`complete_current_step`）或 PM 重排清单
+（`replace_plan_tail`）时清零，无清单任务按任务整体计数。反思标记落在 `state.json`
+的 `capReflectionPending`，进程重启会补跑。
 
 ### 任务通知
 
-`GET /api/notifications?since=<seq>` 返回任务终态通知（`done` / `stopped` / `error` /
-`takeover`），字段 `seq`、`at`、`taskId`、`title`、`kind`、`text`、`statusLabel`，
+`GET /api/notifications?since=<seq>` 返回任务通知（`done` / `stopped` / `error` /
+`reflection` / `takeover`），字段 `seq`、`at`、`taskId`、`title`、`kind`、`text`、`statusLabel`，
 按 `seq` 升序；不带 `since` 只返回 `lastSeq`（客户端初始化水位，不回放历史）。
 事件存在 `<配置目录>/data/notifications.jsonl`，保留最近 500 条，供手机端离线补发。
 

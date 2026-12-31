@@ -361,6 +361,19 @@ pub fn title_from_message(text: &str) -> String {
     title
 }
 
+/// 开发/测试发来的固定信号：只有 `done` 与 `blocked` 两种。
+/// 内容一律落文件，信号只负责敲门。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSignal {
+    /// `done` 或 `blocked`
+    pub signal: String,
+    /// `blocked` 时必填：任务书矛盾 / 环境问题 / 外部依赖
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskState {
@@ -416,6 +429,50 @@ pub struct TaskState {
     /// 「压缩 PM 会话 → 注入用户追问」。落盘是为了进程重启后也能补跑。
     #[serde(default)]
     pub cap_reflection_pending: bool,
+    /// 开发 / 测试发来的信号（等待本轮 turn 结束后由框架统一处理）。
+    #[serde(default)]
+    pub dev_signal: Option<RoleSignal>,
+    #[serde(default)]
+    pub test_signal: Option<RoleSignal>,
+    /// 防遗忘检查级别：0 未提醒；1 已 L1 催角色；2 已 L2 通知 PM；3 已停下等用户。
+    #[serde(default)]
+    pub dev_watchdog_level: u8,
+    #[serde(default)]
+    pub test_watchdog_level: u8,
+    /// 当前这一轮信号是否已经被处理过（防止「信号接口立即处理」与「轮次收尾处理」
+    /// 同时到达时，后者误判成没发信号而触发 L1 提醒）。
+    #[serde(default)]
+    pub dev_signal_consumed: bool,
+    #[serde(default)]
+    pub test_signal_consumed: bool,
+    /// PM 收到信号通知后连续没有调用接口的次数（最多催 2 次）。
+    #[serde(default)]
+    pub signal_action_chase: u32,
+    /// 连续信号但没有新产出文件的计数（预算护栏，超过阈值停下通知用户）。
+    #[serde(default)]
+    pub signal_burst: u32,
+    /// 上一次信号对应的产出指纹：相同说明没有新文件产出。
+    #[serde(default)]
+    pub last_signal_marker: Option<String>,
+    /// 正式验收测试的轮次（直接测试不计入打回统计与交付前置）。
+    #[serde(default)]
+    pub formal_test_rounds: Vec<u32>,
+    /// 已经计入打回次数的检查/测试轮次，防止重复计数。
+    #[serde(default)]
+    pub reject_counted_review: u32,
+    #[serde(default)]
+    pub reject_counted_test: u32,
+    /// 开发 / 测试各自的信号令牌（与 PM 的 control_token 分开，只能发信号）。
+    #[serde(default)]
+    pub dev_control_token: String,
+    #[serde(default)]
+    pub test_control_token: String,
+    /// 本轮预期报告文件（相对任务目录）：信号 done 校验必须认这一份，
+    /// 防止本轮没写报告时拿上一轮的旧报告冒充。直接角色窗口手动轮为空（回退最新报告）。
+    #[serde(default)]
+    pub dev_expected_report: Option<String>,
+    #[serde(default)]
+    pub test_expected_report: Option<String>,
     /// 清单追问连续「叫了但没派活」的次数。连催几次仍不派活就停下等用户，
     /// 避免链条无声断掉；只要真派了活或推进了一步，`begin_stage` / 追问收尾会清零。
     /// 旧 state.json 没有这个字段，默认 0。
@@ -493,6 +550,22 @@ impl TaskState {
             max_reject_count,
             cap_reflections: 0,
             cap_reflection_pending: false,
+            dev_signal: None,
+            test_signal: None,
+            dev_watchdog_level: 0,
+            test_watchdog_level: 0,
+            dev_signal_consumed: false,
+            test_signal_consumed: false,
+            signal_action_chase: 0,
+            signal_burst: 0,
+            last_signal_marker: None,
+            formal_test_rounds: Vec::new(),
+            reject_counted_review: 0,
+            reject_counted_test: 0,
+            dev_control_token: String::new(),
+            test_control_token: String::new(),
+            dev_expected_report: None,
+            test_expected_report: None,
             chase_misses: 0,
             artifacts: Artifacts::default(),
             history: Vec::new(),
@@ -722,6 +795,8 @@ impl TaskState {
         plan.updated_at = now.clone();
         self.updated_at = now;
         self.chase_misses = 0;
+        // 重排后换的是新方案，旧方案累计的打回次数不能压到新步骤头上。
+        self.reject_count = 0;
         Ok(())
     }
 
@@ -826,6 +901,9 @@ impl TaskState {
 
     /// 框架按检查结论把当前步标完成：证据、检查报告编号都由框架写入，
     /// 不再让 PM 自己调接口打勾。返回 true 表示清单已全部完成。
+    ///
+    /// 打回计数按步骤统计：一步完成就翻篇，下一步从 0 开始，不能把上一步的
+    /// 失败次数算到下一步头上（无清单任务不经过这里，仍按任务整体计数）。
     pub fn complete_current_step(
         &mut self,
         evidence: Vec<String>,
@@ -861,6 +939,7 @@ impl TaskState {
             plan.updated_at = now.clone();
         }
         self.dev_step = None;
+        self.reject_count = 0;
         self.updated_at = now;
         Ok(completed)
     }
@@ -889,14 +968,63 @@ impl TaskState {
 
     /// 打回上限触发一次反思：记次数、置待执行标记、清零打回计数。
     ///
-    /// 打回计数必须清零：反思后的新一轮要按配置重新拥有完整的打回额度，
-    /// 否则「重置之后还是三次」不成立。返回本次是第几次反思（从 1 开始）。
+    /// 打回计数必须清零：反思后的新一轮要重新拥有完整的打回额度，
+    /// 否则「重置之后还是三次」不成立。反思不设次数上限，`cap_reflections`
+    /// 只用于文案「第 N 次反思」。返回本次是第几次反思（从 1 开始）。
     pub fn begin_cap_reflection(&mut self) -> u32 {
         self.cap_reflections = self.cap_reflections.saturating_add(1);
         self.cap_reflection_pending = true;
         self.reject_count = 0;
         self.updated_at = timestamp();
         self.cap_reflections
+    }
+
+    /// 清掉某个角色的防遗忘提醒级别（信号到达或一轮正常处理完后调用）。
+    pub fn reset_watchdog(&mut self, dev: bool) {
+        if dev {
+            self.dev_watchdog_level = 0;
+        } else {
+            self.test_watchdog_level = 0;
+        }
+        self.updated_at = timestamp();
+    }
+
+    pub fn arm_role_turn(&mut self, dev: bool) {
+        if dev {
+            self.dev_signal_consumed = false;
+        } else {
+            self.test_signal_consumed = false;
+        }
+    }
+
+    pub fn role_signal_consumed(&self, dev: bool) -> bool {
+        if dev {
+            self.dev_signal_consumed
+        } else {
+            self.test_signal_consumed
+        }
+    }
+
+    pub fn mark_role_signal_consumed(&mut self, dev: bool) {
+        if dev {
+            self.dev_signal_consumed = true;
+        } else {
+            self.test_signal_consumed = true;
+        }
+    }
+
+    /// 取走某角色待处理的信号（同一时刻只允许一个处理器接手）。
+    pub fn take_role_signal(&mut self, dev: bool) -> Option<RoleSignal> {
+        let slot = if dev {
+            &mut self.dev_signal
+        } else {
+            &mut self.test_signal
+        };
+        let taken = slot.take();
+        if taken.is_some() {
+            self.updated_at = timestamp();
+        }
+        taken
     }
 
     /// 取走待执行的反思（同一时刻只允许一个后台任务接手）。
@@ -1149,6 +1277,33 @@ mod tests {
             state.test_model.is_none(),
             "换 CLI 不能沿用旧 CLI 的模型覆盖"
         );
+    }
+
+    #[test]
+    fn role_signal_is_single_slot_and_tracks_consumed_per_turn() {
+        let mut state = TaskState::new("task-signal", "信号", 3);
+        state.arm_role_turn(true);
+        assert!(!state.role_signal_consumed(true));
+        state.dev_signal = Some(RoleSignal {
+            signal: "done".to_string(),
+            kind: None,
+            at: "2026-12-25 10:00:00".to_string(),
+        });
+        state.dev_watchdog_level = 2;
+        let taken = state.take_role_signal(true).unwrap();
+        assert_eq!(taken.signal, "done");
+        state.reset_watchdog(true);
+        state.mark_role_signal_consumed(true);
+        assert_eq!(state.dev_watchdog_level, 0);
+        assert!(state.role_signal_consumed(true));
+        assert!(state.take_role_signal(true).is_none());
+        // 下一轮开始重新布防；测试角色独立不受影响。
+        state.arm_role_turn(true);
+        assert!(!state.role_signal_consumed(true));
+        state.arm_role_turn(false);
+        state.mark_role_signal_consumed(false);
+        assert!(state.role_signal_consumed(false));
+        assert!(!state.role_signal_consumed(true));
     }
 
     #[test]
@@ -1589,12 +1744,14 @@ mod tests {
             StepStatus::Doing
         );
         assert!(state.begin_step(2, 8).is_err(), "不能跳步");
+        state.reject_count = 2;
 
         let completed = state
             .complete_current_step(vec!["report/REVIEW-1.md".to_string()], "检查通过", 1)
             .unwrap();
         assert!(!completed, "还有第二步");
         assert_eq!(state.dev_step, None);
+        assert_eq!(state.reject_count, 0, "步骤完成即翻篇，下一步从 0 重新统计");
         let plan = state.plan.as_ref().unwrap();
         assert_eq!(plan.steps[0].status, StepStatus::Done);
         assert_eq!(plan.steps[0].dev_round, Some(7));
@@ -1602,7 +1759,9 @@ mod tests {
         assert_eq!(plan.steps[0].evidence, vec!["report/REVIEW-1.md"]);
 
         state.begin_step(2, 9).unwrap();
+        state.reject_count = 1;
         state.stop_to_chat("用户停止了开发");
+        assert_eq!(state.reject_count, 1, "停止不清打回计数");
         let plan = state.plan.as_ref().unwrap();
         assert_eq!(
             plan.steps[1].status,
@@ -1635,9 +1794,11 @@ mod tests {
             )
             .unwrap();
 
+        state.reject_count = 2;
         state
             .replace_plan_tail(vec![step("二改"), step("三改"), step("四")])
             .unwrap();
+        assert_eq!(state.reject_count, 0, "重排清单换新方案，打回计数清零");
         let plan = state.plan.as_ref().unwrap();
         assert_eq!(plan.steps.len(), 4);
         assert_eq!(plan.steps[0].title, "一");
