@@ -51,6 +51,15 @@ pub fn session_agent_cfg(
     cfg
 }
 
+/// 取消一轮时是否弃用该角色的会话。
+///
+/// 只有 PM 通过控制接口主动叫停才换新会话；用户手动暂停只结束当前 turn，
+/// 保留会话与上下文——接着发消息或下一轮继续都续用同一会话，不新建会话、
+/// 不重发角色规则（角色规则只在会话建立/切换/压缩后补发）。
+fn cancel_discards_session(cancelled_by: Option<&str>) -> bool {
+    cancelled_by == Some("pm")
+}
+
 /// 落盘前把「Runner 自己不修改、只有外部会改」的字段换成磁盘上的最新值。
 ///
 /// 三类：
@@ -70,7 +79,10 @@ pub fn session_agent_cfg(
 fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> TaskState {
     next.pm_cli = disk.pm_cli;
     next.dev_cli = disk.dev_cli;
-    next.test_cli = disk.test_cli;
+    // 测试 CLI 会在首次进测试阶段时由 Runner 绑定（run_test）；磁盘上可能还是 None，
+    // 不能拿 None 把刚绑的值覆盖掉，否则「首次绑定」永远落不了盘，之后只改测试模型
+    // 也会被当成换 CLI 而清空测试会话（下一轮新建会话并重发角色规则）。
+    next.test_cli = disk.test_cli.or(next.test_cli);
     next.pm_model = disk.pm_model.clone();
     next.dev_model = disk.dev_model.clone();
     next.test_model = disk.test_model.clone();
@@ -252,28 +264,14 @@ impl Runner {
 
     /// 从角色会话窗口直接发一条用户消息到对应 ACP 会话（原样发送，不包固定提示词）。
     /// 队列由 SessionManager 按会话 FIFO 串行，不会与框架阶段 turn 并发。
+    /// 这是用户插手，不是框架派的一轮工作：不武装防遗忘看门狗、不动
+    /// `expected_report`——结束没发信号是正常结局（收尾走
+    /// `role_manual_turn_finished`），框架在等的报告/信号继续等框架自己的轮次来交。
     pub async fn send_role_prompt(
         &mut self,
         kind: AgentKind,
         message: &str,
     ) -> Result<AgentRunResult> {
-        match kind {
-            AgentKind::Dev => {
-                let _ = crate::state::TaskState::patch_try(&self.ws.state_path(), |state| {
-                    state.arm_role_turn(true);
-                    state.dev_expected_report = None;
-                    Ok(())
-                });
-            }
-            AgentKind::Test => {
-                let _ = crate::state::TaskState::patch_try(&self.ws.state_path(), |state| {
-                    state.arm_role_turn(false);
-                    state.test_expected_report = None;
-                    Ok(())
-                });
-            }
-            AgentKind::Pm => {}
-        }
         let sessions = self.sessions.clone().unwrap_or_else(SessionManager::global);
         let brief = match kind {
             AgentKind::Pm => self.pm_brief()?,
@@ -612,7 +610,8 @@ impl Runner {
                 self.cfg.config.compact_log_bytes / 1024 / 1024
             )
         };
-        self.reporter.info(&format!("派发前压缩开发会话：{reason}"));
+        self.reporter
+            .info_agent("dev", &format!("派发前压缩开发会话：{reason}"));
         // 用 agent 原生命令 `/compact` 在同一个 ACP 会话里压缩，不再另起无头进程。
         let rendered = prompts::RenderedPrompt {
             template: "NATIVE_COMMAND",
@@ -640,11 +639,11 @@ impl Runner {
             Ok(result) => {
                 let why = result.error.unwrap_or_else(|| "已取消".to_string());
                 self.reporter
-                    .warn(&format!("开发上下文压缩失败，继续派单：{why}"));
+                    .warn_agent("dev", &format!("开发上下文压缩失败，继续派单：{why}"));
             }
             Err(err) => {
                 self.reporter
-                    .warn(&format!("开发上下文压缩失败，继续派单：{err:#}"));
+                    .warn_agent("dev", &format!("开发上下文压缩失败，继续派单：{err:#}"));
             }
         }
     }
@@ -684,7 +683,8 @@ impl Runner {
         {
             self.state.pm_session_id = id.clone();
             self.save()?;
-            self.reporter.info(&format!("PM 会话 ID 已记录：{id}"));
+            self.reporter
+                .info_agent("pm", &format!("PM 会话 ID 已记录：{id}"));
         }
         Ok(result)
     }
@@ -789,7 +789,8 @@ impl Runner {
             && self.state.dev_session_id.as_deref() != Some(id.as_str())
         {
             self.state.set_dev_session(Some(id.clone()));
-            self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
+            self.reporter
+                .info_agent("dev", &format!("开发会话 ID 已记录：{id}"));
             self.save()?;
         }
         Ok(result)
@@ -834,7 +835,8 @@ impl Runner {
             && self.state.test_session_id.as_deref() != Some(id.as_str())
         {
             self.state.set_test_session(Some(id.clone()));
-            self.reporter.info(&format!("测试会话 ID 已记录：{id}"));
+            self.reporter
+                .info_agent("test", &format!("测试会话 ID 已记录：{id}"));
             self.save()?;
         }
         Ok(result)
@@ -989,13 +991,16 @@ impl Runner {
             self.state.pm_full_replay = false;
             let messages = chat::load(&path);
             let history = chat::transcript(&messages, usize::MAX);
-            self.reporter.info(&format!(
-                "已切换 PM agent：本次回放全部聊天记录（{} 条消息）",
-                messages
-                    .iter()
-                    .filter(|msg| msg.role != "event" && msg.role != "report")
-                    .count()
-            ));
+            self.reporter.info_agent(
+                "pm",
+                &format!(
+                    "已切换 PM agent：本次回放全部聊天记录（{} 条消息）",
+                    messages
+                        .iter()
+                        .filter(|msg| msg.role != "event" && msg.role != "report")
+                        .count()
+                ),
+            );
             prompts::render_meta(
                 "history_replay",
                 prompts::HISTORY_REPLAY,
@@ -1035,7 +1040,7 @@ impl Runner {
             bail!("PM 回复被停止");
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim().to_string();
         if reply.is_empty() {
@@ -1072,13 +1077,13 @@ impl Runner {
                 self.state.artifacts.handoff_doc =
                     Some(self.ws.handoff_doc().display().to_string());
                 self.save()?;
-                self.reporter.info("PM 已通过聊天更新文档");
+                self.reporter.info_agent("pm", "PM 已通过聊天更新文档");
                 self.announce_docs("文档已按刚才的讨论更新。", "");
             } else {
                 // 改坏了不阻断聊天：正文已经发出去了，这里只提示用户别急着开发。
                 let reason = validation.describe();
                 self.reporter
-                    .warn(&format!("PM 更新了文档，但校验未通过：{reason}"));
+                    .warn_agent("pm", &format!("PM 更新了文档，但校验未通过：{reason}"));
                 self.append_event(&format!(
                     "文档已修改，但校验未通过：{reason}。先别急着开发，让 PM 补完再继续。"
                 ));
@@ -1288,11 +1293,11 @@ impl Runner {
             return Ok(false);
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim().to_string();
         if reply.is_empty() {
-            self.reporter.warn("PM 目标核对没有返回内容");
+            self.reporter.warn_agent("pm", "PM 目标核对没有返回内容");
             return Ok(false);
         }
         // 达成事件由调用方统一写（它还要落 `goal.status`），这里只解析不重复记
@@ -1346,11 +1351,12 @@ impl Runner {
             return Ok(());
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim().to_string();
         if reply.is_empty() {
-            self.reporter.warn("PM 执行清单核对没有返回内容");
+            self.reporter
+                .warn_agent("pm", "PM 执行清单核对没有返回内容");
             return Ok(());
         }
         self.append_chat(ChatMessage::new("pm", &reply));
@@ -1409,15 +1415,15 @@ impl Runner {
                 return Ok(());
             }
             if let Some(err) = &result.error {
-                self.reporter.warn(err);
+                self.reporter.warn_agent("pm", err);
             }
 
             let validation = self.ws.validate_docs();
             let tests = self.ws.validate_tests();
             if validation.ok && (!tests.exists || tests.ok) {
-                self.reporter.info(&validation.describe());
+                self.reporter.info_agent("pm", &validation.describe());
                 if tests.exists {
-                    self.reporter.info(&tests.describe());
+                    self.reporter.info_agent("pm", &tests.describe());
                 }
                 self.state.artifacts.requirement_doc =
                     Some(self.ws.requirement_doc().display().to_string());
@@ -1445,11 +1451,11 @@ impl Runner {
                 validation.describe()
             };
             self.reporter
-                .warn(&format!("文档校验未通过：{last_reason}"));
+                .warn_agent("pm", &format!("文档校验未通过：{last_reason}"));
             if attempt == retries {
                 break;
             }
-            self.reporter.info("向 PM 补发一次更明确的指令");
+            self.reporter.info_agent("pm", "向 PM 补发一次更明确的指令");
         }
 
         self.state.end_job();
@@ -1516,11 +1522,13 @@ impl Runner {
                 return Ok(false);
             }
             if let Some(err) = &result.error {
-                self.reporter.warn(err);
+                self.reporter.warn_agent("pm", err);
             }
             if !has_marker(&result.final_text, "PROTOTYPE: DONE") {
-                self.reporter
-                    .warn("PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）");
+                self.reporter.warn_agent(
+                    "pm",
+                    "PM 未输出 `PROTOTYPE: DONE` 标记（不阻断，以文件为准）",
+                );
             }
 
             // 旧布局目录（`.ai-team/task-*/prototype/`）维持宽松判定：那时还没有交接包。
@@ -1530,18 +1538,18 @@ impl Runner {
                 self.ws.validate_prototype_pack()
             };
             if validation.ok {
-                self.reporter.info(&validation.describe());
+                self.reporter.info_agent("pm", &validation.describe());
                 self.record_prototype_artifacts(dir);
                 validated = true;
                 break;
             }
             last_reason = validation.describe();
             self.reporter
-                .warn(&format!("原型交接包校验未通过：{last_reason}"));
+                .warn_agent("pm", &format!("原型交接包校验未通过：{last_reason}"));
             if attempt == retries {
                 break;
             }
-            self.reporter.info("向 PM 补发一次更明确的指令");
+            self.reporter.info_agent("pm", "向 PM 补发一次更明确的指令");
         }
 
         self.state.end_job();
@@ -1552,7 +1560,8 @@ impl Runner {
             return Ok(false);
         }
         self.save()?;
-        self.reporter.info(&format!("原型已产出：{dir_display}"));
+        self.reporter
+            .info_agent("pm", &format!("原型已产出：{dir_display}"));
         Ok(true)
     }
 
@@ -1611,10 +1620,11 @@ impl Runner {
         };
         self.append_event_with_files(&text, files);
         if self.state.goal_active() {
-            self.reporter.info("原型已就绪，目标模式继续推进");
+            self.reporter
+                .info_agent("pm", "原型已就绪，目标模式继续推进");
         } else {
             self.reporter
-                .info("原型已就绪，等待用户审核（未启动开发）。");
+                .info_agent("pm", "原型已就绪，等待用户审核（未启动开发）。");
         }
         Ok(())
     }
@@ -1692,11 +1702,11 @@ impl Runner {
                 return Ok(());
             }
             if let Some(err) = &result.error {
-                self.reporter.warn(err);
+                self.reporter.warn_agent("pm", err);
             }
             if !protocol::has_marker(&result.final_text, "AGENTS: DONE") {
                 self.reporter
-                    .warn("PM 未输出 `AGENTS: DONE` 标记（不阻断，以文件为准）");
+                    .warn_agent("pm", "PM 未输出 `AGENTS: DONE` 标记（不阻断，以文件为准）");
             }
 
             let validation = self.ws.validate_agents_md();
@@ -1708,15 +1718,15 @@ impl Runner {
                     "项目说明书已生成：`{}`（{} 字节，{} 个章节）。",
                     validation.path, validation.bytes, validation.sections
                 ));
-                self.reporter.info(&validation.describe());
+                self.reporter.info_agent("pm", &validation.describe());
                 return Ok(());
             }
 
             last_reason = validation.describe();
             self.reporter
-                .warn(&format!("说明书校验未通过：{last_reason}"));
+                .warn_agent("pm", &format!("说明书校验未通过：{last_reason}"));
             if attempt < retries {
-                self.reporter.info("向 PM 补发一次更明确的指令");
+                self.reporter.info_agent("pm", "向 PM 补发一次更明确的指令");
             }
         }
 
@@ -1751,7 +1761,7 @@ impl Runner {
         if let Some(step) = self.state.dev_step {
             if let Err(err) = self.state.begin_step(step, report_round) {
                 self.reporter
-                    .warn(&format!("执行清单绑定失败（本轮照常执行）：{err:#}"));
+                    .warn_agent("dev", &format!("执行清单绑定失败（本轮照常执行）：{err:#}"));
                 self.state.clear_dev_step();
             }
             self.save()?;
@@ -1781,7 +1791,8 @@ impl Runner {
         };
         if let Some(id) = &result.session_id {
             self.state.set_dev_session(Some(id.clone()));
-            self.reporter.info(&format!("开发会话 ID 已记录：{id}"));
+            self.reporter
+                .info_agent("dev", &format!("开发会话 ID 已记录：{id}"));
         }
         // 记下 CLI 自报的上下文大小，下一个派发点据此决定要不要压缩。
         if let Some(tokens) = result.usage.context_tokens {
@@ -1789,21 +1800,28 @@ impl Runner {
         }
         if result.usage.compacted {
             self.reporter
-                .info("开发会话在本轮内被 CLI 自动压缩过（上下文已收缩）");
+                .info_agent("dev", "开发会话在本轮内被 CLI 自动压缩过（上下文已收缩）");
         }
         if result.cancelled {
             // PM 通过 /control/stop 停开发时，来源随取消通道送到这里，
             // 写成「PM 通过控制接口停止了开发」而不是「用户停止了开发」。
-            // 同时弃用这个开发会话：续跑会把上次失败的过程带回上下文。
-            self.state.start_new_dev_session();
+            // PM 主动叫停意味着这次开发的方向不可信，弃用这个开发会话；
+            // 用户手动暂停只是停下当前 turn，会话与上下文保留，接着发消息
+            // 或下一轮继续时仍续用同一会话，不新建、不重发角色规则。
+            if cancel_discards_session(result.cancelled_by.as_deref()) {
+                self.state.start_new_dev_session();
+            }
             self.manual_stop("开发", "", result.cancelled_by.as_deref())?;
             return Ok(false);
         }
-        self.reporter.info(&format!(
-            "开发用时 {:.0} 秒，事件 {} 条",
-            result.duration.as_secs_f64(),
-            result.event_count
-        ));
+        self.reporter.info_agent(
+            "dev",
+            &format!(
+                "开发用时 {:.0} 秒，事件 {} 条",
+                result.duration.as_secs_f64(),
+                result.event_count
+            ),
+        );
         if let Some(err) = &result.error {
             // 输出被截断（length）说明会话的上下文/输出预算已经耗尽，续用只会再来一次：
             // 直接弃用该会话，下次派单从全新上下文开始。
@@ -1824,10 +1842,13 @@ impl Runner {
             // 不直接停死：信号/防遗忘检查会提醒开发补报告并补发信号。
             self.state.end_job();
             self.set_status(StageStatus::Chatting, "开发本轮结束，未产出报告")?;
-            self.reporter.warn(&format!(
-                "开发未产出 {}；等待信号检查或提醒开发补写",
-                self.ws.dev_report_relative(report_round)
-            ));
+            self.reporter.warn_agent(
+                "dev",
+                &format!(
+                    "开发未产出 {}；等待信号检查或提醒开发补写",
+                    self.ws.dev_report_relative(report_round)
+                ),
+            );
             self.append_event(&format!(
                 "开发本轮结束，但未找到报告 {}，框架将检查并提醒开发补写。",
                 self.ws.dev_report_relative(report_round)
@@ -1835,8 +1856,10 @@ impl Runner {
             return Ok(false);
         }
         if !protocol::has_marker(&result.final_text, "DEV: DONE") {
-            self.reporter
-                .warn("开发未输出 `DEV: DONE` 标记（不阻断，以本轮报告文件为准）");
+            self.reporter.warn_agent(
+                "dev",
+                "开发未输出 `DEV: DONE` 标记（不阻断，以本轮报告文件为准）",
+            );
         }
 
         let report_path = self.ws.dev_report_path(report_round);
@@ -1844,10 +1867,13 @@ impl Runner {
         self.state.artifacts.code_dir = Some(self.ws.code_display());
         self.state.end_job();
         self.save()?;
-        self.reporter.info(&format!(
-            "开发完成报告已产出：{}",
-            self.ws.dev_report_relative(report_round)
-        ));
+        self.reporter.info_agent(
+            "dev",
+            &format!(
+                "开发完成报告已产出：{}",
+                self.ws.dev_report_relative(report_round)
+            ),
+        );
         Ok(true)
     }
 
@@ -1887,18 +1913,24 @@ impl Runner {
             if let Some(old) = old.filter(|id| !id.trim().is_empty()) {
                 self.state.start_new_dev_session();
                 self.save()?;
-                self.reporter.info(&format!(
-                    "开发已切换新会话（旧会话 {old} 不再续用），本次任务书在全新上下文执行。"
-                ));
+                self.reporter.info_agent(
+                    "dev",
+                    &format!(
+                        "开发已切换新会话（旧会话 {old} 不再续用），本次任务书在全新上下文执行。"
+                    ),
+                );
             }
         }
         // 用户原话只作追溯，不作为开发指令。
         self.sync_requirement_from_chat()?;
         if let Ok(Some(archived)) = self.ws.archive_assign() {
-            self.reporter.info(&format!(
-                "上一份派工单已归档：{}",
-                self.ws.relative_display(&archived.display().to_string())
-            ));
+            self.reporter.info_agent(
+                "dev",
+                &format!(
+                    "上一份派工单已归档：{}",
+                    self.ws.relative_display(&archived.display().to_string())
+                ),
+            );
         }
         // 执行清单进行中：框架把「本轮第几步 + 验收」写在任务书最前面。
         // 任务书正文仍然只有这一步，需求文档与后续步骤都不进来。
@@ -1914,13 +1946,16 @@ impl Runner {
             .write_assign(&self.state.task_id, &self.state.title, &body, reason)?;
         self.state.artifacts.assignment = Some(path.display().to_string());
         self.save()?;
-        self.reporter.info(&format!(
-            "派工单已写入：{}",
-            self.ws.relative_display(&path.display().to_string())
-        ));
+        self.reporter.info_agent(
+            "dev",
+            &format!(
+                "派工单已写入：{}",
+                self.ws.relative_display(&path.display().to_string())
+            ),
+        );
         if !self.ws.validate_docs().ok {
             self.reporter
-                .info("本次没有可用的需求文档，开发按派工单实现。");
+                .info_agent("dev", "本次没有可用的需求文档，开发按派工单实现。");
         }
         self.dev_and_review().await
     }
@@ -1930,10 +1965,13 @@ impl Runner {
         self.sync_requirement_from_chat()?;
         if fresh {
             if let Ok(Some(archived)) = self.ws.archive_docs() {
-                self.reporter.info(&format!(
-                    "旧文档已归档：{}",
-                    self.ws.relative_display(&archived.display().to_string())
-                ));
+                self.reporter.info_agent(
+                    "dev",
+                    &format!(
+                        "旧文档已归档：{}",
+                        self.ws.relative_display(&archived.display().to_string())
+                    ),
+                );
             }
         }
         self.generate_docs(goal).await?;
@@ -1952,11 +1990,12 @@ impl Runner {
         self.set_status(StageStatus::Chatting, "文档已就绪，等待用户审核")?;
         if self.state.goal_active() {
             self.append_event("三份文档已生成，继续推进目标。");
-            self.reporter.info("文档已就绪，目标模式继续推进");
+            self.reporter
+                .info_agent("pm", "文档已就绪，目标模式继续推进");
         } else {
             self.append_event("三份文档已生成，请审核；确认后告诉 PM「可以开发了」。");
             self.reporter
-                .info("文档已就绪，等待用户审核（未启动开发）。");
+                .info_agent("pm", "文档已就绪，等待用户审核（未启动开发）。");
         }
         Ok(())
     }
@@ -2079,7 +2118,8 @@ impl Runner {
             TestOutcome::Stopped => Ok(false),
             TestOutcome::Passed | TestOutcome::Failed => {
                 self.set_status(StageStatus::Chatting, "直接测试完成，等待 PM 分析结果")?;
-                self.reporter.info(
+                self.reporter.info_agent(
+                    "test",
                     "PM 直接派发的测试已完成：回到讨论态，报告交回 PM 分析（不交付、不打回）",
                 );
                 self.append_event("测试完成，结果已交回 PM 分析（本次不交付、不计入打回）。");
@@ -2119,8 +2159,10 @@ impl Runner {
                 Ok(result) => break result,
                 Err(err) if attempts == 0 => {
                     attempts = 1;
-                    self.reporter
-                        .warn(&format!("测试进程启动失败，稍后自动重试一次：{err:#}"));
+                    self.reporter.warn_agent(
+                        "test",
+                        &format!("测试进程启动失败，稍后自动重试一次：{err:#}"),
+                    );
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 }
                 Err(err) => {
@@ -2131,12 +2173,16 @@ impl Runner {
             }
         };
         if result.cancelled {
-            self.state.set_test_session(None);
+            // 用户手动暂停保留测试会话：接着发消息仍是同一个会话，上下文还在，
+            // 不会因为新建会话把角色规则整份重发；只有 PM 主动叫停才换新会话。
+            if cancel_discards_session(result.cancelled_by.as_deref()) {
+                self.state.set_test_session(None);
+            }
             self.manual_stop("测试执行", "", result.cancelled_by.as_deref())?;
             return Ok(TestOutcome::Stopped);
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("test", err);
         }
 
         // 测试结论只认落盘文件：口头 CHECK 不算数，文件缺失时先补发一次，
@@ -2144,7 +2190,7 @@ impl Runner {
         let mut verdict = protocol::verdict_from_file(&test_path);
         if verdict.is_none() {
             self.reporter
-                .warn("测试报告缺失或没有 CHECK 结论，补发一次格式指令");
+                .warn_agent("test", "测试报告缺失或没有 CHECK 结论，补发一次格式指令");
             let remind = prompts::render_meta(
                 "test_remind",
                 prompts::TEST_REMIND,
@@ -2159,7 +2205,7 @@ impl Runner {
             match self.run_test(&format!("test-{round}-report"), remind).await {
                 Ok(re) => {
                     if let Some(err) = &re.error {
-                        self.reporter.warn(err);
+                        self.reporter.warn_agent("test", err);
                     }
                     verdict = protocol::verdict_from_file(&test_path);
                 }
@@ -2175,7 +2221,7 @@ impl Runner {
         // 1.5 小时 / 223k tokens 后输出退化成乱码），换一个全新会话把整轮重跑一次。
         // 这次仍然失败才停——不因为一次上下文耗尽就把整条任务作废。
         if verdict.is_none() {
-            self.reporter.warn(
+            self.reporter.warn_agent("test", 
                 "补写测试报告后仍没有结论，换一个全新的测试会话重跑这一轮（旧会话的上下文已不可信）",
             );
             self.state.start_new_test_session();
@@ -2186,7 +2232,7 @@ impl Runner {
             {
                 Ok(re) => {
                     if let Some(err) = &re.error {
-                        self.reporter.warn(err);
+                        self.reporter.warn_agent("test", err);
                     }
                     verdict = protocol::verdict_from_file(&test_path);
                 }
@@ -2227,7 +2273,7 @@ impl Runner {
             verdict.label(),
             self.ws.test_relative(round)
         );
-        self.reporter.info(&detail);
+        self.reporter.info_agent("test", &detail);
         self.append_event(&detail);
         if let Ok(report) = std::fs::read_to_string(&test_path)
             && !report.trim().is_empty()
@@ -2297,7 +2343,7 @@ impl Runner {
             self.reporter.info("目标模式：交付完成，接着核对目标");
         } else if let Err(err) = self.report_delivery().await {
             self.reporter
-                .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                .warn_agent("pm", &format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
         }
         Ok(())
     }
@@ -2410,8 +2456,10 @@ impl Runner {
                         if self.state.goal_active() {
                             self.reporter.info("目标模式：交付完成，接着核对目标");
                         } else if let Err(err) = self.report_delivery().await {
-                            self.reporter
-                                .warn(&format!("PM 交付汇报失败（不影响交付判定）：{err:#}"));
+                            self.reporter.warn_agent(
+                                "pm",
+                                &format!("PM 交付汇报失败（不影响交付判定）：{err:#}"),
+                            );
                         }
                         return Ok(());
                     }
@@ -2506,7 +2554,7 @@ impl Runner {
         let tests = self.ws.validate_tests();
         if tests.exists && !tests.ok {
             self.reporter
-                .warn(&format!("测试用例校验未通过：{}", tests.describe()));
+                .warn_agent("pm", &format!("测试用例校验未通过：{}", tests.describe()));
             rendered.push_str(&format!(
                 "\n\n{}",
                 prompts::render(prompts::PM_TESTS_INVALID, &[("REASONS", &tests.describe())],)
@@ -2526,13 +2574,16 @@ impl Runner {
             return Ok(None);
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
-        self.reporter.info(&format!(
-            "PM 检查用时 {:.0} 秒，事件 {} 条",
-            result.duration.as_secs_f64(),
-            result.event_count
-        ));
+        self.reporter.info_agent(
+            "pm",
+            &format!(
+                "PM 检查用时 {:.0} 秒，事件 {} 条",
+                result.duration.as_secs_f64(),
+                result.event_count
+            ),
+        );
 
         let mut verdict = protocol::verdict_from_file(&review_path)
             .or_else(|| protocol::parse_check_verdict(&result.final_text));
@@ -2547,7 +2598,7 @@ impl Runner {
                 return Ok(None);
             }
             self.reporter
-                .warn("未解析到 CHECK 结论行，向 PM 补发一次结论格式指令");
+                .warn_agent("pm", "未解析到 CHECK 结论行，向 PM 补发一次结论格式指令");
             let recheck = prompts::render_meta(
                 "pm_recheck",
                 prompts::PM_RECHECK,
@@ -2562,7 +2613,7 @@ impl Runner {
             {
                 Ok(recheck) => {
                     if let Some(err) = &recheck.error {
-                        self.reporter.warn(err);
+                        self.reporter.warn_agent("pm", err);
                     }
                     result = recheck;
                     verdict = protocol::verdict_from_file(&review_path)
@@ -2591,7 +2642,7 @@ impl Runner {
         // 口头 PASS/FAIL 不算数，必须有落盘的检查报告。
         if !review_path.is_file() {
             self.reporter
-                .warn("PM 没有写检查报告文件，调度器要求 PM 补写");
+                .warn_agent("pm", "PM 没有写检查报告文件，调度器要求 PM 补写");
             let remind = prompts::render_meta(
                 "pm_review_remind",
                 prompts::PM_REVIEW_REMIND,
@@ -2605,7 +2656,7 @@ impl Runner {
             match self.run_pm(&format!("review-{round}-report"), remind).await {
                 Ok(remind) => {
                     if let Some(err) = &remind.error {
-                        self.reporter.warn(err);
+                        self.reporter.warn_agent("pm", err);
                     }
                     if !review_path.is_file() {
                         self.state.end_job();
@@ -2628,9 +2679,10 @@ impl Runner {
         let mut tests_check = self.ws.review_tests_check(round);
         if tests_check.required && !tests_check.ok {
             let missing = tests_check.describe();
-            self.reporter.warn(&format!(
-                "检查报告没有逐条覆盖测试用例（{missing}），要求 PM 补写"
-            ));
+            self.reporter.warn_agent(
+                "pm",
+                &format!("检查报告没有逐条覆盖测试用例（{missing}），要求 PM 补写"),
+            );
             let remind = prompts::render_meta(
                 "pm_review_tests_remind",
                 prompts::PM_REVIEW_TESTS_REMIND,
@@ -2645,7 +2697,7 @@ impl Runner {
             match self.run_pm(&format!("review-{round}-tests"), remind).await {
                 Ok(result) => {
                     if let Some(err) = &result.error {
-                        self.reporter.warn(err);
+                        self.reporter.warn_agent("pm", err);
                     }
                     tests_check = self.ws.review_tests_check(round);
                     if !tests_check.ok {
@@ -2667,15 +2719,17 @@ impl Runner {
 
         self.state.end_job();
         self.reporter
-            .info(&format!("PM 检查结论：{}", verdict.label()));
+            .info_agent("pm", &format!("PM 检查结论：{}", verdict.label()));
 
         if review_path.is_file() {
             self.state
                 .artifacts
                 .reviews
                 .push(review_path.display().to_string());
-            self.reporter
-                .info(&format!("检查报告：{}", self.ws.review_relative(round)));
+            self.reporter.info_agent(
+                "pm",
+                &format!("检查报告：{}", self.ws.review_relative(round)),
+            );
         }
         self.save()?;
 
@@ -2797,13 +2851,16 @@ impl Runner {
             return Ok(false);
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
-        self.reporter.info(&format!(
-            "PM 规划下一轮用时 {:.0} 秒，事件 {} 条",
-            result.duration.as_secs_f64(),
-            result.event_count
-        ));
+        self.reporter.info_agent(
+            "pm",
+            &format!(
+                "PM 规划下一轮用时 {:.0} 秒，事件 {} 条",
+                result.duration.as_secs_f64(),
+                result.event_count
+            ),
+        );
 
         self.state.end_job();
         self.save()?;
@@ -2959,7 +3016,9 @@ impl Runner {
             self.state.dev_context_tokens = Some(tokens);
         }
         if fix_result.cancelled {
-            self.state.start_new_dev_session();
+            if cancel_discards_session(fix_result.cancelled_by.as_deref()) {
+                self.state.start_new_dev_session();
+            }
             self.manual_stop("开发修复", "", fix_result.cancelled_by.as_deref())?;
             return Ok(false);
         }
@@ -2980,10 +3039,13 @@ impl Runner {
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
             self.state.end_job();
             self.set_status(StageStatus::Chatting, "开发修复结束，未产出报告")?;
-            self.reporter.warn(&format!(
-                "开发修复未产出 {}；等待信号检查或提醒开发补写",
-                self.ws.dev_report_relative(report_round)
-            ));
+            self.reporter.warn_agent(
+                "dev",
+                &format!(
+                    "开发修复未产出 {}；等待信号检查或提醒开发补写",
+                    self.ws.dev_report_relative(report_round)
+                ),
+            );
             self.append_event(&format!(
                 "开发修复结束，但未找到报告 {}，框架将检查并提醒开发补写。",
                 self.ws.dev_report_relative(report_round)
@@ -2995,11 +3057,14 @@ impl Runner {
             Some(self.ws.dev_report_path(report_round).display().to_string());
         self.state.end_job();
         self.save()?;
-        self.reporter.info(&format!(
-            "开发修复完成，用时 {:.0} 秒；报告 {}；重新提交检查",
-            fix_result.duration.as_secs_f64(),
-            self.ws.dev_report_relative(report_round)
-        ));
+        self.reporter.info_agent(
+            "dev",
+            &format!(
+                "开发修复完成，用时 {:.0} 秒；报告 {}；重新提交检查",
+                fix_result.duration.as_secs_f64(),
+                self.ws.dev_report_relative(report_round)
+            ),
+        );
         Ok(true)
     }
 
@@ -3237,7 +3302,7 @@ impl Runner {
             return Ok(());
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim();
         if !reply.is_empty() {
@@ -3284,7 +3349,8 @@ impl Runner {
         let result = match result {
             Ok(result) => result,
             Err(err) => {
-                self.reporter.warn(&format!("调用 PM 汇报失败：{err:#}"));
+                self.reporter
+                    .warn_agent("pm", &format!("调用 PM 汇报失败：{err:#}"));
                 return Ok(());
             }
         };
@@ -3292,7 +3358,7 @@ impl Runner {
             return Ok(());
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim();
         if !reply.is_empty() {
@@ -3491,6 +3557,26 @@ mod tests {
         assert_eq!(merged.dev_cli, Some(CliKind::Codebuddy));
         // 阶段字段仍然来自 Runner 自己的状态。
         assert_eq!(merged.status, StageStatus::DevRunning);
+    }
+
+    /// 测试 CLI 首次绑定由 Runner 在进测试阶段时写入：磁盘上还没有（None）时
+    /// 不能被合并回 None，否则只改测试模型也会被当成换 CLI 把测试会话清掉。
+    #[test]
+    fn save_keeps_runner_bound_test_cli_when_disk_lacks_it() {
+        let disk = TaskState::new("task-test-cli", "测试绑定", 5);
+        let mut next = TaskState::new("task-test-cli", "测试绑定", 5);
+        next.test_cli = Some(CliKind::Codebuddy);
+
+        let merged = merge_external_fields_from_disk(next, &disk);
+        assert_eq!(merged.test_cli, Some(CliKind::Codebuddy));
+    }
+
+    /// 用户手动暂停保留角色会话；只有 PM 通过控制接口叫停才弃用会话换新。
+    #[test]
+    fn user_pause_keeps_role_session_and_pm_stop_discards_it() {
+        assert!(!cancel_discards_session(Some("user")));
+        assert!(!cancel_discards_session(None));
+        assert!(cancel_discards_session(Some("pm")));
     }
 
     /// 任务执行中开启的目标不能被这个任务收尾时的落盘写没：Runner 手里那份

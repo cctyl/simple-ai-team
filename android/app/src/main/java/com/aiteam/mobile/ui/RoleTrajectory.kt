@@ -61,6 +61,10 @@ data class RoleFeedBubble(override val key: String, val bubble: RoleBubbleUi) : 
 data class RoleFeedTurn(override val key: String, val turn: RoleTurnUi) : RoleFeedItem {
     override val stamp: String get() = turn.stamp
 }
+/** 不属于任何轮次的框架通知（轮次之间的编排事件、会话建立等）：独立一行。 */
+data class RoleFeedNotice(override val key: String, val step: TraceStepUi) : RoleFeedItem {
+    override val stamp: String get() = step.stamp
+}
 
 data class RoleWindowFeed(
     val items: List<RoleFeedItem>,
@@ -124,8 +128,9 @@ private fun mapTurn(role: String, turn: RoleTurnDto): RoleTurnUi {
 }
 
 /**
- * 把服务端 `/turns` 的轮次模型转成界面流：气泡 + 按轮折叠的轨迹，跨天插分隔条，
- * 运行中的轮次永远贴底。时间线事件已由服务端并入轮次步骤，这里不再处理 events。
+ * 把服务端 `/turns` 的轮次模型转成界面流：气泡 + 按轮折叠的轨迹 + 独立框架通知，
+ * 跨天插分隔条，运行中的轮次永远贴底。
+ * 轮次区间外的编排事件由服务端放进 `notices`，这里按各自时间插进流里渲染。
  *
  * PM 的气泡来自 chat.jsonl（transcript 里的 user/agent 已由服务端忽略）；
  * 开发/测试的气泡来自服务端随 `/turns` 下发的 bubbles。
@@ -164,6 +169,9 @@ fun buildRoleWindowFeed(
     val rawItems = mutableListOf<RoleFeedItem>()
     bubbles.forEach { bubble -> rawItems.add(RoleFeedBubble("b:${bubble.key}", bubble)) }
     turns.forEach { turn -> rawItems.add(RoleFeedTurn("t:${turn.key}", turn)) }
+    feed.notices.forEach { step ->
+        rawItems.add(RoleFeedNotice("n:${step.id}", mapStepDtoToUi(role, step)))
+    }
     val indexed = rawItems.mapIndexed { index, item -> index to item }
     val sorted = indexed.sortedWith(compareBy({ it.second.stamp }, { it.first })).map { it.second }
     // 运行中的这一轮永远贴在最下面：新步骤不断追加，不被中途压缩/框架事件顶到上面。

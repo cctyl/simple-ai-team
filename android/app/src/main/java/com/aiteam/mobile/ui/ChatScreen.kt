@@ -509,7 +509,7 @@ private fun ChatTab(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(
                     start = 12.dp,
-                    end = if (userAnchors.isNotEmpty()) 46.dp else 12.dp,
+                    end = if (userAnchors.isNotEmpty()) 54.dp else 12.dp,
                     top = 10.dp,
                     bottom = 14.dp,
                 ),
@@ -554,14 +554,14 @@ private fun ChatTab(
                     total = userAnchors.size,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = 48.dp),
+                        .padding(end = 58.dp),
                 )
             }
             AnimatedVisibility(
                 visible = !nearBottom && itemCount > 2,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = if (userAnchors.isNotEmpty()) 50.dp else 14.dp, bottom = 12.dp),
+                    .padding(end = if (userAnchors.isNotEmpty()) 58.dp else 14.dp, bottom = 12.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -598,7 +598,7 @@ private fun ChatTab(
 }
 
 /**
- * 右侧「我发过的话」坐标条：一根横杠 = 一条用户消息，从底部往上堆叠。
+ * 右侧「我发过的话」坐标条：一根横杠 = 一条用户消息，在整条高度上均匀分布。
  * 点击跳到对应消息，并短暂显示预览；当前视口所在的那条高亮。
  */
 @Composable
@@ -615,16 +615,16 @@ private fun ChatRail(
 
     BoxWithConstraints(
         modifier = modifier
-            .width(40.dp)
+            .width(48.dp)
             .fillMaxHeight(),
     ) {
         val density = LocalDensity.current
         val heightPx = with(density) { maxHeight.toPx() }
-        val bottomPad = with(density) { 6.dp.toPx() }
-        val topPad = with(density) { 6.dp.toPx() }
+        val bottomPad = with(density) { 18.dp.toPx() }
+        val topPad = with(density) { 18.dp.toPx() }
         val usable = (heightPx - topPad - bottomPad).coerceAtLeast(1f)
         val step = if (anchors.size > 1) {
-            min(usable / (anchors.size - 1), with(density) { 10.dp.toPx() })
+            usable / (anchors.size - 1)
         } else {
             0f
         }
@@ -650,11 +650,17 @@ private fun ChatRail(
                     }
                 },
         ) {
-            val tickWidth = 16.dp.toPx()
-            val x = size.width - tickWidth - 4.dp.toPx()
+            val tickWidth = 24.dp.toPx()
+            val x = size.width - tickWidth - 6.dp.toPx()
+            val minGap = step * 0.6f
             anchors.forEachIndexed { index, _ ->
                 val active = index == currentIndex
-                val tickHeight = if (active) 4.dp.toPx() else 3.dp.toPx()
+                val targetHeight = if (active) 5.dp.toPx() else 4.dp.toPx()
+                val tickHeight = if (step > 0f) {
+                    targetHeight.coerceAtMost(minGap.coerceAtLeast(2.dp.toPx()))
+                } else {
+                    targetHeight
+                }
                 drawRoundRect(
                     color = if (active) colors.primary else colors.textTertiary.copy(alpha = 0.4f),
                     topLeft = Offset(x, yFor(index) - tickHeight / 2f),
@@ -1291,7 +1297,7 @@ private sealed interface RoleDisplayRow {
         override val key: String get() = "step:$turnKey:$index:${step.key}"
     }
 
-    /** 展开的轮次正在按需加载这一页步骤（默认 50 条），或加载失败可重试。 */
+    /** 展开的轮次正在按需加载这一页步骤（默认 20 条），或加载失败可重试。 */
     data class StepsLoading(
         val turnKey: String,
         val message: String = "正在加载这一轮的完整步骤…",
@@ -1362,7 +1368,7 @@ private fun RoleChatTab(
         }
         if (next != openTurns) openTurns = next
     }
-    // 展开的轮次若还没拿到步骤页：只拉最后一页 50 条（不是整轮 1209 条）。
+    // 展开的轮次若还没拿到步骤页：只拉最后一页 20 条（不是整轮 1209 条）。
     LaunchedEffect(role, openTurns, feedDto, ui.stepWindows) {
         openTurns.forEach { turnId ->
             val turn = feedDto.turns.firstOrNull { it.id == turnId } ?: return@forEach
@@ -1393,7 +1399,7 @@ private fun RoleChatTab(
             if (item is RoleFeedTurn && openTurns.contains(item.turn.key)) {
                 val turn = item.turn
                 if (turn.steps.size < turn.stepCount) {
-                    // 服务端按 50 条一页返回：只渲染当前页窗口，不把整轮 1209 条拉下来。
+                    // 服务端按 20 条一页返回：只渲染当前页窗口，不把整轮 1209 条拉下来。
                     val win = ui.stepWindows[turn.key]
                     when {
                         win == null || (win.loading && win.steps.isEmpty()) -> rows.add(
@@ -1407,7 +1413,7 @@ private fun RoleChatTab(
                             )
                         )
                         else -> {
-                            // 翻页时保留上一页 50 条直到新页返回：列表行数不变，LazyColumn 不跳动。
+                            // 翻页时保留上一页 20 条直到新页返回：列表行数不变，LazyColumn 不跳动。
                             val total = maxOf(win.total, turn.stepCount)
                             val stepUi = win.steps.map { mapStepDtoToUi(role, it) }
                             val start = win.offset
@@ -1578,7 +1584,7 @@ private fun RoleChatTab(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(
                         start = 12.dp,
-                        end = if (userAnchors.isNotEmpty()) 46.dp else 12.dp,
+                        end = if (userAnchors.isNotEmpty()) 54.dp else 12.dp,
                         top = 8.dp,
                         bottom = 14.dp,
                     ),
@@ -1609,6 +1615,7 @@ private fun RoleChatTab(
                                 when (val item = row.item) {
                                     is RoleFeedDay -> DayDivider(item.label)
                                     is RoleFeedBubble -> RoleBubbleRow(item.bubble, role)
+                                    is RoleFeedNotice -> RoleNoticeRow(item.step)
                                     is RoleFeedTurn -> RoleTurnCard(
                                         turn = item.turn,
                                         open = openTurns.contains(item.turn.key),
@@ -1689,14 +1696,14 @@ private fun RoleChatTab(
                         total = userAnchors.size,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .padding(end = 48.dp),
+                            .padding(end = 58.dp),
                     )
                 }
                 if (!nearBottom && itemCount > 2) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = if (userAnchors.isNotEmpty()) 50.dp else 14.dp, bottom = 12.dp)
+                            .padding(end = if (userAnchors.isNotEmpty()) 58.dp else 14.dp, bottom = 12.dp)
                             .size(36.dp)
                             .clip(CircleShape)
                             .background(colors.surface)
@@ -1730,7 +1737,7 @@ private fun RoleChatTab(
     }
 }
 
-private const val STEP_WINDOW = 50
+private const val STEP_WINDOW = 20
 
 @Composable
 private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String) {
@@ -1794,6 +1801,38 @@ private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String) {
                 )
             }
         }
+    }
+}
+
+/** 独立框架通知行：不属于任何轮次的编排事件（交付、启动其他角色等），弱化展示。 */
+@Composable
+private fun RoleNoticeRow(step: TraceStepUi) {
+    val colors = AiTeamTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "框架",
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.textTertiary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(colors.surfaceAlt)
+                .padding(horizontal = 5.dp, vertical = 2.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = step.text,
+            fontSize = 12.sp,
+            color = colors.textSecondary,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(step.time, fontSize = 9.5.sp, color = colors.textTertiary)
     }
 }
 

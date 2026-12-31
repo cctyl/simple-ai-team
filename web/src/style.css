@@ -1975,6 +1975,39 @@ body.panel-resizing {
   padding-bottom: 8px;
 }
 
+/* 独立框架通知行：不属于任何轮次的编排事件，弱化展示 */
+.row.r-notice .cont {
+  padding: 2px 0;
+}
+
+.notice-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.notice-line .tag {
+  flex: none;
+}
+
+.notice-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.notice-line time {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted-fg);
+  opacity: 0.75;
+}
+
+
 .turn-toggle {
   display: flex;
   align-items: center;

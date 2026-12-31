@@ -56,6 +56,36 @@ pub struct SessionSnapshot {
 struct Shared {
     snapshot: SessionSnapshot,
     conn: Option<Connection>,
+    /// 运行中提交、下一轮才应用到 live 连接的选择项（快照展示以它为准）。
+    pending: Option<PendingSelection>,
+}
+
+/// 把 pending 选择盖到快照上：live 通知里带回来的仍是旧值，不能让界面跳回去。
+fn overlay_pending_snapshot(shared: &mut Shared) {
+    let Some(pending) = shared.pending.clone() else {
+        return;
+    };
+    if let Some(config_id) = pending.config_id.as_deref() {
+        let mut thinking_level: Option<String> = None;
+        if let Some(option) = shared
+            .snapshot
+            .config_options
+            .iter_mut()
+            .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
+            && let Some(value) = pending.value.clone()
+        {
+            option["currentValue"] = value.clone();
+            if is_thinking_config_option(option) {
+                thinking_level = value.as_str().map(str::to_string);
+            }
+        }
+        if let Some(level) = thinking_level {
+            shared.snapshot.current_mode = Some(level);
+        }
+    }
+    if let Some(mode_id) = pending.mode_id.as_deref() {
+        shared.snapshot.current_mode = Some(mode_id.to_string());
+    }
 }
 
 pub struct SessionManager {
@@ -223,6 +253,7 @@ impl SessionManager {
                 ..Default::default()
             },
             conn: None,
+            pending: None,
         }));
         let task_id_owned = task_id.to_string();
         let shared_for_worker = shared.clone();
@@ -297,6 +328,20 @@ impl SessionManager {
         value: Value,
     ) -> Result<Value> {
         let handle = self.actor_handle(task_id, kind);
+        // 正在跑本轮时 worker 卡在 process_turn 里，排队的 SetConfig 只能等整轮结束才回包；
+        // 改为立即落盘成 pending，下一轮开始前再应用。
+        if is_actor_busy(&handle.shared) {
+            return queue_selection(
+                task_dir,
+                kind,
+                Some(config_id),
+                Some(&value),
+                None,
+                &handle.shared,
+                &self.events,
+                task_id,
+            );
+        }
         let (tx, rx) = oneshot::channel();
         handle
             .tx
@@ -318,6 +363,18 @@ impl SessionManager {
         mode_id: &str,
     ) -> Result<Value> {
         let handle = self.actor_handle(task_id, kind);
+        if is_actor_busy(&handle.shared) {
+            return queue_selection(
+                task_dir,
+                kind,
+                None,
+                None,
+                Some(mode_id),
+                &handle.shared,
+                &self.events,
+                task_id,
+            );
+        }
         let (tx, rx) = oneshot::channel();
         handle
             .tx
@@ -967,8 +1024,23 @@ pub struct PersistedSessionMeta {
     /// 规范化的思考等级（off/minimal/low/medium/high/max）：新会话建立后自动回放。
     #[serde(default)]
     pub thinking_level: Option<String>,
+    /// 运行中会话上改的配置/模式：先落盘，等这一轮结束、下一轮开始前由 ensure_live 应用并清除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingSelection>,
     #[serde(default)]
     pub updated_at: String,
+}
+
+/// 运行中会话上提交、尚未应用到 live 连接的选择项。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSelection {
+    #[serde(default)]
+    pub config_id: Option<String>,
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    pub mode_id: Option<String>,
 }
 
 fn meta_path(task_dir: &Path, kind: AgentKind) -> PathBuf {
@@ -1231,6 +1303,8 @@ fn persist_live_meta(live: &Live) {
     if live.capabilities_raw.is_some() {
         meta.capabilities = live.capabilities_raw.clone();
     }
+    // live 连接上还是旧值：若用户本轮途中改过选择项，重新盖回 meta，避免被这里写回旧值。
+    reapply_pending_selection(&mut meta);
     if let Some(level) = extract_thinking_level(
         &meta.config_options,
         &meta.modes,
@@ -1314,6 +1388,71 @@ fn update_meta_selection(
         "modes": meta.modes,
         "currentModeId": meta.current_mode,
     }))
+}
+
+/// 免询问权限模式下，各 CLI 的权限模式候选（名字不统一，按 id 忽略大小写匹配）：
+/// - codebuddy：`bypassPermissions`（`fullAccess` 兜底）；
+/// - opencode：`build`（全工具默认 agent；`plan` 是只读，不能用）；
+/// - pi：本身没有权限模式（其 `modes` 是思考等级，由 `is_thinking_modes` 排除），默认免询问。
+const BYPASS_MODE_IDS: [&str; 4] = ["bypasspermissions", "bypass", "fullaccess", "build"];
+
+/// 从 agent 返回的 modes 里挑出免询问权限模式的 id；pi 的思考等级列表返回 None。
+fn pick_bypass_mode(modes: &[Value]) -> Option<String> {
+    if modes.is_empty() || is_thinking_modes(modes) {
+        return None;
+    }
+    BYPASS_MODE_IDS.iter().find_map(|want| {
+        modes.iter().find_map(|mode| {
+            let id = mode.get("id").and_then(Value::as_str)?;
+            id.eq_ignore_ascii_case(want).then(|| id.to_string())
+        })
+    })
+}
+
+/// 权限模式由框架固定为免询问（bypass），不向用户暴露，也不接受手动切换；
+/// pi 的 modes 是思考等级（thinking），仍允许正常切换。
+fn guard_permission_mode(
+    modes: &[Value],
+    config_options: &[Value],
+    config_id: Option<&str>,
+    mode_id: Option<&str>,
+) -> Result<()> {
+    if modes.is_empty() || is_thinking_modes(modes) {
+        return Ok(());
+    }
+    let touches_mode_option = config_id
+        .map(|id| {
+            id.eq_ignore_ascii_case("mode")
+                || config_options
+                    .iter()
+                    .find(|opt| opt.get("id").and_then(Value::as_str) == Some(id))
+                    .map(is_mode_config_option)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if mode_id.is_some() || touches_mode_option {
+        bail!("权限模式固定为自动放行（免询问），不向用户暴露，不支持手动切换");
+    }
+    Ok(())
+}
+
+/// 启动/恢复会话后统一切换到免询问权限模式：失败只记录，不阻断本轮。
+async fn apply_bypass_mode(
+    live: &mut Live,
+    shared: &Arc<Mutex<Shared>>,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let Some(target) = pick_bypass_mode(&live.modes) else {
+        return;
+    };
+    if live.current_mode.as_deref() == Some(target.as_str()) {
+        return;
+    }
+    if let Err(err) = apply_mode(live, &target, shared, events, task_id, role).await {
+        eprintln!("[ACP] 切换到免询问权限模式 {target} 失败：{err:#}");
+    }
 }
 
 async fn restore_session_preferences(
@@ -1444,6 +1583,7 @@ fn sync_shared(shared: &Arc<Mutex<Shared>>, live: &Live, connected: bool) {
         snap.modes = live.modes.clone();
         snap.current_mode = live.current_mode.clone();
         snap.usage = live.usage.clone();
+        overlay_pending_snapshot(&mut guard);
     }
 }
 
@@ -1519,21 +1659,46 @@ async fn run_worker(
             } => {
                 let result = match live.as_mut() {
                     Some(l) => {
-                        apply_config_option(l, &config_id, value, &shared, &events, &task_id, role)
+                        if let Err(err) = guard_permission_mode(
+                            &l.modes,
+                            &l.config_options,
+                            Some(&config_id),
+                            None,
+                        ) {
+                            Err(err)
+                        } else {
+                            apply_config_option(
+                                l, &config_id, value, &shared, &events, &task_id, role,
+                            )
                             .await
+                        }
                     }
                     None => {
                         // 会话空闲/后端重启后也能先改配置，落盘后等下次连接自动生效。
-                        update_idle_selection(
-                            &task_dir,
-                            role,
-                            Some(&config_id),
-                            Some(&value),
-                            None,
-                            &shared,
-                            &events,
-                            &task_id,
-                        )
+                        let guard = read_session_meta(&task_dir, role)
+                            .map(|meta| {
+                                guard_permission_mode(
+                                    &meta.modes,
+                                    &meta.config_options,
+                                    Some(&config_id),
+                                    None,
+                                )
+                            })
+                            .unwrap_or(Ok(()));
+                        if let Err(err) = guard {
+                            Err(err)
+                        } else {
+                            update_idle_selection(
+                                &task_dir,
+                                role,
+                                Some(&config_id),
+                                Some(&value),
+                                None,
+                                &shared,
+                                &events,
+                                &task_id,
+                            )
+                        }
                     }
                 };
                 let _ = reply.send(result);
@@ -1544,17 +1709,41 @@ async fn run_worker(
                 reply,
             } => {
                 let result = match live.as_mut() {
-                    Some(l) => apply_mode(l, &mode_id, &shared, &events, &task_id, role).await,
-                    None => update_idle_selection(
-                        &task_dir,
-                        role,
-                        None,
-                        None,
-                        Some(&mode_id),
-                        &shared,
-                        &events,
-                        &task_id,
-                    ),
+                    Some(l) => {
+                        if let Err(err) =
+                            guard_permission_mode(&l.modes, &l.config_options, None, Some(&mode_id))
+                        {
+                            Err(err)
+                        } else {
+                            apply_mode(l, &mode_id, &shared, &events, &task_id, role).await
+                        }
+                    }
+                    None => {
+                        let guard = read_session_meta(&task_dir, role)
+                            .map(|meta| {
+                                guard_permission_mode(
+                                    &meta.modes,
+                                    &meta.config_options,
+                                    None,
+                                    Some(&mode_id),
+                                )
+                            })
+                            .unwrap_or(Ok(()));
+                        if let Err(err) = guard {
+                            Err(err)
+                        } else {
+                            update_idle_selection(
+                                &task_dir,
+                                role,
+                                None,
+                                None,
+                                Some(&mode_id),
+                                &shared,
+                                &events,
+                                &task_id,
+                            )
+                        }
+                    }
                 };
                 let _ = reply.send(result);
             }
@@ -1777,6 +1966,8 @@ async fn ensure_live(
     let live_ref = live.as_mut().unwrap();
     apply_model_if_needed(live_ref, job, shared, events, task_id, role).await;
     restore_session_preferences(live_ref, saved_meta.as_ref(), shared, events, task_id, role).await;
+    apply_pending_selection(live_ref, saved_meta.as_ref(), shared, events, task_id, role).await;
+    apply_bypass_mode(live_ref, shared, events, task_id, role).await;
     persist_live_meta(live_ref);
     if !live_ref.brief_delivered && !job.brief.trim().is_empty() {
         deliver_brief_via_prompt(live_ref, &job.brief, shared, events, task_id, role).await?;
@@ -1831,11 +2022,14 @@ async fn start_live(
     role: AgentKind,
 ) -> Result<Live> {
     let (resolved, args) = resolve_acp_command(&job.agent_cfg, job.cli)?;
-    job.reporter.info(&format!(
-        "启动 {} ACP agent（{}）",
-        role.label(),
-        command::describe(&resolved, &args)
-    ));
+    job.reporter.info_agent(
+        role.id(),
+        &format!(
+            "启动 {} ACP agent（{}）",
+            role.label(),
+            command::describe(&resolved, &args)
+        ),
+    );
     let log_path = job.logs_dir.join(format!("acp-{}.jsonl", role.id()));
     let stderr_path = job.logs_dir.join(format!("acp-{}.stderr.log", role.id()));
     let cwd = match role {
@@ -1875,17 +2069,20 @@ async fn start_live(
     live.caps = Caps::from_init(&init);
     live.agent_info = init.get("agentInfo").cloned();
     live.capabilities_raw = init.get("agentCapabilities").cloned();
-    job.reporter.info(&format!(
-        "{} ACP 已连接：{}（load={} resume={} systemPrompt={}）",
-        role.label(),
-        init.get("agentInfo")
-            .and_then(|info| info.get("title").or_else(|| info.get("name")))
-            .and_then(Value::as_str)
-            .unwrap_or("agent"),
-        live.caps.load_session,
-        live.caps.resume,
-        live.caps.system_prompt
-    ));
+    job.reporter.info_agent(
+        role.id(),
+        &format!(
+            "{} ACP 已连接：{}（load={} resume={} systemPrompt={}）",
+            role.label(),
+            init.get("agentInfo")
+                .and_then(|info| info.get("title").or_else(|| info.get("name")))
+                .and_then(Value::as_str)
+                .unwrap_or("agent"),
+            live.caps.load_session,
+            live.caps.resume,
+            live.caps.system_prompt
+        ),
+    );
 
     let cwd_text = cwd.display().to_string();
     let mut resumed = false;
@@ -1918,11 +2115,14 @@ async fn start_live(
                     resumed = true;
                 }
                 Err(err) => {
-                    job.reporter.warn(&format!(
-                        "恢复 {} 会话 {old_id} 失败，将新建会话：{}",
-                        role.label(),
-                        err.describe()
-                    ));
+                    job.reporter.warn_agent(
+                        role.id(),
+                        &format!(
+                            "恢复 {} 会话 {old_id} 失败，将新建会话：{}",
+                            role.label(),
+                            err.describe()
+                        ),
+                    );
                 }
             }
         } else if live.caps.load_session {
@@ -1948,11 +2148,14 @@ async fn start_live(
                 }
                 Err(err) => {
                     live.replaying = false;
-                    job.reporter.warn(&format!(
-                        "加载 {} 会话 {old_id} 失败，将新建会话：{}",
-                        role.label(),
-                        err.describe()
-                    ));
+                    job.reporter.warn_agent(
+                        role.id(),
+                        &format!(
+                            "加载 {} 会话 {old_id} 失败，将新建会话：{}",
+                            role.label(),
+                            err.describe()
+                        ),
+                    );
                 }
             }
         }
@@ -2046,6 +2249,20 @@ fn session_lifecycle_params(caps: &Caps, brief: &str, cwd: &str) -> Value {
 fn is_model_config_option(opt: &Value) -> bool {
     opt.get("category").and_then(Value::as_str) == Some("model")
         || opt.get("id").and_then(Value::as_str) == Some("model")
+}
+
+fn is_mode_config_option(opt: &Value) -> bool {
+    let id = opt
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let category = opt
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    id == "mode" || category == "mode"
 }
 
 /// 把 codebuddy 等 agent 返回的 `models.availableModels` 合成一个 model 配置项，
@@ -2478,6 +2695,7 @@ pub async fn probe_session_capabilities(
             agent_info: init.get("agentInfo").cloned(),
             capabilities: init.get("agentCapabilities").cloned(),
             thinking_level: None,
+            pending: None,
             updated_at: timestamp(),
         };
         // 与已连接会话保持同一套同步规则：思考等级优先取 config option，并回填 mode。
@@ -2724,15 +2942,19 @@ async fn apply_model_if_needed(
                 .await
             {
                 Ok(_) => live.applied_model = Some(model.to_string()),
-                Err(err) => job
-                    .reporter
-                    .warn(&format!("设置 {} 模型 {model} 失败：{err:#}", role.label())),
+                Err(err) => job.reporter.warn_agent(
+                    role.id(),
+                    &format!("设置 {} 模型 {model} 失败：{err:#}", role.label()),
+                ),
             }
         } else {
-            job.reporter.warn(&format!(
-                "模型 {model} 不在 {} ACP 可选列表中，使用 agent 当前模型",
-                role.label()
-            ));
+            job.reporter.warn_agent(
+                role.id(),
+                &format!(
+                    "模型 {model} 不在 {} ACP 可选列表中，使用 agent 当前模型",
+                    role.label()
+                ),
+            );
             live.applied_model = Some(model.to_string());
         }
     }
@@ -2779,6 +3001,7 @@ async fn apply_config_option(
         }
         sync_thinking_views(live);
         persist_live_meta(live);
+        clear_pending_selection(shared, &live.task_dir, live.role);
         sync_shared(shared, live, true);
         let updated = config_payload(live, &res);
         emit(events, task_id, role, "config", updated.clone());
@@ -2812,6 +3035,7 @@ async fn apply_config_option(
     }
     sync_thinking_views(live);
     persist_live_meta(live);
+    clear_pending_selection(shared, &live.task_dir, live.role);
     sync_shared(shared, live, true);
     let updated = config_payload(live, &res);
     emit(events, task_id, role, "config", updated.clone());
@@ -2827,6 +3051,113 @@ fn config_payload(live: &Live, raw_result: &Value) -> Value {
     })
 }
 
+fn reapply_pending_selection(meta: &mut PersistedSessionMeta) {
+    if let Some(pending) = meta.pending.clone() {
+        let _ = update_meta_selection(
+            meta,
+            pending.config_id.as_deref(),
+            pending.value.as_ref(),
+            pending.mode_id.as_deref(),
+        );
+    }
+}
+
+fn is_actor_busy(shared: &Arc<Mutex<Shared>>) -> bool {
+    shared
+        .lock()
+        .map(|guard| {
+            matches!(guard.snapshot.status.as_str(), "running" | "connecting")
+                || guard.snapshot.queued > 0
+        })
+        .unwrap_or(false)
+}
+
+/// 会话正在跑本轮时改配置/模式：不排队等本轮结束，直接落盘记成 pending，
+/// 立即返回并更新快照；下一轮开始前由 `apply_pending_selection` 发给 agent 生效。
+#[allow(clippy::too_many_arguments)]
+fn queue_selection(
+    task_dir: &Path,
+    role: AgentKind,
+    config_id: Option<&str>,
+    value: Option<&Value>,
+    mode_id: Option<&str>,
+    shared: &Arc<Mutex<Shared>>,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+) -> Result<Value> {
+    let mut meta = read_session_meta(task_dir, role)
+        .ok_or_else(|| anyhow!("会话尚未建立，也没有可用的会话配置记录"))?;
+    let mut payload = update_meta_selection(&mut meta, config_id, value, mode_id)?;
+    let pending = PendingSelection {
+        config_id: config_id.map(str::to_string),
+        value: value.cloned(),
+        mode_id: mode_id.map(str::to_string),
+    };
+    meta.pending = Some(pending.clone());
+    write_session_meta(task_dir, role, &meta);
+    if let Ok(mut guard) = shared.lock() {
+        guard.snapshot.config_options = meta.config_options.clone();
+        guard.snapshot.modes = meta.modes.clone();
+        guard.snapshot.current_mode = meta.current_mode.clone();
+        guard.pending = Some(pending);
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("pending".to_string(), json!(true));
+        obj.insert("applied".to_string(), json!(false));
+    }
+    emit(events, task_id, role, "config", payload.clone());
+    Ok(payload)
+}
+
+async fn apply_pending_selection(
+    live: &mut Live,
+    meta: Option<&PersistedSessionMeta>,
+    shared: &Arc<Mutex<Shared>>,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let Some(pending) = meta.and_then(|m| m.pending.clone()) else {
+        return;
+    };
+    if let Some(config_id) = pending.config_id.as_deref() {
+        let value = pending.value.clone().unwrap_or(Value::Null);
+        let current = live
+            .config_options
+            .iter()
+            .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
+            .and_then(|opt| opt.get("currentValue"))
+            .cloned();
+        let model_already = config_id == "model" && live.applied_model.as_deref() == value.as_str();
+        if current.as_ref() != Some(&value) && !model_already {
+            if let Err(err) =
+                apply_config_option(live, config_id, value, shared, events, task_id, role).await
+            {
+                eprintln!("[ACP] 应用待生效配置 {config_id} 失败：{err:#}");
+            }
+        }
+    }
+    if let Some(mode_id) = pending.mode_id.as_deref()
+        && live.current_mode.as_deref() != Some(mode_id)
+        && let Err(err) = apply_mode(live, mode_id, shared, events, task_id, role).await
+    {
+        eprintln!("[ACP] 应用待生效模式 {mode_id} 失败：{err:#}");
+    }
+    clear_pending_selection(shared, &live.task_dir, live.role);
+}
+
+fn clear_pending_selection(shared: &Arc<Mutex<Shared>>, task_dir: &Path, role: AgentKind) {
+    if let Some(mut meta) = read_session_meta(task_dir, role)
+        && meta.pending.is_some()
+    {
+        meta.pending = None;
+        write_session_meta(task_dir, role, &meta);
+    }
+    if let Ok(mut guard) = shared.lock() {
+        guard.pending = None;
+    }
+}
+
 fn update_idle_selection(
     task_dir: &Path,
     role: AgentKind,
@@ -2840,11 +3171,13 @@ fn update_idle_selection(
     let mut meta = read_session_meta(task_dir, role)
         .ok_or_else(|| anyhow!("会话尚未建立，也没有可用的会话配置记录"))?;
     let updated = update_meta_selection(&mut meta, config_id, value, mode_id)?;
+    meta.pending = None;
     write_session_meta(task_dir, role, &meta);
     if let Ok(mut guard) = shared.lock() {
         guard.snapshot.config_options = meta.config_options.clone();
         guard.snapshot.modes = meta.modes.clone();
         guard.snapshot.current_mode = meta.current_mode.clone();
+        guard.pending = None;
     }
     emit(events, task_id, role, "config", updated.clone());
     Ok(updated)
@@ -2872,8 +3205,26 @@ async fn apply_mode(
         handle_incoming_quiet(live, note);
     }
     live.current_mode = Some(mode_id.to_string());
+    // 部分 agent（如 codebuddy）同时用顶层 modes 与 configOptions 的 mode 项描述同一个权限模式，
+    // 切换后同步两套视图，避免快照/落盘里出现「currentMode=bypassPermissions 但 mode 仍显示 plan」。
+    if let Some(option) = live
+        .config_options
+        .iter_mut()
+        .find(|opt| is_mode_config_option(opt))
+        && option
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .any(|item| item.get("value").and_then(Value::as_str) == Some(mode_id))
+            })
+            .unwrap_or(false)
+    {
+        option["currentValue"] = json!(mode_id);
+    }
     sync_thinking_views(live);
     persist_live_meta(live);
+    clear_pending_selection(shared, &live.task_dir, live.role);
     sync_shared(shared, live, true);
     let updated = config_payload(live, &res);
     emit(events, task_id, role, "config", updated.clone());
@@ -3496,6 +3847,7 @@ fn handle_update(
                 if let Ok(mut guard) = shared.lock() {
                     guard.snapshot.current_mode = live.current_mode.clone();
                     guard.snapshot.config_options = live.config_options.clone();
+                    overlay_pending_snapshot(&mut guard);
                 }
                 persist_live_meta(live);
                 emit(
@@ -3519,6 +3871,7 @@ fn handle_update(
                 if let Ok(mut guard) = shared.lock() {
                     guard.snapshot.config_options = live.config_options.clone();
                     guard.snapshot.current_mode = live.current_mode.clone();
+                    overlay_pending_snapshot(&mut guard);
                 }
                 persist_live_meta(live);
             }
@@ -4098,6 +4451,147 @@ mod tests {
         assert!(!truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn pending_selection_is_queued_while_busy_and_survives_live_persist() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-team-pending-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let thinking_options = vec![json!({
+            "type": "select",
+            "id": "thought_level",
+            "category": "thought_level",
+            "name": "Thinking",
+            "currentValue": "medium",
+            "options": [
+                {"value": "low", "name": "Thinking: low"},
+                {"value": "medium", "name": "Thinking: medium"},
+                {"value": "high", "name": "Thinking: high"}
+            ]
+        })];
+        let mut meta = PersistedSessionMeta {
+            config_options: thinking_options.clone(),
+            modes: vec![
+                json!({"id": "low", "name": "Thinking: low"}),
+                json!({"id": "medium", "name": "Thinking: medium"}),
+                json!({"id": "high", "name": "Thinking: high"}),
+            ],
+            current_mode: Some("medium".to_string()),
+            thinking_level: Some("medium".to_string()),
+            ..Default::default()
+        };
+        meta.updated_at = timestamp();
+        write_session_meta(&dir, AgentKind::Pm, &meta);
+
+        let shared = Arc::new(Mutex::new(Shared {
+            snapshot: SessionSnapshot {
+                status: "running".to_string(),
+                config_options: meta.config_options.clone(),
+                modes: meta.modes.clone(),
+                current_mode: meta.current_mode.clone(),
+                ..Default::default()
+            },
+            conn: None,
+            pending: None,
+        }));
+        let (events, _rx) = broadcast::channel(16);
+        assert!(is_actor_busy(&shared));
+
+        let payload = queue_selection(
+            &dir,
+            AgentKind::Pm,
+            Some("thought_level"),
+            Some(&json!("high")),
+            None,
+            &shared,
+            &events,
+            "task-1",
+        )
+        .unwrap();
+        assert_eq!(payload["pending"], true);
+        assert_eq!(payload["applied"], false);
+        assert_eq!(payload["currentModeId"], "high");
+        assert_eq!(payload["configOptions"][0]["currentValue"], "high");
+
+        let stored = read_session_meta(&dir, AgentKind::Pm).unwrap();
+        assert_eq!(stored.thinking_level.as_deref(), Some("high"));
+        assert_eq!(
+            stored.pending.as_ref().unwrap().config_id.as_deref(),
+            Some("thought_level")
+        );
+        assert_eq!(stored.pending.as_ref().unwrap().value, Some(json!("high")));
+        let snapshot = shared.lock().unwrap().snapshot.clone();
+        assert_eq!(snapshot.current_mode.as_deref(), Some("high"));
+        assert_eq!(snapshot.config_options[0]["currentValue"], "high");
+
+        // live 通知把旧配置写回快照时，pending 覆盖层保证界面仍显示用户刚选的新值。
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.snapshot.config_options = thinking_options.clone();
+            guard.snapshot.current_mode = Some("medium".to_string());
+            overlay_pending_snapshot(&mut guard);
+            assert_eq!(guard.snapshot.config_options[0]["currentValue"], "high");
+            assert_eq!(guard.snapshot.current_mode.as_deref(), Some("high"));
+            assert_eq!(
+                guard.pending.as_ref().unwrap().config_id.as_deref(),
+                Some("thought_level")
+            );
+        }
+
+        // 运行中的 live 连接仍是旧值：persist_live_meta 写回时不能把 pending 选择盖掉。
+        let mut disk = stored.clone();
+        disk.config_options = thinking_options;
+        disk.current_mode = Some("medium".to_string());
+        disk.thinking_level = Some("medium".to_string());
+        reapply_pending_selection(&mut disk);
+        assert_eq!(disk.config_options[0]["currentValue"], "high");
+        assert_eq!(disk.thinking_level.as_deref(), Some("high"));
+        assert_eq!(disk.current_mode.as_deref(), Some("high"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bypass_mode_selection_is_adapted_per_cli() {
+        let codebuddy = vec![
+            json!({"id": "default", "name": "Always Ask"}),
+            json!({"id": "plan", "name": "Plan"}),
+            json!({"id": "bypassPermissions", "name": "Bypass Permissions"}),
+        ];
+        assert_eq!(
+            pick_bypass_mode(&codebuddy).as_deref(),
+            Some("bypassPermissions")
+        );
+        let opencode = vec![
+            json!({"id": "build", "name": "Build"}),
+            json!({"id": "plan", "name": "Plan"}),
+        ];
+        assert_eq!(pick_bypass_mode(&opencode).as_deref(), Some("build"));
+        // pi 的 modes 是思考等级，不是权限模式，不参与 bypass 切换。
+        let pi = vec![
+            json!({"id": "low", "name": "Thinking: low"}),
+            json!({"id": "high", "name": "Thinking: high"}),
+        ];
+        assert_eq!(pick_bypass_mode(&pi), None);
+        assert_eq!(pick_bypass_mode(&[]), None);
+    }
+
+    #[test]
+    fn manual_permission_mode_switching_is_rejected_but_thinking_is_allowed() {
+        let codebuddy = vec![json!({"id": "plan"}), json!({"id": "bypassPermissions"})];
+        let options = vec![json!({"id": "mode", "category": "mode"})];
+        assert!(guard_permission_mode(&codebuddy, &options, None, Some("plan")).is_err());
+        assert!(guard_permission_mode(&codebuddy, &options, Some("mode"), None).is_err());
+        assert!(guard_permission_mode(&codebuddy, &options, Some("model"), None).is_ok());
+        let pi = vec![json!({"id": "low"}), json!({"id": "high"})];
+        assert!(guard_permission_mode(&pi, &[], None, Some("high")).is_ok());
+    }
+
     #[test]
     fn thinking_meta_syncs_config_option_and_modes() {
         let dir = std::env::temp_dir().join(format!("ai-team-meta-test-{}", std::process::id()));

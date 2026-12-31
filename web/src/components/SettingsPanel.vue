@@ -5,10 +5,18 @@ import {
   type AgentSettings,
   type AppConfig,
   type CliKind,
-  type ModelInfo,
 } from '../api'
 import ModelCombobox from './ModelCombobox.vue'
 import SkillManager from './SkillManager.vue'
+import {
+  MODEL_LIST_CLIS,
+  MODEL_LIST_LABELS,
+  ensureModelList,
+  modelListFetchedAt as fetchedAt,
+  modelListRefreshing as refreshing,
+  modelLists,
+  refreshModelList,
+} from '../modelCatalog'
 
 const props = defineProps<{
   /** 打开时停在哪个页签：右栏「去设置管理」要直接落到技能管理。 */
@@ -35,91 +43,49 @@ const pm = reactive<RoleForm>({ cli: 'pi', model: '' })
 const dev = reactive<RoleForm>({ cli: 'codebuddy', model: '' })
 const test = reactive<RoleForm>({ cli: 'codebuddy', model: '' })
 
-// 各 CLI 的可选模型列表：打开弹窗不自动拉取，由用户点「刷新」按钮按需获取；
-// 获取结果存 localStorage（按 CLI 类型），下次打开直接可用。拉取失败不影响手输。
-const CLIS: CliKind[] = ['pi', 'codebuddy', 'opencode']
-const STORAGE_KEY = 'ai-team-model-lists'
+// 模型列表与会话弹层共用 modelCatalog 的响应式缓存：没有缓存或过了每日刷新时间
+// 就后台自动拉取一次，拉完自动更新这里；手动点「刷新」时显示对应提示。
+const CLI_LABELS = MODEL_LIST_LABELS
+const CLI_OPTIONS: Array<{ value: CliKind; label: string }> = MODEL_LIST_CLIS.map((value) => ({
+  value,
+  label: CLI_LABELS[value],
+}))
 
-const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [], opencode: [] })
-const fetchedAt = reactive<Record<CliKind, string>>({ pi: '', codebuddy: '', opencode: '' })
-const refreshing = reactive<Record<CliKind, boolean>>({
-  pi: false,
-  codebuddy: false,
-  opencode: false,
+const manualModelsHint = ref('')
+const modelsHint = computed(() => {
+  if (manualModelsHint.value) return manualModelsHint.value
+  const missing = MODEL_LIST_CLIS.filter((cli) => modelLists[cli].length === 0)
+  if (missing.length === MODEL_LIST_CLIS.length) {
+    return '模型列表尚未获取：点击模型框右侧的 ↻ 按钮获取可用列表，也可直接手动输入。'
+  }
+  const parts = MODEL_LIST_CLIS.filter((cli) => fetchedAt[cli]).map((cli) => `${cli} ${fetchedAt[cli]}`)
+  return parts.length ? `模型列表上次获取：${parts.join('，')}；点击 ↻ 可重新获取。` : ''
 })
-const modelsHint = ref('')
 
-const CLI_LABELS: Record<CliKind, string> = {
-  pi: 'Pi',
-  codebuddy: 'CodeBuddy',
-  opencode: 'OpenCode',
-}
-
-function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt: string }>> {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
-  } catch {
-    return {}
-  }
-}
-
-function applyStored() {
-  const stored = readStored()
-  for (const cli of CLIS) {
-    const entry = stored[cli]
-    if (entry?.list?.length) {
-      modelLists[cli] = entry.list
-      fetchedAt[cli] = entry.fetchedAt
-    }
-  }
-  updateHint()
-}
-
-function persistStored(cli: CliKind) {
-  const stored = readStored()
-  stored[cli] = { list: modelLists[cli], fetchedAt: fetchedAt[cli] }
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
-  } catch {
-    // localStorage 不可用（隐私模式等）就不持久化，本次会话内仍可用。
-  }
+function ensureRoleModels() {
+  ensureModelList(pm.cli)
+  ensureModelList(dev.cli)
+  ensureModelList(test.cli)
 }
 
 async function refreshModels(role: 'pm' | 'dev' | 'test') {
   const cli = role === 'pm' ? pm.cli : role === 'dev' ? dev.cli : test.cli
   if (refreshing[cli]) return
-  refreshing[cli] = true
-  modelsHint.value = `正在获取 ${CLI_LABELS[cli]} 的可用模型列表…`
+  manualModelsHint.value = `正在获取 ${CLI_LABELS[cli]} 的可用模型列表…`
   try {
-    // refresh=true：跳过服务端缓存，真正重新执行 CLI 命令
-    const list = await api.listModels(cli, true)
-    modelLists[cli] = list
-    fetchedAt[cli] = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    persistStored(cli)
-    modelsHint.value = `已刷新${role === 'pm' ? ' PM' : role === 'dev' ? ' 开发' : ' 测试'}（${cli}）的模型列表：共 ${list.length} 个。`
+    const list = await refreshModelList(cli)
+    manualModelsHint.value = `已刷新${role === 'pm' ? ' PM' : role === 'dev' ? ' 开发' : ' 测试'}（${cli}）的模型列表：共 ${list.length} 个。`
   } catch (err) {
-    modelsHint.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入模型标识）`
-  } finally {
-    refreshing[cli] = false
+    manualModelsHint.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入模型标识）`
   }
 }
 
-function updateHint() {
-  const missing = CLIS.filter((cli) => modelLists[cli].length === 0)
-  if (missing.length === CLIS.length) {
-    modelsHint.value = '模型列表尚未获取：点击模型框右侧的 ↻ 按钮获取可用列表，也可直接手动输入。'
-    return
-  }
-  const parts = CLIS.filter((cli) => fetchedAt[cli]).map((cli) => `${cli} ${fetchedAt[cli]}`)
-  modelsHint.value = parts.length
-    ? `模型列表上次获取：${parts.join('，')}；点击 ↻ 可重新获取。`
-    : ''
-}
-
-const CLI_OPTIONS: Array<{ value: CliKind; label: string }> = CLIS.map((value) => ({
-  value,
-  label: CLI_LABELS[value],
-}))
+watch(
+  [() => pm.cli, () => dev.cli, () => test.cli],
+  () => {
+    if (!loading.value) ensureRoleModels()
+  },
+)
 
 const PM_HINTS: Record<CliKind, string> = {
   pi: 'PM 使用 Pi：固定会话 ID，全程记得讨论与文档上下文。',
@@ -146,7 +112,7 @@ function hint(role: 'pm' | 'dev' | 'test'): string {
 }
 
 function fill(target: RoleForm, source: AgentSettings) {
-  target.cli = CLIS.includes(source.cli) ? source.cli : 'pi'
+  target.cli = MODEL_LIST_CLIS.includes(source.cli) ? source.cli : 'pi'
   target.model = source.model?.trim() ?? ''
 }
 
@@ -160,7 +126,7 @@ async function load() {
     fill(test, config.test)
     configPath.value = config.path
     settingsDb.value = config.settingsDb
-    applyStored()
+    ensureRoleModels()
   } catch (err) {
     error.value = (err as Error).message
   } finally {

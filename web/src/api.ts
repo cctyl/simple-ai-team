@@ -180,8 +180,16 @@ export interface Task {
   plan?: PlanInfo | null
   /** 各角色最近一次上下文用量（随任务详情常驻下发，角色标签开局就显示）。 */
   roleUsage?: { pm: RoleUsage | null; dev: RoleUsage | null; test: RoleUsage | null }
+  /** 各角色会话运行态与排队数（随任务详情常驻下发，不用加载角色快照）。 */
+  roleStatus?: { pm: RoleRuntime; dev: RoleRuntime; test: RoleRuntime }
   /** 提示词注入记录条数；徽标不用等「提示词」页签整表加载。 */
   promptCount?: number
+}
+
+/** 单个角色的会话运行态：`idle`/`connecting`/`running`/`error` + 排队数。 */
+export interface RoleRuntime {
+  status: string
+  queued?: number
 }
 
 /** 单个角色的上下文用量：只有 used / size 两个数字。 */
@@ -318,10 +326,12 @@ export interface RoleBubble {
   truncated?: boolean
 }
 
-/** 角色窗口一屏数据：按轮折叠的轨迹 + 气泡 + 增量游标。 */
+/** 角色窗口一屏数据：按轮折叠的轨迹 + 气泡 + 独立框架通知 + 增量游标。 */
 export interface RoleFeed {
   turns: RoleTurn[]
   bubbles: RoleBubble[]
+  /** 不属于任何轮次的框架通知（轮次之间的编排事件、会话建立等）：按时间独立渲染。 */
+  notices?: RoleStep[]
   /** 窗口内最大条目偏移：下一次增量轮询的 afterOffset。 */
   endOffset: number
   /** 窗口内最小条目偏移：向上翻更早轮次的 beforeOffset。 */
@@ -332,7 +342,7 @@ export interface RoleFeed {
   hasMore: boolean
 }
 
-/** 一轮步骤的一页（默认 50 条）：展开/翻页时才向 /steps 取这一页。 */
+/** 一轮步骤的一页（默认 20 条）：展开/翻页时才向 /steps 取这一页。 */
 export interface RoleStepWindow {
   offset: number
   total: number
@@ -346,7 +356,7 @@ export interface RoleFeedState {
   feed: RoleFeed
   /** 正在向上翻更早的轮次。 */
   loadingOlder: boolean
-  /** 每轮当前展示的步骤页（按 turnId 存，默认 50 条一页）。 */
+  /** 每轮当前展示的步骤页（按 turnId 存，默认 20 条一页）。 */
   stepWindows: Record<string, RoleStepWindow>
 }
 
@@ -502,6 +512,14 @@ export interface ModelInfo {
   context?: string
   thinking?: boolean
   images?: boolean
+}
+
+/** `/api/models/events` 推送的单份模型列表快照。 */
+export interface ModelListSnapshot {
+  cli: CliKind
+  models: ModelInfo[]
+  fetchedAt: string
+  updatedAt: number
 }
 
 /** 技能来源：全局库复制而来（global），或项目级原生存放（project）。 */
@@ -750,13 +768,13 @@ export const api = {
     const query = params.toString()
     return request<RoleFeed>(`/tasks/${id}/sessions/${role}/turns${query ? `?${query}` : ''}`)
   },
-  /** 展开单轮/翻步骤页：只取该轮的一页步骤（默认 50 条）。 */
+  /** 展开单轮/翻步骤页：只取该轮的一页步骤（默认 20 条）。 */
   getRoleTurnSteps: (
     id: string,
     role: RoleKey,
     turnId: string,
     offset?: number,
-    limit = 50,
+    limit = 20,
   ) => {
     const query = new URLSearchParams({
       turn: turnId,
@@ -796,6 +814,8 @@ export const api = {
         configOptions?: SessionConfigOption[]
         modes?: SessionModeOption[]
         currentModeId?: string | null
+        /** 角色正在跑本轮：选择已保存，下一轮开始前生效。 */
+        pending?: boolean
       }
     }>(`/tasks/${id}/sessions/${role}/config`, {
       method: 'POST',

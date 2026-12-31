@@ -38,13 +38,13 @@ pub struct TimelineEvent {
 }
 
 impl TimelineEvent {
-    /// 是否框架事件：阶段标题与调度器信息/警告/错误（`agent` 为 `None`）。
+    /// 是否框架事件：阶段标题与调度器信息/警告/错误（含带角色归属的 `调度器@dev`）。
     ///
-    /// 角色动作（旧时间线里的 `[pm]` / `[dev]` / `[test]` 行）不算：角色过程只以
-    /// ACP transcript 为准，`/activity`、`recent_timeline`、`event_count` 一律只认
-    /// 框架事件，保证 SSE 序号与分页下标仍对得上旧时间线。
+    /// 角色动作（旧时间线里的 `[pm]` / `[dev]` / `[test]` 行）不算：那是旧时间线的
+    /// 「角色过程」，角色过程只以 ACP transcript 为准，`/activity`、`recent_timeline`、
+    /// `event_count` 一律只认框架事件，保证 SSE 序号与分页下标仍对得上旧时间线。
     pub fn is_framework_event(&self) -> bool {
-        self.agent.is_none()
+        matches!(self.kind.as_str(), "stage" | "info" | "warn" | "error")
     }
 }
 
@@ -143,11 +143,18 @@ pub fn parse_line(line: &str, task_id: &str) -> Option<TimelineEvent> {
         Some((tag, text)) => (tag, text),
         None => ("调度器", body),
     };
-    let (kind, agent) = match tag {
-        "调度器" => ("info", None),
-        "警告" => ("warn", None),
-        "错误" => ("error", None),
-        other => ("action", Some(other.to_string())),
+    // `调度器@dev` 这类带角色归属的调度器行：kind 与无归属行一致（仍是框架事件），
+    // `agent` 记录事件涉及的角色（pm/dev/test），读取侧按角色过滤下发窗口。
+    let (kind, agent) = match tag.split_once('@') {
+        Some(("调度器", agent)) => ("info", Some(agent.to_string())),
+        Some(("警告", agent)) => ("warn", Some(agent.to_string())),
+        Some(("错误", agent)) => ("error", Some(agent.to_string())),
+        _ => match tag {
+            "调度器" => ("info", None),
+            "警告" => ("warn", None),
+            "错误" => ("error", None),
+            other => ("action", Some(other.to_string())),
+        },
     };
     let (text, detail) = split_detail(body);
     Some(TimelineEvent {
@@ -370,39 +377,46 @@ impl Reporter {
 
     /// 调度器的一般信息。
     pub fn info(&self, msg: &str) {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        self.console_line(&format!("[调度器] {msg}"));
-        self.record(
-            &format!("- {now} [调度器] {msg}\n"),
-            &format!("[{now}] [调度器] {msg}\n"),
-        );
-        self.emit("info", None, msg, None);
+        self.log_kind("info", "[调度器]", None, msg);
+    }
+
+    /// 角色归属的信息：只与某一个角色（pm/dev/test）相关的编排动作。
+    ///
+    /// 落盘为 `[调度器@dev]`，读取侧解析出 `agent`；`/turns` 只把它下发到
+    /// 该角色的窗口，别的角色窗口不再被「PM 检查结论」这类事件刷屏。
+    pub fn info_agent(&self, agent: &str, msg: &str) {
+        self.log_kind("info", &format!("[调度器@{agent}]"), Some(agent), msg);
     }
 
     pub fn warn(&self, msg: &str) {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        self.console_line(&format!("[警告] {msg}"));
-        self.record(
-            &format!("- {now} [警告] {msg}\n"),
-            &format!("[{now}] [警告] {msg}\n"),
-        );
-        self.emit("warn", None, msg, None);
+        self.log_kind("warn", "[警告]", None, msg);
+    }
+
+    pub fn warn_agent(&self, agent: &str, msg: &str) {
+        self.log_kind("warn", &format!("[警告@{agent}]"), Some(agent), msg);
     }
 
     pub fn error(&self, msg: &str) {
+        self.log_kind("error", "[错误]", None, msg);
+    }
+
+    /// 写一行调度器事件：`tag` 是 `[调度器]` / `[调度器@dev]` 这类前缀。
+    fn log_kind(&self, kind: &str, tag: &str, agent: Option<&str>, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        self.console_line(&format!("[错误] {msg}"));
+        self.console_line(&format!("{tag} {msg}"));
         self.record(
-            &format!("- {now} [错误] {msg}\n"),
-            &format!("[{now}] [错误] {msg}\n"),
+            &format!("- {now} {tag} {msg}\n"),
+            &format!("[{now}] {tag} {msg}\n"),
         );
-        self.emit("error", None, msg, None);
+        self.emit(kind, agent, msg, None);
     }
 
     // 角色（PM/开发/测试）的思考与工具调用不再写 timeline.md：角色过程只以
-    // ACP transcript（sessions/<role>.jsonl）为准。时间线只保留上面的阶段标题与
-    // 调度器信息/警告/错误这些框架事件；旧时间线里遗留的 [pm]/[dev]/[test] 动作行
-    // 由读取侧过滤（见 [`TimelineEvent::is_framework_event`]），解析仍兼容。
+    // ACP transcript（sessions/<role>.jsonl）为准。时间线保留阶段标题与调度器
+    // 信息/警告/错误这些框架事件；只与单个角色相关的编排动作由调度器用
+    // `[调度器@dev]` 落盘带归属，`/turns` 按角色过滤下发。旧时间线里遗留的
+    // [pm]/[dev]/[test] 动作行由读取侧过滤（见 [`TimelineEvent::is_framework_event`]），
+    // 解析仍兼容。
 
     /// 对话文件（`chat.jsonl`）刚被追加了一条消息。
     ///
@@ -544,6 +558,71 @@ mod tests {
             evening.at < after_midnight.at,
             "跨天必须按完整日期时间排序，而不是只比时刻"
         );
+    }
+
+    /// 角色归属行（`[调度器@dev]`）：kind 与无归属行一致（仍是框架事件、占用同一
+    /// 序号坐标系），`agent` 记录事件涉及的角色，供 `/turns` 按角色过滤下发。
+    /// 旧时间线的角色动作行（kind=action）仍不算框架事件。
+    #[test]
+    fn parses_role_attributed_scheduler_lines() {
+        let info = parse_line(
+            "- 2026-12-31 14:33:01 [调度器@pm] PM 检查结论：通过",
+            "task-1",
+        )
+        .expect("归属信息行应解析");
+        assert_eq!(info.kind, "info");
+        assert_eq!(info.agent.as_deref(), Some("pm"));
+        assert_eq!(info.text, "PM 检查结论：通过");
+        assert!(info.is_framework_event(), "归属行仍占框架事件坐标系");
+
+        let warn = parse_line(
+            "- 2026-12-31 14:33:02 [警告@dev] 启动开发 agent 失败",
+            "task-1",
+        )
+        .expect("归属警告行应解析");
+        assert_eq!(warn.kind, "warn");
+        assert_eq!(warn.agent.as_deref(), Some("dev"));
+        assert!(warn.is_framework_event());
+
+        let error = parse_line("- 2026-12-31 14:33:03 [错误@test] 测试会话已崩溃", "task-1")
+            .expect("归属错误行应解析");
+        assert_eq!(error.kind, "error");
+        assert_eq!(error.agent.as_deref(), Some("test"));
+        assert!(error.is_framework_event());
+
+        // 旧时间线的角色动作行：kind=action，不算框架事件（不进角色窗口坐标）。
+        let action = parse_line("- 2026-12-31 14:33:04 [dev] 旧时间线动作行", "task-1")
+            .expect("旧动作行应解析");
+        assert_eq!(action.kind, "action");
+        assert!(!action.is_framework_event());
+    }
+
+    /// 角色归属的落盘形状：写出的 markdown 行带 `@` 标签，控制台与 scheduler.log
+    /// 同步留痕，总线事件带 agent。
+    #[test]
+    fn writes_role_attributed_lines_consistently() {
+        let dir = temp_dir("agent-tag");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let reporter = Reporter::with_bus(&dir, "task-1", bus.clone()).unwrap();
+
+        reporter.info_agent("pm", "PM 检查用时 206 秒");
+        reporter.warn_agent("dev", "开发会话恢复失败");
+
+        let e1 = rx.try_recv().expect("应收到第一条事件");
+        assert_eq!(e1.agent.as_deref(), Some("pm"));
+        assert_eq!(e1.kind, "info");
+        let e2 = rx.try_recv().expect("应收到第二条事件");
+        assert_eq!(e2.agent.as_deref(), Some("dev"));
+        assert_eq!(e2.kind, "warn");
+
+        let timeline = std::fs::read_to_string(dir.join("timeline.md")).unwrap();
+        assert!(timeline.contains("[调度器@pm] PM 检查用时 206 秒"));
+        assert!(timeline.contains("[警告@dev] 开发会话恢复失败"));
+        let scheduler = std::fs::read_to_string(dir.join("scheduler.log")).unwrap();
+        assert!(scheduler.contains("[调度器@pm]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 实时 SSE 事件与 `/activity` 历史事件必须同一格式：都带完整日期，前端才能把

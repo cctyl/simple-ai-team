@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { api, type AgentPatch, type CliKind, type ModelInfo, type Task } from '../api'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { api, type AgentPatch, type CliKind, type Task } from '../api'
 import ModelCombobox from './ModelCombobox.vue'
+import {
+  ensureModelList,
+  modelListRefreshing as refreshing,
+  modelLists,
+  refreshModelList,
+} from '../modelCatalog'
 
 // 会话级的「模型 / agent」切换入口，挂在聊天输入框旁边。
 // 模型随时可改；agent（CLI 类型）只在会话还没开始聊天时可改——CLI 的会话记录
@@ -34,9 +40,6 @@ const CLIS: Array<{ value: CliKind; label: string }> = [
 ]
 const CLI_VALUES: CliKind[] = CLIS.map((item) => item.value)
 
-/** 与设置面板共用同一份模型列表缓存，避免重复执行 CLI 命令。 */
-const STORAGE_KEY = 'ai-team-model-lists'
-
 const rootEl = ref<HTMLDivElement | null>(null)
 const popEl = ref<HTMLDivElement | null>(null)
 const open = ref(false)
@@ -50,13 +53,6 @@ const testCli = ref<CliKind>('codebuddy')
 const pmModel = ref('')
 const devModel = ref('')
 const testModel = ref('')
-
-const modelLists = reactive<Record<CliKind, ModelInfo[]>>({ pi: [], codebuddy: [], opencode: [] })
-const refreshing = reactive<Record<CliKind, boolean>>({
-  pi: false,
-  codebuddy: false,
-  opencode: false,
-})
 
 /** 页面上可能还留着旧版本的 task 快照（字段缺失），缺字段时退回忙闲判断，别误报「正在执行」。 */
 const locked = computed(() => {
@@ -116,47 +112,13 @@ const compactDevTitle = computed(() => {
   return '压缩开发会话的上下文'
 })
 
-function readStored(): Partial<Record<CliKind, { list: ModelInfo[]; fetchedAt?: string }>> {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
-  } catch {
-    return {}
-  }
-}
-
-function loadStored() {
-  const stored = readStored()
-  for (const cli of CLI_VALUES) {
-    const entry = stored[cli]
-    if (entry?.list?.length) modelLists[cli] = entry.list
-  }
-}
-
-function persist(cli: CliKind) {
-  const stored = readStored()
-  stored[cli] = {
-    list: modelLists[cli],
-    fetchedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-  }
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
-  } catch {
-    /* 隐私模式下存不了，本次会话内仍可用 */
-  }
-}
-
 async function refreshModels(cli: CliKind) {
-  if (refreshing[cli]) return
-  refreshing[cli] = true
   error.value = ''
   try {
     // refresh=true：跳过服务端 10 分钟缓存，真正重新执行 CLI 命令
-    modelLists[cli] = await api.listModels(cli, true)
-    persist(cli)
+    await refreshModelList(cli)
   } catch (err) {
     error.value = `模型列表获取失败：${(err as Error).message}（仍可手动输入）`
-  } finally {
-    refreshing[cli] = false
   }
 }
 
@@ -185,6 +147,20 @@ function applyTask(task: Task) {
   pmModel.value = roleModel(task.pmModel)
   devModel.value = roleModel(task.devModel)
   testModel.value = roleModel(task.testModel)
+  ensureRoleModels()
+}
+
+function ensureRoleModels() {
+  ensureModelList(pmCli.value)
+  ensureModelList(devCli.value)
+  ensureModelList(testCli.value)
+}
+
+function pickCli(role: 'pm' | 'dev' | 'test', cli: CliKind) {
+  if (role === 'pm') pmCli.value = cli
+  else if (role === 'dev') devCli.value = cli
+  else testCli.value = cli
+  ensureModelList(cli)
 }
 
 function syncFromTask() {
@@ -301,7 +277,6 @@ watch(
 )
 
 onMounted(() => {
-  loadStored()
   document.addEventListener('mousedown', onDocClick)
   window.addEventListener('resize', onReposition)
   window.addEventListener('scroll', onReposition, true)
@@ -387,7 +362,7 @@ onBeforeUnmount(() => {
               class="cli-opt"
               :class="{ on: pmCli === option.value }"
               :disabled="locked || saving"
-              @click="pmCli = option.value"
+              @click="pickCli('pm', option.value)"
             >
               {{ option.label }}
             </button>
@@ -425,7 +400,7 @@ onBeforeUnmount(() => {
               class="cli-opt"
               :class="{ on: devCli === option.value }"
               :disabled="locked || saving"
-              @click="devCli = option.value"
+              @click="pickCli('dev', option.value)"
             >
               {{ option.label }}
             </button>
@@ -452,7 +427,7 @@ onBeforeUnmount(() => {
               class="cli-opt"
               :class="{ on: testCli === option.value }"
               :disabled="locked || saving"
-              @click="testCli = option.value"
+              @click="pickCli('test', option.value)"
             >
               {{ option.label }}
             </button>

@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
  * 一轮执行的步骤列表。
  *
  * - 只有轨迹被展开时父组件才会挂载本组件，因此折叠状态下没有任何步骤 DOM。
- * - 步骤超过 50 条时只渲染一个 50 条的滑动窗口：
+ * - 步骤超过 20 条时只渲染一个 20 条的滑动窗口：
  *   滚动条控制虚拟高度，滚出窗口的步骤节点会被替换掉。
  * - 点击有详情的步骤把它交给上层用弹窗查看完整命令/输出，列表行保持固定高度，
  *   这样虚拟窗口的高度计算不会被展开的长文本打乱。
@@ -34,7 +34,7 @@ const emit = defineEmits<{
   open: [step: TurnStep]
 }>()
 
-const WINDOW = 50
+const WINDOW = 20
 /** 必须与 CSS `.turn-step-row` 的高度保持一致。 */
 const ROW_H = 32
 
@@ -84,7 +84,7 @@ function atBottom(prevLen = props.steps.length) {
 
 onMounted(() => {
   // 大轨迹展开时默认落在最新一段：长时间执行的轮次用户最常看的是收尾附近的步骤，
-  // 往上滚再按 50 条窗口加载更早的内容。
+  // 往上滚再按 20 条窗口加载更早的内容。
   if (isVirtual.value) {
     void nextTick(() => requestAnimationFrame(scrollToBottom))
   }

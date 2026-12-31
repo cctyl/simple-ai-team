@@ -9,6 +9,7 @@ import {
   type RoleFeed,
   type RoleFeedState,
   type RoleKey,
+  type RoleRuntime,
   type RoleSessionSnapshot,
   type RoleStep,
   type SessionEvent,
@@ -40,6 +41,8 @@ const tab = ref<'tele' | 'files' | 'code' | 'diff' | 'skills'>('tele')
 
 /* ---------- 三角色 ACP 会话窗口（PM / 开发 / 测试） ---------- */
 const activeRole = ref<RoleKey>('pm')
+/** 每个会话各自记住上次停留的角色标签；没记录过的会话（含新建会话）一律默认 PM。 */
+const roleByTask = new Map<string, RoleKey>()
 const ROLE_ORDER: RoleKey[] = ['pm', 'dev', 'test']
 const ROLE_LABELS: Record<RoleKey, string> = { pm: 'PM', dev: '开发', test: '测试' }
 /**
@@ -111,6 +114,31 @@ function roleUsageText(role: RoleKey): string {
       ? `/${Math.round(usage.size / 1000)}k`
       : ''
   return `${used}k${size}`
+}
+
+const IDLE_RUNTIME: RoleRuntime = { status: 'idle', queued: 0 }
+const EMPTY_ROLE_STATUS: Record<RoleKey, RoleRuntime> = {
+  pm: IDLE_RUNTIME,
+  dev: IDLE_RUNTIME,
+  test: IDLE_RUNTIME,
+}
+
+/**
+ * 角色标签的运行态（转圈 / 排队数）：唯一来源是任务详情常驻下发的 `roleStatus`
+ * （SSE `status` 事件同步维护它，轮询兜底）。快照只负责当前打开的角色面板内容，
+ * 不再参与标签指示，测试在跑而用户停在 PM 页签时标签同样会转圈。
+ */
+function roleTabRuntime(role: RoleKey): RoleRuntime {
+  return current.value?.roleStatus?.[role] ?? IDLE_RUNTIME
+}
+
+function roleTabRunning(role: RoleKey): boolean {
+  const status = roleTabRuntime(role).status
+  return status === 'running' || status === 'connecting'
+}
+
+function roleTabQueued(role: RoleKey): number {
+  return roleTabRuntime(role).queued ?? 0
 }
 
 function clearRoleLive(role: RoleKey, channel: 'text' | 'thought') {
@@ -303,6 +331,21 @@ function handleSessionEvent(id: string, event: SessionEvent) {
     ) {
       // 每条角色 entry 都对应一次提示词注入（run_prompt_raw 同时写记录与 entry）。
       current.value = { ...current.value, promptCount: (current.value.promptCount ?? 0) + 1 }
+    } else if (event.kind === 'status') {
+      // 运行态同样不依赖角色快照：没加载过快照的角色也要立刻显示转圈 / 排队数。
+      const payload = event.payload ?? {}
+      const status = typeof payload.status === 'string' ? payload.status : 'idle'
+      const base = current.value.roleStatus ?? EMPTY_ROLE_STATUS
+      const prev = base[role] ?? IDLE_RUNTIME
+      const nextQueued =
+        status === 'running' ? Math.max(0, (prev.queued ?? 0) - 1) : (prev.queued ?? 0)
+      current.value = {
+        ...current.value,
+        roleStatus: {
+          ...base,
+          [role]: { status, queued: nextQueued },
+        },
+      }
     }
   }
   if (roleLoading.value[role]) {
@@ -408,7 +451,7 @@ function mergeStepsById(base: RoleStep[], incoming: RoleStep[]): RoleStep[] {
  * 增量轮次合并：增量窗口可能从运行轮中间开始（id 不同），此时并入既有 running 轮；
  * 其余轮按 id 替换或按顺序追加。
  */
-/** 列表里的步骤只保留轻步骤（事件/框架指令）；tool/thought 走 /steps 按 50 条分页。 */
+/** 列表里的步骤只保留轻步骤（事件/框架指令）；tool/thought 走 /steps 按 20 条分页。 */
 function lightSteps(steps: RoleStep[]): RoleStep[] {
   return steps.filter((step) => step.kind !== 'tool' && step.kind !== 'thought')
 }
@@ -501,12 +544,17 @@ function mergeFeedDelta(state: RoleFeedState, delta: RoleFeed): RoleFeedState {
   for (const bubble of delta.bubbles) {
     if (!bubbles.some((item) => item.id === bubble.id)) bubbles.push(bubble)
   }
+  const notices = [...(state.feed.notices ?? [])]
+  for (const notice of delta.notices ?? []) {
+    if (!notices.some((item) => item.id === notice.id)) notices.push(notice)
+  }
   return {
     ...state,
     feed: {
       ...state.feed,
       turns: turns.sort((a, b) => a.startOffset - b.startOffset),
       bubbles,
+      notices: notices.sort((a, b) => a.at.localeCompare(b.at)),
       endOffset: Math.max(state.feed.endOffset, delta.endOffset),
     },
   }
@@ -561,8 +609,19 @@ async function refreshRoleFeedDelta(role: RoleKey) {
   }
 }
 
+/** 请求作废时把 loading 占位放平（仅当窗口仍是这份占位），下次展开/轮询可重新拉取。 */
+function releaseStepWindowLoading(role: RoleKey, turnId: string) {
+  const current = roleFeeds.value[role]
+  const win = current?.stepWindows[turnId]
+  if (!current || !win?.loading) return
+  setRoleFeed(role, {
+    ...current,
+    stepWindows: { ...current.stepWindows, [turnId]: { ...win, loading: false } },
+  })
+}
+
 /**
- * 展开某轮 / 翻步骤页：只取一页 50 条（offset 省略时默认最后一页），
+ * 展开某轮 / 翻步骤页：只取一页 20 条（offset 省略时默认最后一页），
  * 不再一次下载整轮 1209 条；窗口存在 stepWindows 里，feed 保持轻量。
  */
 async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number) {
@@ -571,14 +630,16 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
   if (!id || !state) return
   const turn = state.feed.turns.find((item) => item.id === turnId)
   if (!turn) return
-  const targetOffset = offset ?? Math.max(0, turn.stepCount - 50)
+  const targetOffset = offset ?? Math.max(0, turn.stepCount - 20)
   const existing = state.stepWindows[turnId]
   if (existing?.loading && existing.offset === targetOffset) return
   if (
     existing &&
     !existing.error &&
     existing.offset === targetOffset &&
-    existing.total === turn.stepCount
+    existing.total === turn.stepCount &&
+    // 空窗口不算已加载：步数 > 0 却没有步骤时允许重试，否则会永远停在 0 条。
+    !(existing.steps.length === 0 && existing.total > 0)
   ) {
     return
   }
@@ -591,7 +652,7 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
     stepWindows: {
       ...state.stepWindows,
       [turnId]: {
-        // 加载中保留上一页的 offset 和 50 条，页头与内容一致且行数不变，避免滚动跳动。
+        // 加载中保留上一页的 offset 和 20 条，页头与内容一致且行数不变，避免滚动跳动。
         offset: existing?.offset ?? targetOffset,
         total: Math.max(turn.stepCount, existing?.total ?? 0),
         steps: existing?.steps ?? [],
@@ -601,8 +662,13 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
     },
   })
   try {
-    const page = await api.getRoleTurnSteps(id, role, turnId, targetOffset, 50)
-    if (currentId.value !== id || roleFeedSeq[role] !== seq) return
+    const page = await api.getRoleTurnSteps(id, role, turnId, targetOffset, 20)
+    if (currentId.value !== id || roleFeedSeq[role] !== seq) {
+      // 结果作废（整份 feed 重拉或切了会话）：释放遗留的 loading 占位，
+      // 否则展开中的轮次会停在空窗口，自动展开也不再重试。
+      if (stepWindowReq.get(reqKey) === req) releaseStepWindowLoading(role, turnId)
+      return
+    }
     if (stepWindowReq.get(reqKey) !== req) return
     const current = roleFeeds.value[role]
     if (!current) return
@@ -635,7 +701,25 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
           },
         },
       })
-      void loadRoleTurnSteps(role, turnId, Math.max(0, total - 50))
+      void loadRoleTurnSteps(role, turnId, Math.max(0, total - 20))
+      return
+    }
+    if (page.steps.length === 0 && total > 0) {
+      // 总步数 > 0 却拿到空页（多半是文件正在写入的读取竞态）：不当作已加载，
+      // 标记为可重试错误，避免展开区空白且自动刷新条件失效。
+      setRoleFeed(role, {
+        ...current,
+        stepWindows: {
+          ...current.stepWindows,
+          [turnId]: {
+            offset: existing?.offset ?? targetOffset,
+            total,
+            steps: existing?.steps ?? [],
+            loading: false,
+            error: '该轮次步骤暂时为空',
+          },
+        },
+      })
       return
     }
     const replaced = Boolean(latest && latest.steps.length > total)
@@ -688,12 +772,12 @@ async function loadRoleTurnSteps(role: RoleKey, turnId: string, offset?: number)
   }
 }
 
-/** 展开轮次时默认拉最后一页 50 条。 */
+/** 展开轮次时默认拉最后一页 20 条。 */
 function ensureTurnSteps(role: RoleKey, turnId: string) {
   void loadRoleTurnSteps(role, turnId)
 }
 
-/** 翻步骤页：按目标 offset 取那一页 50 条。 */
+/** 翻步骤页：按目标 offset 取那一页 20 条。 */
 function loadTurnSteps(role: RoleKey, turnId: string, offset: number) {
   void loadRoleTurnSteps(role, turnId, offset)
 }
@@ -721,12 +805,17 @@ async function loadOlderTurns(role: RoleKey) {
     for (const bubble of older.bubbles) {
       if (!bubbles.some((item) => item.id === bubble.id)) bubbles.push(bubble)
     }
+    const notices = [...(current.feed.notices ?? [])]
+    for (const notice of older.notices ?? []) {
+      if (!notices.some((item) => item.id === notice.id)) notices.push(notice)
+    }
     setRoleFeed(role, {
       ...current,
       feed: {
         ...current.feed,
         turns,
         bubbles: bubbles.sort((a, b) => a.at.localeCompare(b.at)),
+        notices: notices.sort((a, b) => a.at.localeCompare(b.at)),
         windowStart: older.windowStart,
         reachedStart: older.reachedStart,
         hasMore: older.hasMore,
@@ -807,6 +896,7 @@ function openSessionStream(id: string) {
 
 function openRole(role: RoleKey) {
   activeRole.value = role
+  if (currentId.value) roleByTask.set(currentId.value, role)
   // 只有还没加载过该角色的快照/轮次数据时才拉；已经拿到的靠 SSE 增量维护。
   if (currentId.value) {
     void loadRoleSession(role)
@@ -892,6 +982,9 @@ async function setRoleConfig(role: RoleKey, patch: { configId?: string; value?: 
         }
       }
       setRoleSnapshot(role, next)
+    }
+    if (response.result?.pending) {
+      notify(`${ROLE_LABELS[role]}正在执行，选择已保存，下一轮生效`)
     }
   } catch (error) {
     notifyError(error)
@@ -1855,6 +1948,8 @@ function closeDiff() {
 async function selectTask(id: string) {
   if (currentId.value === id) return
   currentId.value = id
+  // 每个会话独立记住自己停留的角色标签：切会话回到它上次的标签，新会话从 PM 开始。
+  activeRole.value = roleByTask.get(id) ?? 'pm'
   persistLastTaskId(id)
   current.value = null
   messages.value = []
@@ -2407,12 +2502,12 @@ onUnmounted(() => {
           <span class="role-dot" :class="role"></span>
           <span>{{ ROLE_LABELS[role] }}</span>
           <span
-            v-if="roleSessions[role]?.status === 'running' || roleSessions[role]?.status === 'connecting'"
+            v-if="roleTabRunning(role)"
             class="role-tab-busy"
             title="正在执行"
           ></span>
-          <em v-if="roleSessions[role]?.queued" class="role-tab-queue">
-            {{ roleSessions[role]?.queued }}
+          <em v-if="roleTabQueued(role)" class="role-tab-queue">
+            {{ roleTabQueued(role) }}
           </em>
           <span
             v-if="roleUsageText(role)"

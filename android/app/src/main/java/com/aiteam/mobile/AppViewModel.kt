@@ -28,7 +28,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 一轮步骤的一页（默认 50 条）：只在展开/翻页时按 offset 向 /steps 取这一页。 */
+/** 一轮步骤的一页（默认 20 条）：只在展开/翻页时按 offset 向 /steps 取这一页。 */
 data class RoleStepWindow(
     val turnId: String = "",
     val offset: Int = 0,
@@ -145,7 +145,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lastTaskRestored = false
     /** 当前角色窗口页大小：首屏/翻页只取 3 轮，更早的滚到顶部按需拉。 */
     private val rolePageSize = 3
-    private val stepPageSize = 50
+    private val stepPageSize = 20
 
     val visibleTasks: List<TaskDto>
         get() = tasks.filter { task ->
@@ -698,9 +698,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         delta.bubbles.forEach { bubble ->
             if (bubbles.none { it.id == bubble.id }) bubbles.add(bubble)
         }
+        val notices = current.notices.toMutableList()
+        delta.notices.forEach { notice ->
+            if (notices.none { it.id == notice.id }) notices.add(notice)
+        }
         return current.copy(
             turns = turns.sortedBy { it.startOffset },
             bubbles = bubbles.sortedBy { it.at },
+            notices = notices.sortedBy { it.at },
             endOffset = maxOf(current.endOffset, delta.endOffset),
         )
     }
@@ -749,9 +754,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val latest = roleFeeds[role]?.feed ?: return@launch
                 val turns = (older.turns + latest.turns).distinctBy { it.id }.sortedBy { it.startOffset }
                 val bubbles = (latest.bubbles + older.bubbles).distinctBy { it.id }.sortedBy { it.at }
+                val notices = (latest.notices + older.notices).distinctBy { it.id }.sortedBy { it.at }
                 val merged = latest.copy(
                     turns = turns,
                     bubbles = bubbles,
+                    notices = notices,
                     windowStart = older.windowStart,
                     reachedStart = older.reachedStart,
                     hasMore = older.hasMore,
@@ -769,7 +776,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 展开某轮 / 翻步骤页：只向 /steps 要一页（默认 50 条），不再一次下载整轮上千步。
+     * 展开某轮 / 翻步骤页：只向 /steps 要一页（默认 20 条），不再一次下载整轮上千步。
      * 页面数据存在 stepWindows 里，不写进 feed 缓存（缓存保持轻量）。
      *
      * `offset == null` 表示「取轮次末尾最新一页」：请求不带 offset，让后端按实际总步数

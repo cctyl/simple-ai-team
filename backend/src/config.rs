@@ -16,7 +16,7 @@ pub const CLI_CODEBUDDY: &str = "codebuddy";
 pub const CLI_OPENCODE: &str = "opencode";
 
 /// CLI 类型：实际启动的命令行 agent，与角色（PM/开发）正交，可任意组合。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CliKind {
     Pi,

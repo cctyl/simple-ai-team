@@ -19,7 +19,7 @@ import { renderMarkdown } from '../markdown'
 import FileIcon from './FileIcon.vue'
 import SessionAgents from './SessionAgents.vue'
 import ThinkingLevelSelect from './ThinkingLevelSelect.vue'
-import { isThinkingConfigOption, isThinkingModeList } from '../roleThinking'
+import { isThinkingConfigOption } from '../roleThinking'
 import TurnSteps from './TurnSteps.vue'
 
 const props = defineProps<{
@@ -87,9 +87,9 @@ const emit = defineEmits<{
   newSession: []
   /** 目标模式已开启：交给上层刷新会话快照。 */
   goalStarted: []
-  /** 展开某轮时默认拉取最后一页 50 条步骤。 */
+  /** 展开某轮时默认拉取最后一页 20 条步骤。 */
   ensureTurnSteps: [turnId: string]
-  /** 翻步骤页：按 offset 取那一页 50 条。 */
+  /** 翻步骤页：按 offset 取那一页 20 条。 */
   loadTurnSteps: [payload: { turnId: string; offset: number }]
   /** 向上翻更早的轮次（窗口还没读到 transcript 开头）。 */
   loadOlderTurns: []
@@ -102,24 +102,25 @@ const isPm = computed(() => roleKey.value === 'pm')
 const roleLabel = computed(() => ROLE_LABEL[roleKey.value])
 const snapshot = computed(() => props.snapshot ?? null)
 
-/** 思考等级由专用组件统一渲染；这里只保留非思考类的模式/配置，避免重复下拉。 */
-const otherModes = computed(() => {
-  const modes = snapshot.value?.modes ?? []
-  return isThinkingModeList(modes) ? [] : modes
-})
-/** ACP 允许 agent 同时用顶层 `modes` 与 `configOptions` 的 mode 项描述同一个会话模式
- *（如 codebuddy 的 Permission Mode），两者只渲染一份：优先顶层 modes。 */
+/** 思考等级由专用组件统一渲染；权限模式由框架固定为免询问，不向用户暴露，这里只保留其余配置。 */
 function isModeConfigOption(option: { id?: string; category?: string }) {
   const id = (option.id ?? '').toLowerCase()
   const category = (option.category ?? '').toLowerCase()
   return id === 'mode' || category === 'mode'
 }
+/** 模型选项统一由输入框旁的 SessionAgents（PM/DEV/TEST 三角色会话级模型）管理，
+ * 顶部工具栏不再重复渲染 ACP 的 model config option，其余配置（沙箱、上下文等）照旧。 */
+function isModelConfigOption(option: { id?: string; category?: string }) {
+  const id = (option.id ?? '').toLowerCase()
+  const category = (option.category ?? '').toLowerCase()
+  return id === 'model' || category === 'model'
+}
 const otherConfigOptions = computed(() => {
-  const showModesSelect = otherModes.value.length > 0
   return (snapshot.value?.configOptions ?? []).filter(
     (option) =>
       !isThinkingConfigOption(option) &&
-      !(showModesSelect && isModeConfigOption(option)) &&
+      !isModelConfigOption(option) &&
+      !isModeConfigOption(option) &&
       (option.options?.length ?? 0) > 0,
   )
 })
@@ -766,25 +767,33 @@ function isTurnOpen(key: string): boolean {
 function toggleTurn(key: string): void {
   const next = !openTurns[key]
   openTurns[key] = next
-  // 每次手动展开都回到最新一页 50 条，不能停在收起前翻到的旧页。
+  // 每次手动展开都回到最新一页 20 条，不能停在收起前翻到的旧页。
   if (next) ensureLatestTurnSteps(key)
   else maybeEnsureTurnSteps(key)
 }
 
-/** 展开轮次：只要远端步骤还没恰好是末尾最新一页，就让上层重新拉最后一页 50 条。 */
+/** 展开轮次：只要远端步骤还没恰好是末尾最新一页，就让上层重新拉最后一页 20 条。 */
 function ensureLatestTurnSteps(key: string): void {
   if (!openTurns[key]) return
   const state = props.feed
   const turn = state?.feed.turns.find((item) => item.id === key)
   if (!state || !turn || turn.stepCount <= turn.steps.length) return
   const win = state.stepWindows[key]
-  const latestOffset = Math.max(0, turn.stepCount - 50)
+  const latestOffset = Math.max(0, turn.stepCount - 20)
   if (win?.loading && win.offset === latestOffset) return
-  if (win && !win.loading && win.offset === latestOffset && win.total === turn.stepCount) return
+  if (
+    win &&
+    !win.loading &&
+    win.offset === latestOffset &&
+    win.total === turn.stepCount &&
+    win.steps.length > 0
+  ) {
+    return
+  }
   emit('ensureTurnSteps', key)
 }
 
-/** 展开的这一轮需要步骤页（有 tool/thought）但还没有窗口：让上层拉最后一页 50 条。 */
+/** 展开的这一轮需要步骤页（有 tool/thought）但还没有窗口：让上层拉最后一页 20 条。 */
 function maybeEnsureTurnSteps(key: string): void {
   if (!openTurns[key]) return
   const state = props.feed
@@ -796,7 +805,12 @@ function maybeEnsureTurnSteps(key: string): void {
     emit('ensureTurnSteps', key)
     return
   }
-  // 运行中轮次步数增长且当前停留在末尾：自动刷新最后一页。
+  // 窗口为空（请求被丢弃 / 页面暂空）或运行中轮次步数增长且停在末尾：重新拉最后一页。
+  // 空窗口不能按「末尾」判断（0 + 0 >= total 恒为 false），否则会一直停在 0 条不重试。
+  if (win.steps.length === 0 && win.total > 0) {
+    emit('ensureTurnSteps', key)
+    return
+  }
   if (win.total !== turn.stepCount && win.offset + win.steps.length >= win.total) {
     emit('ensureTurnSteps', key)
   }
@@ -928,6 +942,7 @@ function agentLabel(agent: TraceRow['agent']): string {
 type FeedItem =
   | { key: string; kind: 'chat'; row: ChatRow }
   | { key: string; kind: 'turn'; row: TurnRow }
+  | { key: string; kind: 'notice'; row: TraceRow }
 
 /**
  * 后端 `/turns` 已经把时间线事件、框架指令、压缩通知等并入轮次步骤；
@@ -959,7 +974,7 @@ function stepRow(step: RoleStep): TraceRow {
   }
 }
 
-/** 服务端轮次 DTO → 折叠轮行；有 tool/thought 的轮次只带当前 50 条步骤页。 */
+/** 服务端轮次 DTO → 折叠轮行；有 tool/thought 的轮次只带当前 20 条步骤页。 */
 function turnRow(turn: RoleTurn): TurnRow {
   const state = props.feed
   const endAt = turn.endAt || turn.startAt
@@ -1028,6 +1043,16 @@ const feedRows = computed<FeedItem[]>(() => {
   turnRows.value.forEach((row) => {
     items.push({
       feed: { key: `t:${row.key}`, kind: 'turn', row },
+      sortKey: sortStampOf(row.stamp),
+      order: order++,
+    })
+  })
+  // 不属于任何轮次的框架通知（轮次之间的编排事件、会话建立等）：按自己的
+  // 时间插进流里，渲染成独立的一行，不再挤进某个轮次的步骤列表。
+  ;(props.feed?.feed.notices ?? []).forEach((step) => {
+    const row = stepRow(step)
+    items.push({
+      feed: { key: `n:${row.key}`, kind: 'notice', row },
       sortKey: sortStampOf(row.stamp),
       order: order++,
     })
@@ -1763,11 +1788,6 @@ function onConfigChange(configId: string, event: Event) {
   emit('config', { configId, value })
 }
 
-function onModeChange(event: Event) {
-  const modeId = (event.target as HTMLSelectElement).value
-  if (modeId) emit('config', { modeId })
-}
-
 function pickSlashCommand(cmd: SlashCommand) {
   const hint = cmd.input?.hint
   draft.value = hint ? `/${cmd.name} ` : `/${cmd.name}`
@@ -1842,18 +1862,6 @@ function onKeydown(event: KeyboardEvent) {
         :disabled="Boolean(roleLoading)"
         @change="emit('config', $event)"
       />
-      <template v-if="otherModes.length">
-        <select
-          class="role-select"
-          :value="snapshot?.currentMode ?? ''"
-          title="会话模式"
-          @change="onModeChange"
-        >
-          <option v-for="mode in otherModes" :key="mode.id" :value="mode.id">
-            {{ mode.name }}
-          </option>
-        </select>
-      </template>
       <template v-for="opt in otherConfigOptions" :key="opt.id">
         <select
           class="role-select"
@@ -2263,7 +2271,7 @@ function onKeydown(event: KeyboardEvent) {
                   </button>
                 </div>
                 <div
-                  v-else-if="isTurnOpen(item.row.key) && item.row.stepsLoading && !item.row.steps.length"
+                  v-else-if="isTurnOpen(item.row.key) && item.row.stepRemote && !item.row.steps.length"
                   class="turn-steps-loading"
                 >
                   正在加载这一页步骤…
@@ -2289,13 +2297,13 @@ function onKeydown(event: KeyboardEvent) {
                       v-if="(item.row.stepOffset ?? 0) > 0"
                       type="button"
                       class="turn-step-page-btn"
-                      @click="emit('loadTurnSteps', { turnId: item.row.key, offset: Math.max(0, (item.row.stepOffset ?? 0) - 50) })"
+                      @click="emit('loadTurnSteps', { turnId: item.row.key, offset: Math.max(0, (item.row.stepOffset ?? 0) - 20) })"
                     >
-                      ‹ 更早 50 步
+                      ‹ 更早 20 步
                     </button>
                     <button
                       v-if="
-                        (item.row.stepOffset ?? 0) < Math.max(0, (item.row.stepTotal ?? 0) - 50) &&
+                        (item.row.stepOffset ?? 0) < Math.max(0, (item.row.stepTotal ?? 0) - 20) &&
                         (item.row.stepOffset ?? 0) + item.row.steps.length < (item.row.stepTotal ?? 0)
                       "
                       type="button"
@@ -2304,13 +2312,13 @@ function onKeydown(event: KeyboardEvent) {
                         emit('loadTurnSteps', {
                           turnId: item.row.key,
                           offset: Math.min(
-                            Math.max(0, (item.row.stepTotal ?? 0) - 50),
-                            (item.row.stepOffset ?? 0) + 50,
+                            Math.max(0, (item.row.stepTotal ?? 0) - 20),
+                            (item.row.stepOffset ?? 0) + 20,
                           ),
                         })
                       "
                     >
-                      更新 50 步 ›
+                      更新 20 步 ›
                     </button>
                   </span>
                 </div>
@@ -2342,6 +2350,22 @@ function onKeydown(event: KeyboardEvent) {
                   <div class="trace-inline-text live-thought" @click="openLiveThought">
                     {{ liveThought }}
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 独立框架通知：不属于任何轮次的编排事件（交付、启动其他角色等），
+                 按自己的时间插在流里，不再挤进某个轮次的步骤列表 -->
+            <div v-else-if="item.kind === 'notice'" class="row r-notice">
+              <span class="gut">{{ item.row.time }}</span>
+              <span class="spine">
+                <span class="avatar evt-dot frame"><i></i></span>
+              </span>
+              <div class="cont">
+                <div class="notice-line">
+                  <span class="tag">框架</span>
+                  <span class="notice-text">{{ item.row.text }}</span>
+                  <time>{{ item.row.time }}</time>
                 </div>
               </div>
             </div>

@@ -272,6 +272,8 @@ data class RoleBubbleDto(
 data class RoleFeedDto(
     val turns: List<RoleTurnDto> = emptyList(),
     val bubbles: List<RoleBubbleDto> = emptyList(),
+    /** 不属于任何轮次的框架通知（轮次之间的编排事件、会话建立等）：按时间独立渲染。 */
+    val notices: List<RoleStepDto> = emptyList(),
     val endOffset: Long = 0,
     val windowStart: Long = 0,
     val reachedStart: Boolean = true,
@@ -415,7 +417,7 @@ class ApiClient(baseUrl: String) {
         role: String,
         turnId: String,
         offset: Int? = null,
-        limit: Int = 50,
+        limit: Int = 20,
     ): RoleTurnDto {
         val query = buildString {
             append("?turn=${URLEncoder.encode(turnId, "UTF-8")}")

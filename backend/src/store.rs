@@ -15,7 +15,7 @@ pub const DB_DIR: &str = "data";
 /// 设置库默认文件名。
 pub const DB_FILE: &str = "ai-team.db";
 /// 当前 schema 版本，写在 SQLite 的 `user_version` 里，升版时按序号递增做迁移。
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// 一个会话的聊天草稿：输入框里还没发出去的文字与待发图片路径。
 ///
@@ -25,6 +25,15 @@ const SCHEMA_VERSION: i64 = 5;
 pub struct ChatDraft {
     pub text: String,
     pub images: Vec<String>,
+}
+
+/// 模型列表缓存表的一行：按 CLI 持久化，后端重启后先展示旧缓存再后台刷新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredModelList {
+    pub cli: String,
+    pub models: String,
+    pub fetched_at: String,
+    pub updated_at: i64,
 }
 
 /// 工作区 ID 前缀：`ws-1`、`ws-2`，会话 ID 里也会带上这个序号。
@@ -239,6 +248,47 @@ impl SettingsStore {
     }
 
     /// 读一个会话的草稿；没存过返回 `None`。
+    /// 读取持久化的模型列表缓存（按 CLI 一行）。
+    pub fn load_model_lists(&self) -> Result<Vec<StoredModelList>> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT cli, models, fetched_at, updated_at FROM model_lists ORDER BY cli")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredModelList {
+                cli: row.get(0)?,
+                models: row.get(1)?,
+                fetched_at: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// 覆盖保存某个 CLI 的模型列表缓存。
+    pub fn save_model_list(
+        &self,
+        cli: CliKind,
+        models: &str,
+        fetched_at: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO model_lists (cli, models, fetched_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cli) DO UPDATE SET
+                 models = excluded.models,
+                 fetched_at = excluded.fetched_at,
+                 updated_at = excluded.updated_at",
+            params![cli.as_str(), models, fetched_at, updated_at],
+        )?;
+        Ok(())
+    }
+
     pub fn load_draft(&self, task_id: &str) -> Result<Option<ChatDraft>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare("SELECT text, images FROM chat_drafts WHERE task_id = ?1")?;
@@ -510,6 +560,17 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE skills ADD COLUMN test_enabled INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if version < 6 {
+        // 模型列表缓存：后端每天 7:00 / 启动后后台刷新，持久化后前端直接读库里的快照。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS model_lists (
+                 cli        TEXT PRIMARY KEY NOT NULL,
+                 models     TEXT NOT NULL,
+                 fetched_at TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );",
+        )?;
+    }
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -777,5 +838,38 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(pick(&loaded, Role::Pm), newer);
         assert_eq!(pick(&loaded, Role::Dev), dev);
+    }
+    #[test]
+    fn model_lists_round_trip_and_overwrite() {
+        let store = temp_store("models");
+        assert!(store.load_model_lists().unwrap().is_empty());
+
+        store
+            .save_model_list(
+                CliKind::Codebuddy,
+                r#"[{"id":"a"}]"#,
+                "2026-12-31 07:00",
+                1000,
+            )
+            .unwrap();
+        let rows = store.load_model_lists().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cli, "codebuddy");
+        assert_eq!(rows[0].models, r#"[{"id":"a"}]"#);
+        assert_eq!(rows[0].fetched_at, "2026-12-31 07:00");
+        assert_eq!(rows[0].updated_at, 1000);
+
+        store
+            .save_model_list(
+                CliKind::Codebuddy,
+                r#"[{"id":"b"}]"#,
+                "2026-12-31 08:00",
+                2000,
+            )
+            .unwrap();
+        let rows = store.load_model_lists().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].models, r#"[{"id":"b"}]"#);
+        assert_eq!(rows[0].updated_at, 2000);
     }
 }

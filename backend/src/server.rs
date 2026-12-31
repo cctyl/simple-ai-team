@@ -747,6 +747,11 @@ struct TaskDto {
     /// 统计量随任务详情常驻下发，三个角色标签开局就有用量；
     /// 按需加载只留给真正大的数据（transcript / 轮次 / 提示词全文记录）。
     role_usage: RoleUsageDto,
+    /// 三个角色 ACP 会话的运行态（`idle`/`connecting`/`running`/`error`）与排队数。
+    ///
+    /// 角色标签的运行指示（转圈/排队数）只看这一份，不依赖该角色的快照
+    /// 是否被按需加载过：测试正在跑而用户停在 PM 页签时也要立刻显示。
+    role_status: RoleStatusDto,
     /// 提示词注入记录条数（`logs/prompts.jsonl` 非空行数），徽标不用等整表记录加载。
     prompt_count: usize,
 }
@@ -766,6 +771,45 @@ struct RoleUsageDto {
     pm: Option<UsageDto>,
     dev: Option<UsageDto>,
     test: Option<UsageDto>,
+}
+
+/// 单个角色的运行态：ACP 会话状态 + 排队数。
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RoleRuntimeDto {
+    status: String,
+    queued: usize,
+}
+
+/// 三个角色的运行态表；没有存活 ACP actor 的角色按 idle 处理。
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RoleStatusDto {
+    pm: RoleRuntimeDto,
+    dev: RoleRuntimeDto,
+    test: RoleRuntimeDto,
+}
+
+fn role_runtime(id: &str, kind: AgentKind) -> RoleRuntimeDto {
+    SessionManager::global()
+        .snapshot(id, kind)
+        .map(|snapshot| RoleRuntimeDto {
+            status: snapshot.status,
+            queued: snapshot.queued,
+        })
+        .unwrap_or_else(|| RoleRuntimeDto {
+            status: "idle".to_string(),
+            queued: 0,
+        })
+}
+
+/// 从内存里的 ACP 会话快照取三个角色的运行态（不读文件、不拉起 agent）。
+fn role_status_dto(id: &str) -> RoleStatusDto {
+    RoleStatusDto {
+        pm: role_runtime(id, AgentKind::Pm),
+        dev: role_runtime(id, AgentKind::Dev),
+        test: role_runtime(id, AgentKind::Test),
+    }
 }
 
 /// 从落盘的 usage 文件（ACP `usage_update` 原文）里取出 used / size。
@@ -956,6 +1000,7 @@ fn task_dto(
         goal: state.goal.clone(),
         plan: state.plan.clone(),
         role_usage: role_usage_dto(ws),
+        role_status: role_status_dto(&state.task_id),
         prompt_count: count_prompt_lines(&ws.logs_dir().join("prompts.jsonl")),
     }
 }
@@ -2655,7 +2700,18 @@ async fn get_role_turns(
         })
         .unwrap_or_default();
     let feed = tokio::task::spawn_blocking(move || {
-        let all_events = timeline_events_for(&ws);
+        // 角色窗口只收：全局框架事件（阶段/状态流转、交付通知）+ 本角色归属的事件
+        // （`[调度器@dev]` 落盘的 agent 启动、检查结论等）。PM 的检查过程不该
+        // 出现在开发窗口，反之亦然。
+        let all_events: Vec<_> = timeline_events_for(&ws)
+            .into_iter()
+            .filter(|event| {
+                event
+                    .agent
+                    .as_deref()
+                    .is_none_or(|agent| agent == kind.id())
+            })
+            .collect();
         let all_messages = crate::chat::load(&ws.chat_path());
         let build = |entries: &[crate::turns::IndexedEntry],
                      truncated_start: bool,
@@ -2754,13 +2810,13 @@ struct RoleTurnStepsQuery {
     /// 步骤窗口起点（0 起）；省略时默认取最后 `limit` 条。
     #[serde(default)]
     offset: Option<usize>,
-    /// 窗口大小：默认 50（界面一屏只渲染 50 条，不再一次传整轮上千步）。
+    /// 窗口大小：默认 20（界面一次只取 20 条，不再一次传整轮上千步）。
     #[serde(default)]
     limit: Option<usize>,
 }
 
-/// `GET /api/tasks/{id}/sessions/{role}/steps?turn=t<offset>&offset=&limit=50`：
-/// 展开单轮时按需取该轮的**一页**步骤（默认最后 50 条）。
+/// `GET /api/tasks/{id}/sessions/{role}/steps?turn=t<offset>&offset=&limit=20`：
+/// 展开单轮时按需取该轮的**一页**步骤（默认最后 20 条）。
 ///
 /// 服务端合并时间线事件后切片返回；`stepCount` 仍是该轮总步数，客户端据此翻页。
 async fn get_role_turn_steps(
@@ -2780,7 +2836,7 @@ async fn get_role_turn_steps(
             query.turn
         )));
     };
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
     let created_at = std::fs::read_to_string(ws.state_path())
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -2816,6 +2872,12 @@ async fn get_role_turn_steps(
         let events: Vec<_> = timeline_events_for(&ws)
             .into_iter()
             .filter(|event| in_span(&event.at))
+            .filter(|event| {
+                event
+                    .agent
+                    .as_deref()
+                    .is_none_or(|agent| agent == kind.id())
+            })
             .collect();
         let messages: Vec<_> = crate::chat::load(&ws.chat_path())
             .into_iter()
@@ -2944,7 +3006,7 @@ async fn role_session_prompt(
             }
         }
         if matches!(kind, AgentKind::Dev | AgentKind::Test) {
-            role_turn_finished(&app_bg, &task_id, kind, normal);
+            role_manual_turn_finished(&app_bg, &task_id, kind, normal);
         }
     });
     Ok((
@@ -3848,9 +3910,9 @@ async fn compact_task(
             }
             if let Ok(reporter) = Reporter::with_bus(&ws.logs_dir(), &task_id, app_bg.bus.clone()) {
                 if ok {
-                    reporter.info(&text);
+                    reporter.info_agent(kind.id(), &text);
                 } else {
-                    reporter.warn(&text);
+                    reporter.warn_agent(kind.id(), &text);
                 }
             }
         } else {
@@ -4598,9 +4660,9 @@ fn transcript_tail_actions(ws: &TaskWorkspace, kind: AgentKind, max: usize) -> S
     lines.join("\n")
 }
 
-fn append_role_signal_event(app: &Arc<AppState>, ws: &TaskWorkspace, text: &str) {
+fn append_role_signal_event(app: &Arc<AppState>, ws: &TaskWorkspace, role: &str, text: &str) {
     if let Ok(reporter) = Reporter::with_bus(&ws.logs_dir(), &ws.task_id, app.bus.clone()) {
-        reporter.info(text);
+        reporter.info_agent(role, text);
     }
     let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
     app.publish_sync_event(&ws.task_id);
@@ -4636,8 +4698,15 @@ fn stop_role_stalled(app: &Arc<AppState>, id: &str, text: &str) {
 
 /// 一轮开发/测试正常结束后统一入口：处理信号；没有信号则走防遗忘提醒。
 /// `watchdog` 为 false 时只处理已到达的信号，不对「没有信号」发提醒（中途调整轮）。
+/// `manual` 表示这是用户在角色窗口手动发起的 turn：结束时不武装看门狗、不清
+/// 框架的期望报告——用户插手不是框架派的一轮工作，没发信号是正常结局。
 fn role_turn_finished(app: &Arc<AppState>, id: &str, kind: AgentKind, normal: bool) {
-    role_turn_finished_ex(app, id, kind, normal, true);
+    role_turn_finished_ex(app, id, kind, normal, true, false);
+}
+
+/// 用户手动 prompt 的收尾：与中途调整同样不催信号，异常时也不动流水线记账。
+fn role_manual_turn_finished(app: &Arc<AppState>, id: &str, kind: AgentKind, normal: bool) {
+    role_turn_finished_ex(app, id, kind, normal, false, true);
 }
 
 fn role_turn_finished_ex(
@@ -4646,22 +4715,25 @@ fn role_turn_finished_ex(
     kind: AgentKind,
     normal: bool,
     watchdog: bool,
+    manual: bool,
 ) {
     let Ok(ws) = open_ws(app, id) else {
         return;
     };
     let dev = kind == AgentKind::Dev;
     if !normal {
-        let _ = TaskState::patch_try(&ws.state_path(), |state| {
-            let _ = state.take_role_signal(dev);
-            state.reset_watchdog(dev);
-            if dev {
-                state.dev_expected_report = None;
-            } else {
-                state.test_expected_report = None;
-            }
-            Ok(())
-        });
+        if !manual {
+            let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                let _ = state.take_role_signal(dev);
+                state.reset_watchdog(dev);
+                if dev {
+                    state.dev_expected_report = None;
+                } else {
+                    state.test_expected_report = None;
+                }
+                Ok(())
+            });
+        }
         app.publish_sync_event(id);
         return;
     }
@@ -5305,6 +5377,7 @@ async fn role_signal(
         append_role_signal_event(
             &app,
             &ws,
+            kind.id(),
             &format!(
                 "忽略{}重复信号：本轮已经发过信号，等待框架处理",
                 signal_role_label(kind)
@@ -5321,7 +5394,7 @@ async fn role_signal(
         "done" => format!("{label}：已完成本轮"),
         _ => format!("{label}：被卡住（{}）", kind_text.unwrap_or_default()),
     };
-    append_role_signal_event(&app, &ws, &text);
+    append_role_signal_event(&app, &ws, kind.id(), &text);
     let running = SessionManager::global()
         .snapshot(&id, kind)
         .map(|snapshot| snapshot.status == "running")
@@ -5569,6 +5642,7 @@ async fn control_adjust(
     append_role_signal_event(
         &app,
         &ws,
+        kind.id(),
         &format!(
             "PM 向{}发出中途调整：{}",
             signal_role_label(kind),
@@ -5637,7 +5711,7 @@ fn spawn_adjust_turn(
         match result {
             Ok(run) => {
                 let normal = !run.cancelled && run.error.is_none();
-                role_turn_finished_ex(&app_bg, &task_id, kind, normal, false);
+                role_turn_finished_ex(&app_bg, &task_id, kind, normal, false, false);
             }
             Err(err) => {
                 append_system_event(&app_bg, &task_id, &format!("中途调整送达失败：{err:#}"));
@@ -7067,8 +7141,68 @@ struct ModelsQuery {
     refresh: bool,
 }
 
-/// `GET /api/models?cli=pi|codebuddy`：通过对应 CLI 的 ACP 会话探测模型列表
-/// （失败时回退旧 CLI 列表命令），优先复用当前真正使用该 CLI 的角色配置（保留自定义 command）。
+/// 某个 CLI 当前生效的角色启动配置（保留自定义 command / extra_args）。
+fn agent_for_cli(loaded: &LoadedConfig, cli: CliKind) -> crate::config::AgentConfig {
+    let candidates = [
+        (loaded.config.pm.cli_kind(CliKind::Pi), &loaded.config.pm),
+        (
+            loaded.config.dev.cli_kind(CliKind::Codebuddy),
+            &loaded.config.dev,
+        ),
+        (
+            loaded.config.test.cli_kind(CliKind::Codebuddy),
+            &loaded.config.test,
+        ),
+    ];
+    candidates
+        .into_iter()
+        .find(|(kind, _)| *kind == cli)
+        .map(|(_, cfg)| cfg.clone())
+        .unwrap_or_default()
+}
+
+/// 当前配置里用到的 CLI（去重，保持 PM → 开发 → 测试顺序）。
+fn configured_clis(loaded: &LoadedConfig) -> Vec<CliKind> {
+    let mut clis = Vec::new();
+    for cli in [
+        loaded.config.pm.cli_kind(CliKind::Pi),
+        loaded.config.dev.cli_kind(CliKind::Codebuddy),
+        loaded.config.test.cli_kind(CliKind::Codebuddy),
+    ] {
+        if !clis.contains(&cli) {
+            clis.push(cli);
+        }
+    }
+    clis
+}
+
+/// 后台刷新当前配置用到的全部 CLI（启动后、每天 07:00、切换设置后调用）。
+fn spawn_configured_model_refresh(app: &AppState, force: bool) {
+    let loaded = app.cfg();
+    for cli in configured_clis(&loaded) {
+        let agent = agent_for_cli(&loaded, cli);
+        if force {
+            crate::models::spawn_background_refresh(cli, agent);
+        } else {
+            crate::models::spawn_background_refresh_if_stale(cli, agent);
+        }
+    }
+}
+
+/// 模型列表的后台刷新调度：启动后立刻刷新一次当前配置用到的 CLI，
+/// 之后每天本地 07:00 再刷新一次；前端关着也不影响。
+fn spawn_model_catalog_scheduler(app: Arc<AppState>) {
+    tokio::spawn(async move {
+        spawn_configured_model_refresh(&app, true);
+        loop {
+            tokio::time::sleep(crate::models::wait_until_next_daily_refresh()).await;
+            spawn_configured_model_refresh(&app, true);
+        }
+    });
+}
+
+/// `GET /api/models?cli=pi|codebuddy`：返回该 CLI 的模型列表。
+/// 没有缓存或缓存过期时立即返回旧缓存并后台刷新；`refresh=true` 强制同步探测。
 async fn list_models(
     State(app): State<Arc<AppState>>,
     Query(query): Query<ModelsQuery>,
@@ -7076,17 +7210,53 @@ async fn list_models(
     let cli = CliKind::parse(&query.cli)
         .ok_or_else(|| ApiError::bad_request(format!("不支持的 CLI 类型：{}", query.cli)))?;
     let loaded = app.cfg();
-    let agent_cfg = if loaded.config.pm.cli_kind(CliKind::Pi) == cli {
-        loaded.config.pm.clone()
-    } else if loaded.config.dev.cli_kind(CliKind::Codebuddy) == cli {
-        loaded.config.dev.clone()
-    } else {
-        crate::config::AgentConfig::default()
-    };
+    let agent_cfg = agent_for_cli(&loaded, cli);
     let models = crate::models::list_models(cli, &agent_cfg, query.refresh)
         .await
         .map_err(|err| ApiError::internal(format!("获取模型列表失败：{err}")))?;
     Ok(Json(models))
+}
+
+/// `GET /api/models/events`：模型列表 SSE 流。
+/// 连接建立时先回放当前缓存快照，之后每次后台/手动刷新成功都会推送该 CLI 的新列表。
+async fn model_events() -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = crate::models::subscribe_model_updates();
+    let initial = crate::models::catalog_snapshot();
+    // 心跳事件：代理（如 Vite dev proxy）在后端重启后可能不关闭旧连接，
+    // 前端据 ping 是否按时到达判断连接失效并重连。
+    let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    ticker.tick().await;
+    let stream = async_stream::stream! {
+        yield Ok::<Event, Infallible>(Event::default().comment("open"));
+        for entry in initial {
+            if let Ok(data) = Event::default().json_data(entry) {
+                yield Ok::<Event, Infallible>(data);
+            }
+        }
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    yield Ok::<Event, Infallible>(Event::default().event("ping").data("1"));
+                }
+                message = rx.recv() => match message {
+                    Ok(entry) => {
+                        if let Ok(data) = Event::default().json_data(entry) {
+                            yield Ok::<Event, Infallible>(data);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for entry in crate::models::catalog_snapshot() {
+                            if let Ok(data) = Event::default().json_data(entry) {
+                                yield Ok::<Event, Infallible>(data);
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// 校验 + 写入设置库（SQLite，单事务），随后热加载进内存。
@@ -7123,6 +7293,7 @@ async fn put_config(
     loaded.config.test = test;
 
     app.store_cfg(loaded);
+    spawn_configured_model_refresh(&app, false);
     Ok(Json(config_dto(&app.cfg())))
 }
 
@@ -7254,6 +7425,9 @@ pub async fn serve(
             .unwrap_or(0),
     });
 
+    // 模型列表缓存：先从设置库载入上次快照，再后台刷新当前配置用到的 CLI（每天 07:00 复刷）。
+    crate::models::init(app_state.store.clone());
+    spawn_model_catalog_scheduler(app_state.clone());
     // 启动时对已登记工作区各同步一次技能副本（后台，不阻塞启动）。
     app_state.spawn_skill_sync_all();
     // 上次进程可能在「已停待反思」和「反思追问」之间退出：标记还在就补跑。
@@ -7264,6 +7438,7 @@ pub async fn serve(
         .route("/notifications", get(list_notifications))
         .route("/config", get(get_config).put(put_config))
         .route("/models", get(list_models))
+        .route("/models/events", get(model_events))
         .route("/workspaces", get(list_workspaces).post(open_workspace))
         .route("/workspaces/{id}", delete(remove_workspace))
         .route("/workspaces/{id}/open", post(open_workspace_external))
@@ -7544,6 +7719,20 @@ mod tests {
         assert_eq!(json["pm"]["used"], 1);
         assert_eq!(json["pm"]["size"], 2);
         assert!(json["dev"].is_null(), "没跑过的角色序列化为 null");
+    }
+
+    /// 没建立 ACP actor 的角色在任务详情里按 idle/0 下发，标签不显示转圈。
+    #[test]
+    fn role_status_defaults_to_idle_without_actor() {
+        let status = role_status_dto("no-such-task-for-role-status");
+        assert_eq!(status.pm.status, "idle");
+        assert_eq!(status.dev.status, "idle");
+        assert_eq!(status.test.status, "idle");
+        assert_eq!(status.test.queued, 0);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["pm"]["status"], "idle");
+        assert_eq!(json["dev"]["queued"], 0);
+        assert_eq!(json["test"]["status"], "idle");
     }
 
     /// 清单步骤提交：标题折叠空白、步数有上限、空清单拒绝。

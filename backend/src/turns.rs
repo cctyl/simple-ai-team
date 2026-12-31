@@ -80,12 +80,16 @@ pub struct RoleBubble {
     pub truncated: bool,
 }
 
-/// 角色窗口一屏数据：按轮折叠的轨迹 + 气泡 + 窗口游标。
+/// 角色窗口一屏数据：按轮折叠的轨迹 + 气泡 + 独立框架通知 + 窗口游标。
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleFeed {
     pub turns: Vec<RoleTurn>,
     pub bubbles: Vec<RoleBubble>,
+    /// 不属于任何轮次的框架通知（轮次之间的编排事件、transcript 里的孤立
+    /// 系统事件）：按自己的时间独立渲染，不再吸进最近的一轮。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<RoleStep>,
     /// 窗口内最大条目偏移（下一次增量轮询的 afterOffset）。
     pub end_offset: u64,
     /// 窗口内最小条目偏移（向上翻页的 beforeOffset）。
@@ -429,14 +433,17 @@ pub struct FeedInput<'a> {
 /// 把一个窗口的 transcript 条目解析成按轮折叠的轻量结构。
 ///
 /// 单次线性扫描（与前端旧实现同语义）：user/框架指令开轮、turn_end 收轮、
-/// tool_call(_update) 按 toolCallId 聚合、timeline/chat 事件归入最近一轮。
+/// tool_call(_update) 按 toolCallId 聚合；timeline/chat 事件落在轮次区间内的
+/// 归入该轮步骤，区间外的与轮次之间的孤立 transcript 通知一起进 `notices`
+/// 独立渲染，不再吸给「最近的一轮」。
 /// PM 的气泡不在这里产出（用 chat.jsonl），开发/测试的气泡来自 transcript。
 pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
     let pm = input.role == "pm";
     let mut turns: Vec<RoleTurn> = Vec::new();
     let mut bubbles: Vec<RoleBubble> = Vec::new();
     let mut current: Option<TurnBuild> = None;
-    let mut pending_steps: Vec<RoleStep> = Vec::new();
+    // 不在任何轮次区间里的通知（会话建立/恢复、压缩等）：独立渲染，不归属轮次。
+    let mut orphan_steps: Vec<RoleStep> = Vec::new();
     let mut window_start = u64::MAX;
     let mut end_offset = 0u64;
 
@@ -444,7 +451,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                            at: &str,
                            offset: u64,
                            current: &mut Option<TurnBuild>,
-                           pending_steps: &mut Vec<RoleStep>| {
+                           orphan_steps: &mut Vec<RoleStep>| {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -468,7 +475,8 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
             turn.end_offset = turn.end_offset.max(offset);
             turn.steps.push(StepSlot::Direct(step));
         } else {
-            pending_steps.push(step);
+            // 不在任何轮次里：作为独立通知行渲染，不吸给下一轮。
+            orphan_steps.push(step);
         }
     };
 
@@ -493,7 +501,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                     } else {
                         "会话已恢复".to_string()
                     };
-                    push_notice(&label, &at, entry.offset, &mut current, &mut pending_steps);
+                    push_notice(&label, &at, entry.offset, &mut current, &mut orphan_steps);
                 }
             }
             "brief" => {
@@ -517,7 +525,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                 if let Some(turn) = current.as_mut() {
                     turn.steps.push(StepSlot::Direct(step));
                 } else {
-                    pending_steps.push(step);
+                    orphan_steps.push(step);
                 }
             }
             "user" => {
@@ -540,26 +548,12 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                         has_detail: !text.trim().is_empty(),
                         stamp: at.clone(),
                     };
-                    start_turn(
-                        &mut turns,
-                        &mut current,
-                        &mut pending_steps,
-                        &at,
-                        entry.offset,
-                        Some(step),
-                    );
+                    start_turn(&mut turns, &mut current, &at, entry.offset, Some(step));
                 } else {
                     if !pm {
                         bubbles.push(user_bubble(entry.offset, value, &at, &stage));
                     }
-                    start_turn(
-                        &mut turns,
-                        &mut current,
-                        &mut pending_steps,
-                        &at,
-                        entry.offset,
-                        None,
-                    );
+                    start_turn(&mut turns, &mut current, &at, entry.offset, None);
                 }
             }
             "agent" => {
@@ -584,11 +578,11 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                     has_detail: true,
                     stamp: at.clone(),
                 };
-                add_step(&mut current, &mut pending_steps, step, &at, entry.offset);
+                add_step(&mut current, step, &at, entry.offset);
             }
             "tool_call" | "tool_call_update" => {
                 let tool_call_id = field_str(value, "toolCallId");
-                let turn = ensure_turn(&mut current, &mut pending_steps, &at, entry.offset);
+                let turn = ensure_turn(&mut current, &at, entry.offset);
                 turn.end_offset = turn.end_offset.max(entry.offset);
                 let slot_key = if tool_call_id.is_empty() {
                     format!("idx-{}", entry.offset)
@@ -690,7 +684,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                     has_detail: !items.is_empty(),
                     stamp: at.clone(),
                 };
-                add_step(&mut current, &mut pending_steps, step, &at, entry.offset);
+                add_step(&mut current, step, &at, entry.offset);
             }
             "turn_end" => {
                 let error = field_str(value, "error");
@@ -713,7 +707,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                             &at,
                             entry.offset,
                             &mut current,
-                            &mut pending_steps,
+                            &mut orphan_steps,
                         );
                     } else if cancelled {
                         push_notice(
@@ -721,7 +715,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                             &at,
                             entry.offset,
                             &mut current,
-                            &mut pending_steps,
+                            &mut orphan_steps,
                         );
                     } else if !stop_reason.is_empty() && stop_reason != "end_turn" {
                         push_notice(
@@ -729,14 +723,14 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                             &at,
                             entry.offset,
                             &mut current,
-                            &mut pending_steps,
+                            &mut orphan_steps,
                         );
                     }
                 }
                 finish_turn(&mut turns, &mut current, Some(at), entry.offset, state);
             }
             "notice" => {
-                push_notice(text, &at, entry.offset, &mut current, &mut pending_steps);
+                push_notice(text, &at, entry.offset, &mut current, &mut orphan_steps);
             }
             other => {
                 if other.starts_with("compaction") {
@@ -746,7 +740,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                     } else {
                         format!("上下文已压缩：{}", brief_line(trimmed, 120))
                     };
-                    push_notice(&label, &at, entry.offset, &mut current, &mut pending_steps);
+                    push_notice(&label, &at, entry.offset, &mut current, &mut orphan_steps);
                 }
             }
         }
@@ -762,6 +756,7 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
     let mut feed = RoleFeed {
         turns,
         bubbles,
+        notices: orphan_steps,
         end_offset,
         window_start: if window_start == u64::MAX {
             0
@@ -778,7 +773,6 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
 fn start_turn(
     turns: &mut Vec<RoleTurn>,
     current: &mut Option<TurnBuild>,
-    pending_steps: &mut Vec<RoleStep>,
     at: &str,
     offset: u64,
     prompt: Option<RoleStep>,
@@ -792,45 +786,27 @@ fn start_turn(
         end_offset: offset,
         ..Default::default()
     };
-    if !pending_steps.is_empty() {
-        let steps: Vec<StepSlot> = pending_steps.drain(..).map(StepSlot::Direct).collect();
-        turn.steps = steps;
-    }
     if let Some(prompt) = prompt {
         turn.steps.push(StepSlot::Direct(prompt));
     }
     *current = Some(turn);
 }
 
-fn ensure_turn<'a>(
-    current: &'a mut Option<TurnBuild>,
-    pending_steps: &mut Vec<RoleStep>,
-    at: &str,
-    offset: u64,
-) -> &'a mut TurnBuild {
+fn ensure_turn<'a>(current: &'a mut Option<TurnBuild>, at: &str, offset: u64) -> &'a mut TurnBuild {
     if current.is_none() {
-        let mut turn = TurnBuild {
+        let turn = TurnBuild {
             start_at: at.to_string(),
             start_offset: offset,
             end_offset: offset,
             ..Default::default()
         };
-        if !pending_steps.is_empty() {
-            turn.steps = pending_steps.drain(..).map(StepSlot::Direct).collect();
-        }
         *current = Some(turn);
     }
     current.as_mut().expect("just ensured")
 }
 
-fn add_step(
-    current: &mut Option<TurnBuild>,
-    pending_steps: &mut Vec<RoleStep>,
-    step: RoleStep,
-    at: &str,
-    offset: u64,
-) {
-    let turn = ensure_turn(current, pending_steps, at, offset);
+fn add_step(current: &mut Option<TurnBuild>, step: RoleStep, at: &str, offset: u64) {
+    let turn = ensure_turn(current, at, offset);
     turn.end_offset = turn.end_offset.max(offset);
     turn.steps.push(StepSlot::Direct(step));
 }
@@ -907,41 +883,31 @@ fn event_agent(agent: Option<&str>) -> &'static str {
     }
 }
 
-/// 时间戳落在哪一轮：区间内直接归它，区间外归最近的一轮（web 端同语义）。
-fn nearest_turn_for_stamp<'a>(turns: &'a [RoleTurn], stamp: &str) -> Option<&'a RoleTurn> {
-    if turns.is_empty() {
-        return None;
-    }
+/// 时间戳落在哪一轮：只认「区间内」——事件发生在轮次的 [start, end] 里才是
+/// 这一轮的（running 轮没有终点，start 之后都算）。
+///
+/// 区间外的编排事件（其他角色的启动/完成、交付通知、两次轮次之间的间隔）
+/// 不属于任何一轮，由调用方放进 [`RoleFeed::notices`] 独立渲染：硬塞给
+/// 「最近的一轮」会让轮次卡片里全是几十分钟前的时间戳——卡片排在最新
+/// 消息之后、内容却更旧，时间线看起来就像顺序颠倒了。
+fn turn_containing_stamp<'a>(turns: &'a [RoleTurn], stamp: &str) -> Option<&'a RoleTurn> {
     let event_ms = stamp_ms(stamp);
     let event_clock = clock_stamp(stamp);
     let ev = if event_ms > 0 { event_ms } else { event_clock };
-    let mut best: Option<&RoleTurn> = None;
-    let mut best_dist = i64::MAX;
-    for turn in turns {
+    if ev <= 0 {
+        return None;
+    }
+    turns.iter().find(|turn| {
         let start = stamp_ms(&turn.start_at);
+        if start <= 0 {
+            return false;
+        }
         let end = turn.end_at.as_deref().and_then(|at| {
             let ms = stamp_ms(at);
             if ms > 0 { Some(ms) } else { None }
         });
-        if start <= 0 || ev <= 0 {
-            continue;
-        }
-        if ev >= start && (end.is_none() || ev <= end.unwrap()) {
-            return Some(turn);
-        }
-        let dist = if ev < start {
-            start - ev
-        } else if let Some(end) = end {
-            if ev > end { ev - end } else { i64::MAX }
-        } else {
-            i64::MAX
-        };
-        if dist < best_dist {
-            best_dist = dist;
-            best = Some(turn);
-        }
-    }
-    best
+        ev >= start && end.is_none_or(|end| ev <= end)
+    })
 }
 
 fn insert_step_by_stamp(steps: &mut Vec<RoleStep>, step: RoleStep) {
@@ -953,7 +919,16 @@ fn insert_step_by_stamp(steps: &mut Vec<RoleStep>, step: RoleStep) {
     steps.insert(index, step);
 }
 
-/// timeline 框架事件（以及 PM 的 chat event 行）按时间归入最近一轮的轨迹步骤。
+/// 稳定 id 用的内容哈希：增量窗口里列表下标会变，只有内容不变。
+fn text_hash(text: &str) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+/// timeline 框架事件（以及 PM 的 chat event 行）：区间内的归入那一轮的轨迹
+/// 步骤，区间外的进 [`RoleFeed::notices`] 独立渲染。
 fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
     if input.events.is_empty()
         && !(input.role == "pm" && input.messages.iter().any(|m| m.role == "event"))
@@ -966,20 +941,19 @@ fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
     let mut sys_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if input.role == "pm" {
-        for (index, message) in input.messages.iter().enumerate() {
-            if message.role != "event" {
-                continue;
-            }
+        for message in input.messages.iter().filter(|m| m.role == "event") {
             let trimmed = message.text.trim().to_string();
             if trimmed.is_empty() {
                 continue;
             }
             sys_texts.insert(trimmed.clone());
             let stamp = normalize_at(&message.at);
+            // id 用时刻+内容哈希而不是列表下标：增量窗口只带新增消息，
+            // 下标会变，客户端按 id 去重就会失效（同一条事件合并成两条）。
             candidates.push((
                 stamp.clone(),
                 RoleStep {
-                    id: format!("chat:{index}"),
+                    id: format!("chat:{}:{:08x}", stamp, text_hash(&trimmed)),
                     at: stamp.clone(),
                     kind: "notice".to_string(),
                     agent: "frame".to_string(),
@@ -1014,7 +988,10 @@ fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
             continue;
         }
         let step = RoleStep {
-            id: format!("ev:{}", event.seq.unwrap_or(0)),
+            id: match event.seq {
+                Some(seq) => format!("ev:{seq}"),
+                None => format!("ev:{}:{:08x}", stamp, text_hash(&event.text)),
+            },
             at: stamp.clone(),
             kind: "notice".to_string(),
             agent: event_agent(event.agent.as_deref()).to_string(),
@@ -1029,25 +1006,18 @@ fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // events 的 id 可能与步骤 id 冲突（都以内容无关的前缀区分过，这里不会）；
-    // 先给每个候选找到目标轮，再按 stamp 插进该轮步骤序列。
+    // 区间内的候选按 stamp 插进该轮步骤序列；区间外的放进独立通知行，
+    // 不再吸给「最近的一轮」（卡片里全是旧时间戳，时间线看起来像乱序）。
     let mut by_turn: HashMap<String, Vec<RoleStep>> = HashMap::new();
-    let turn_ids: Vec<String> = feed.turns.iter().map(|t| t.id.clone()).collect();
-    // nearest_turn_for_stamp 需要轮次的起止；先存 (id, start, end) 再逐个匹配。
-    let turn_times: Vec<(String, String, Option<String>)> = feed
-        .turns
-        .iter()
-        .map(|t| (t.id.clone(), t.start_at.clone(), t.end_at.clone()))
-        .collect();
-    let mut turn_refs: Vec<RoleTurn> = feed.turns.clone();
+    let mut loose: Vec<RoleStep> = Vec::new();
+    let turn_refs: Vec<RoleTurn> = feed.turns.clone();
     for (stamp, step) in candidates {
-        let target = nearest_turn_for_stamp(&turn_refs, &stamp);
-        let Some(target) = target else { continue };
-        let id = target.id.clone();
-        if !turn_ids.contains(&id) {
-            continue;
+        match turn_containing_stamp(&turn_refs, &stamp) {
+            Some(target) => {
+                by_turn.entry(target.id.clone()).or_default().push(step);
+            }
+            None => loose.push(step),
         }
-        by_turn.entry(id).or_default().push(step);
     }
 
     for turn in feed.turns.iter_mut() {
@@ -1063,6 +1033,12 @@ fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
                 turn.step_count,
             );
         }
+    }
+    if !loose.is_empty() {
+        feed.notices.extend(loose);
+    }
+    if feed.notices.len() > 1 {
+        feed.notices.sort_by(|a, b| a.stamp.cmp(&b.stamp));
     }
 }
 
@@ -1349,6 +1325,8 @@ pub fn clip_feed(
     }
     // 首屏/翻页（没有 afterOffset 过滤）时，气泡跟随保留的轮次：比最旧保留轮更早的
     // 气泡没有对应轮次可交错，一并裁掉；一个轮都没有就兜底留最近 20 条。
+    // 通知行不按轮次边界裁：轮次开始前的会话建立/派工单等前奏就在最旧保留轮
+    // 之前，裁掉会把上下文丢掉；数据量与旧行为（并进轮次步骤）等同。
     if after_offset.is_none() {
         match feed.turns.first() {
             Some(oldest) => {
@@ -1359,6 +1337,8 @@ pub fn clip_feed(
             None => {
                 let cut = feed.bubbles.len().saturating_sub(20);
                 feed.bubbles.drain(..cut);
+                let cut = feed.notices.len().saturating_sub(20);
+                feed.notices.drain(..cut);
             }
         }
     }
@@ -1448,22 +1428,24 @@ mod tests {
         let turn = &feed.turns[0];
         assert_eq!(turn.state, "done");
         assert_eq!(turn.id, "t10");
-        assert_eq!(turn.summary, "3 步 · 用时 31 秒");
-        // 会话建立通知 + 思考 + 工具 = 3 步（agent 回复是气泡，不进轨迹）。
-        assert_eq!(turn.steps.len(), 3);
-        assert_eq!(turn.steps[0].text, "会话已建立（Pi）");
-        assert!(turn.steps[1].text.starts_with("思考 · 先找日志文件"));
-        assert_eq!(turn.steps[2].kind, "tool");
-        assert_eq!(turn.steps[2].text, "执行命令 · ls logs");
-        assert_eq!(turn.steps[2].offsets, vec![30, 40]);
-        assert!(turn.steps[2].has_detail);
+        assert_eq!(turn.summary, "2 步 · 用时 31 秒");
+        // 思考 + 工具 = 2 步（agent 回复是气泡，不进轨迹）；轮次开始前的
+        // 「会话已建立」不属于这一轮，进独立通知行。
+        assert_eq!(turn.steps.len(), 2);
+        assert!(turn.steps[0].text.starts_with("思考 · 先找日志文件"));
+        assert_eq!(turn.steps[1].kind, "tool");
+        assert_eq!(turn.steps[1].text, "执行命令 · ls logs");
+        assert_eq!(turn.steps[1].offsets, vec![30, 40]);
+        assert!(turn.steps[1].has_detail);
+        assert_eq!(feed.notices.len(), 1);
+        assert_eq!(feed.notices[0].text, "会话已建立（Pi）");
         assert_eq!(feed.bubbles.len(), 2);
         assert_eq!(feed.bubbles[0].role, "user");
         assert_eq!(feed.bubbles[0].text, "帮我看下日志");
         assert_eq!(feed.bubbles[1].role, "dev");
         assert_eq!(feed.bubbles[1].text, "日志里有两条记录。");
         assert_eq!(feed.end_offset, 60);
-        // 翻页游标最早保留轮的起始偏移（会话建立通知属于该轮，轮起点是 user 的 10）。
+        // 翻页游标最早保留轮的起始偏移（轮起点是 user 的 10）。
         assert_eq!(feed.window_start, 10);
         assert!(!feed.has_more);
     }
@@ -1606,6 +1588,98 @@ mod tests {
         assert_eq!(turn.steps[1].detail.as_deref(), Some("node dist/index.js"));
         assert_eq!(turn.steps[2].kind, "thought");
         assert_eq!(turn.summary, "3 步 · 用时 10 秒");
+    }
+
+    /// 空闲期的编排事件（离所有轮次都远）不再被吸进最近的一轮：
+    /// 不然闲聊轮卡片排在最新消息之后、内容却全是几十分钟前的时间戳，
+    /// 时间线看起来就像顺序颠倒了。
+    #[test]
+    fn idle_events_far_from_turns_are_not_absorbed() {
+        let entries = vec![
+            entry(
+                0,
+                json!({"type": "user", "at": at_time("10:00:00"), "source": "framework", "stage": "dev-1", "text": "干活"}),
+            ),
+            entry(
+                20,
+                json!({"type": "turn_end", "at": at_time("10:00:10"), "stopReason": "end_turn"}),
+            ),
+        ];
+        let events = vec![
+            TimelineEvent {
+                task_id: "t".into(),
+                at: at_time("10:58:00"),
+                kind: "info".into(),
+                agent: None,
+                text: "启动 测试 ACP agent".into(),
+                seq: Some(4),
+                detail: None,
+            },
+            TimelineEvent {
+                task_id: "t".into(),
+                at: at_time("11:20:00"),
+                kind: "info".into(),
+                agent: None,
+                text: "启动 开发 ACP agent".into(),
+                seq: Some(5),
+                detail: None,
+            },
+        ];
+        let input = FeedInput {
+            role: "dev",
+            entries: &entries,
+            events: &events,
+            messages: &[],
+            created_at: "2026-12-23 00:00:00",
+        };
+        let mut feed = build_role_feed(&input);
+        clip_feed(&mut feed, 50, None, None);
+        let turn = &feed.turns[0];
+        assert_eq!(turn.steps.len(), 1, "远离轮次的事件不并入");
+        assert_eq!(turn.steps[0].kind, "command");
+        // 不并入不等于丢弃：作为独立通知行按自己的时间渲染。
+        assert_eq!(feed.notices.len(), 2);
+        assert_eq!(feed.notices[0].text, "启动 测试 ACP agent");
+        assert_eq!(feed.notices[1].text, "启动 开发 ACP agent");
+    }
+
+    /// 轮次开始前的框架前奏（派工单在开轮指令之前）：不属于任何轮次区间，
+    /// 进独立通知行按自己的时间渲染，不再吸进下一轮。
+    #[test]
+    fn event_before_turn_becomes_standalone_notice() {
+        let entries = vec![
+            entry(
+                0,
+                json!({"type": "user", "at": at_time("10:00:10"), "source": "framework", "stage": "dev-1", "text": "干活"}),
+            ),
+            entry(
+                20,
+                json!({"type": "turn_end", "at": at_time("10:00:20"), "stopReason": "end_turn"}),
+            ),
+        ];
+        let events = vec![TimelineEvent {
+            task_id: "t".into(),
+            at: at_time("10:00:05"),
+            kind: "info".into(),
+            agent: None,
+            text: "派工单已写入".into(),
+            seq: Some(6),
+            detail: None,
+        }];
+        let input = FeedInput {
+            role: "dev",
+            entries: &entries,
+            events: &events,
+            messages: &[],
+            created_at: "2026-12-23 00:00:00",
+        };
+        let mut feed = build_role_feed(&input);
+        clip_feed(&mut feed, 50, None, None);
+        let turn = &feed.turns[0];
+        assert_eq!(turn.steps.len(), 1);
+        assert_eq!(turn.steps[0].kind, "command");
+        assert_eq!(feed.notices.len(), 1);
+        assert_eq!(feed.notices[0].text, "派工单已写入");
     }
 
     #[test]

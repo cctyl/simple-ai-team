@@ -196,9 +196,10 @@ ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管
 
 `role` 为 `pm` / `dev` / `test`。PM 的日常聊天仍走 `POST /api/tasks/{id}/chat`（原样入队 PM 会话，回复落 `chat.jsonl` 并广播 `chat` 事件）。
 
-任务详情与列表（`GET /api/tasks/{id}` / `GET /api/tasks`）额外下发两个轻量统计，前端角色标签与徽标开局即可用，不需要先加载对应角色的会话快照：
+任务详情与列表（`GET /api/tasks/{id}` / `GET /api/tasks`）额外下发两个轻量统计与各角色运行态，前端角色标签与徽标开局即可用，不需要先加载对应角色的会话快照：
 
 - `roleUsage`：`{pm, dev, test}`，每项取自 `sessions/<role>.usage.json` 的 `used` / `size`（会话 actor 每次 `usage_update` 重写该文件），角色没跑过为 `null`；
+- `roleStatus`：`{pm, dev, test}`，每项 `{status, queued}`，直接取内存里的 ACP 会话快照（`idle`/`connecting`/`running`/`error` 与排队数），没有存活 actor 的角色为 `idle`/`0`；角色标签的转圈与排队徽标只看它（并随 `session-events` 的 `status` 事件实时更新），停在别的页签也能看到其他角色正在执行；
 - `promptCount`：`logs/prompts.jsonl` 的非空行数。
 
 按需加载只留给大体积数据：transcript、`/turns` 轮次与「提示词」页签的整表记录全文。
@@ -237,7 +238,7 @@ PM 调 `/control/deliver` 交付；FAIL 由 PM 决定修代码/改用例/接受�
 （测试的输入只有用例、任务书和项目，不需要跨轮记忆），旧测试会话上下文坏掉时不会再把坏上下文拖进来。
 
 测试角色也支持**会话级** CLI 与模型：`PUT /api/tasks/{id}/agents` 的 `test` 字段与 pm/dev 同构，
-写入 `state.json` 的 `testCli`/`testModel`；换测试 CLI 会立即换新测试会话，改模型从下一次测试生效。
+写入 `state.json` 的 `testCli`/`testModel`；换测试 CLI 会立即换新测试会话，改模型从下一次测试生效（首次进测试阶段绑定的测试 CLI 会落盘，之后只改模型不会误清测试会话）。用户手动暂停一轮测试/开发只结束当前 turn、保留会话，接着发消息续用同一上下文，不重发角色规则。
 
 ## 6. 目录
 
@@ -287,7 +288,8 @@ PM 调 `/control/deliver` 交付；FAIL 由 PM 决定修代码/改用例/接受�
 agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 会话会自动补发一次角色规则。
 手动压缩接口 `POST /api/tasks/{id}/compact` 的 `target` 支持 `pm` / `dev` / `test`，三个角色共用同一入口。
 `/control/dev` 遇到 `length`、或开发没写出报告时弃用当前开发会话（清空 `devSessionId`），
-下一次进入全新 ACP 会话并重新下发 `brief_dev.md`。
+下一次进入全新 ACP 会话并重新下发 `brief_dev.md`。用户手动暂停（取消当前 turn）不弃用会话，
+角色规则只在会话建立、切换会话/CLI、或非 systemPrompt 会话压缩后补发一次。
 
 ### 打回上限后的反思重试
 
@@ -323,6 +325,9 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 | ACP 启动 | 适配器命令（如 `["node","d:/project/pi-acp/dist/index.js"]`，写进 `config.json` 的 `command`） | 默认 `codebuddy --acp` | 默认 `opencode acp` |
 | 能力 | 适配器支持 `loadSession`/`resume`/slash 命令/usage；不支持 `systemPrompt`，角色规则走新会话首条消息 | 原生 ACP；支持 `loadSession`/slash 命令等（能力按 `initialize` 返回协商） | 原生 ACP |
 | 压缩 | 原生命令 `/compact` | 原生命令 `/compact` | 原生命令 `/compact` |
+| 权限模式（免询问） | 无权限模式（`modes` 是思考等级，默认即免询问） | 会话启动/恢复后切 `bypassPermissions`（`fullAccess` 兜底） | 会话启动/恢复后切 `build`（全工具；`plan` 只读不可用） |
+
+**权限模式不向用户暴露**：所有角色、所有 CLI 统一按免询问运行，界面不再渲染模式选择。后端在会话启动/恢复（每次 `ensure_live`）后调用 `apply_bypass_mode`，从 agent 返回的 `modes` 里按候选 `bypassPermissions` → `bypass` → `fullAccess` → `build`（忽略大小写）选出免询问模式并 `session/set_mode` 切过去；pi 的 `modes` 是思考等级（`is_thinking_modes`），不参与切换。`/sessions/{role}/config` 的 `modeId` 与 `mode` 配置项对权限模式 agent 直接拒绝（避免绕过），思考等级类 `modeId` 仍放行。`session/request_permission` 仍自动批准作为兜底。**适配新 Agent CLI** 时要确认它是否有权限模式（ACP `modes` 或 `configOptions` 的 `mode` 项）及其免询问模式的 id：名字不统一时要加进 `BYPASS_MODE_IDS`（或在外层适配器里保证默认免询问），并把该 CLI 补进上表「权限模式（免询问）」一列。
 
 会话能力全部按 `initialize` / `session/new` 返回值协商：`session/resume` 优先（不重放历史），
 没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；

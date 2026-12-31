@@ -566,7 +566,7 @@
   - 占位符：全部 `prompt` 中 `{{` 仅允许 `{{VERDICT}}`，且只出现在 `template:"pm_review"` 记录（每条固定 2 处，设计保留）；其它任何 `{{` 残留（`{{BRIEF}}`、`{{TASK_DIR}}` 等）均判失败。说明：`test_exec` 的 `prompt` 内嵌 `TESTS.md` 原文，若原文自身含 `{{`，在记录中标注来源，不直接判缺陷。
   - 旧无头日志：A/B/主会话的 `logs/` 中**不存在**旧无头执行器产物——`<阶段>.jsonl`（如 `logs/chat.jsonl`、`logs/dev-1.jsonl`、`logs/review-1.jsonl`）、`<阶段>.stderr.log`、`<阶段>.prompt.md`；只存在 ACP 运行期文件：`acp-pm.jsonl`、`acp-dev.jsonl`、`acp-test.jsonl`（按角色是否跑过）及对应 `acp-*.stderr.log`、`prompts.jsonl`、`timeline.md`、`scheduler.log`（`task.txt` 若存在不参与判定）。
   - 无旧无头痕迹：`timeline.md` 启动行形如「启动 PM ACP agent（…）」「PM ACP 已连接：…（load=… resume=… systemPrompt=…）」，不含 `--mode json` / `--mode rpc`；`scheduler.log`、`acp-*.jsonl` 无 `--mode json` / `--mode rpc`；`acp-*.jsonl` 含 `initialize`、`session/new` / `session/load` / `session/resume`、`session/prompt` 等 ACP 方法；`logs/` 下无 `chat.jsonl`；会话根 `<会话>/chat.jsonl` 正常存在（有意的聊天记录，不是旧无头日志）。
-  - **timeline 内容边界**：新产生的 `timeline.md` 只含框架事件（`## 阶段…`、`[调度器]`、`[警告]`、`[错误]`），不含角色动作行（`[pm]` / `[dev]` / `[test]` 的思考/工具调用）；角色过程只存在 `sessions/<role>.jsonl`。旧会话的 `timeline.md` 可能残留历史角色动作行，读取侧（`/activity`、`event_count`、`recent_timeline`）会忽略，不计入框架事件数；刷新页面旧任务不报错。
+  - **timeline 内容边界**：新产生的 `timeline.md` 只含框架事件（`## 阶段…`、`[调度器]`、`[调度器@角色]`、`[警告]`、`[警告@角色]`、`[错误]`），不含角色动作行（`[pm]` / `[dev]` / `[test]` 的思考/工具调用）；角色过程只存在 `sessions/<role>.jsonl`。旧会话的 `timeline.md` 可能残留历史角色动作行，读取侧（`/activity`、`event_count`、`recent_timeline`）会忽略，不计入框架事件数；刷新页面旧任务不报错。
   - 折叠展示：三角色页签都能看到「已完成，用时 X」折叠块；展开后思考/工具/框架指令等步骤可再展开详情；框架事件不在折叠块内、直接按时间顺序显示；`chat.jsonl` 同文系统事件只显示一次。
   - 旧会话例外：升级前创建的旧会话可能残留旧无头日志（兼容兜底，见 ACP 专项 T-A10）；本用例只对 ACP 时期创建的会话判定。
 - **证据位置**：`{{` 扫描输出；`logs/` 文件清单；`--mode` 检索输出；提示词页签截图；`GET /prompts` 响应；各会话 `timeline.md` 启动行；`acp-*.jsonl` 方法列表。
@@ -765,12 +765,12 @@
 3. **`history_replay` 是原样发送的唯一设计例外**：切换 PM CLI 或 PM「新会话」后的首轮，`user` 正文是包裹后的回放文本，不是原话；仅此一轮，下一轮恢复原样（S05 的「原样」用于未换会话/未回放的普通轮次）。
 4. **`brief` 数量口径**：每条 ACP 会话建立时 1 条（`firstPrompt` 时落 transcript；`systemPrompt` 时仅随 `session/new` 传入、不落 `brief` 提示词记录）；换会话、换 CLI 会新增 1 条；压缩后若 adapter 上报 compaction，pi-acp 下一轮可能新增 1 条 `brief-refresh`。S05 的「仅一次」指单会话、无压缩/换会话/换 CLI 的场景。
 5. **CodeBuddy 依赖本机登录态与模型列表**：受限环境可能返回 `Authentication required` 或模型列表缺少 `deepseek-v4.1-flash`；按 5.1 记「阻塞」，不换其它模型顶替。切回 pi 时模型必须回到 `shangtang-lite/sensenova-6.8-flash-lite`。
-6. **模型列表缓存**：`GET /api/models` 后端有约 10 分钟缓存、前端有 localStorage 缓存；验证列表刷新时点弹层里的「↻ 刷新模型列表」（`refresh=true`），不要以旧缓存判失败。模型探测不新建任务会话、不调用模型。
+6. **模型列表缓存**：模型列表由后端持久化在设置库 `model_lists` 表，启动后后台刷新一次当前配置用到的 CLI、每天本地 07:00 再刷新一次，刷新完成经 `GET /api/models/events` SSE 推送并自动更新界面；`GET /api/models` 默认返回后端缓存（缓存过期或无缓存时后台补拉），`refresh=true` 才会同步强制探测；前端不再使用 localStorage 缓存。模型探测不新建任务会话、不调用模型。
 7. **`acp-<role>.jsonl` 每次进程启动被重写**：重启/换会话/换 CLI 后旧协议行不保留；跨重启的会话证据看 `sessions/<role>.jsonl`（追加写，不截断）与 `prompts.jsonl`。修复后日志同时记录两个方向：客户端请求（`initialize`/`session/new`/`session/prompt`/`session/set_config_option`/`session/cancel` 等，带 `id` 与 `method`）与 agent 响应/通知；修复前的旧会话日志只有 agent→client 方向。
 8. **旧会话的旧无头日志**：升级前创建的会话可能残留 `logs/<阶段>.jsonl`、`<阶段>.prompt.md`（兼容兜底）；S24 只对 ACP 时期创建的会话判定；若在旧会话执行，先确认来源，不直接判本次迁移缺陷。
 9. **重启时任务在跑属另一条语义**：启动恢复会把残留 busy 转回讨论态并结束 active 目标（设计行为），不能拿来做 S25 的「状态不丢」；S25 要求重启前空闲、无 active 目标。若恰在 PM 长任务期间重启，单独记录恢复结果。
 10. **条件分支的判定**：模型列表只有当前模型（S08/S09）、pi-acp 未宣告 `/compact`（S13）、adapter 不上报 compaction（S16）、PM 未按要求拆 2 步（S19/S20）、主会话已交付或无 `TESTS.md`（S22）——均在记录表「备注」写清实际值与处理方式；不得为凑预期去改用例或改状态。
 11. **不改源码、不造数据**：执行期间只通过界面操作（及页面内 `fetch` 做 400/409 兜底校验）驱动；`state.json`/`chat.jsonl`/transcript/报告只读作证据；测试夹具（`smoke/` 下小文件）可在测试项目内创建/清理，不纳入仓库。
-12. **timeline 与角色过程的数据边界**：`logs/timeline.md` 只存框架事件（阶段标题、`[调度器]`/`[警告]`/`[错误]`）；角色思考、工具调用、框架指令、计划只存 `sessions/<role>.jsonl`。`/activity`、SSE 的 `seq`、`event_count`、`recent_timeline` 都只认框架事件；旧时间线里的角色动作行（`[pm]/[dev]/[test]`）与多行详情续行读取时被忽略（不删除旧文件）。判「落在 timeline」时以 `[pm]/[dev]/[test]` 标签为准；旧任务允许残留，但新跑轮次再出现即判缺陷。
+12. **timeline 与角色过程的数据边界**：`logs/timeline.md` 只存框架事件（阶段标题、`[调度器]`/`[调度器@角色]`/`[警告]`/`[警告@角色]`/`[错误]`；只与单个角色相关的编排动作带 `@角色` 归属，`/turns` 只下发给该角色窗口，全局阶段与状态流转不归属）；角色思考、工具调用、框架指令、计划只存 `sessions/<role>.jsonl`。`/activity`、SSE 的 `seq`、`event_count`、`recent_timeline` 都只认框架事件；旧时间线里的角色动作行（`[pm]/[dev]/[test]`）与多行详情续行读取时被忽略（不删除旧文件）。判「落在 timeline」时以 `[pm]/[dev]/[test]` 标签为准；旧任务允许残留，但新跑轮次再出现即判缺陷。
 13. **折叠展示口径**：角色过程按「轮」折叠（提示词/框架指令 → 一轮执行 → `turn_end` 为一轮）；块头显示「已完成，用时 X」（失败/取消/执行中分别为「失败/已取消，用时 X」「执行中…」）；展开后步骤按出现顺序列出，思考/工具/框架指令/角色规则/计划都默认收起，点开看内联详情；同一 `toolCallId` 的 `tool_call`+`tool_call_update` 只占一条。最终回复气泡与框架事件不在折叠块内。`chat.jsonl` 的 event 行与 timeline 同文时只显示一次（去重键是文本完全相等）。
 14. **维护约定**：本文件只定义用例，不写执行结果；每次执行把结果填入 5.2 的记录表（或另建回归记录），缺陷按 5.3 记录。新增/修改 ACP 相关模板或会话行为时，同步更新本文件与《测试用例清单》Y 组，并跑 `cargo test every_template_placeholder_is_provided`。
