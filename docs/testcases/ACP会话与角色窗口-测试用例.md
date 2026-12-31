@@ -50,6 +50,7 @@
 | T-A27 | 超大 transcript 分层按需加载与增量 | 选择一个开发会话 `sessions/dev.jsonl` 已上百 MB 的任务，从 PM 切到开发标签；展开末尾大轮次并翻步骤页；点开一个工具步骤；再执行一次增量轮询 | 首屏只请求 `GET /sessions/{role}/turns?limit=3`（响应只含 3 轮摘要 + 轻步骤，不含 tool/thought 单行；`task-27` dev 首屏约 36KB，PM 约 7KB），客户端不再下载/解析原始 transcript；向上翻页带 `beforeOffset`、滚动到底部自动加载更早轮次；展开某轮时才请求 `/steps?turn=t<offset>&offset=&limit=50`（只返回一页 50 条，约 10KB，不再一次下载整轮 1209 条），翻页时按新 offset 再取 50 条；点步骤才请求 `/step?offsets=...` 回读完整 rawInput/rawOutput（64KB 封顶）；运行中自动展开、结束后自动折叠；增量轮询只带 `afterOffset`，无新增时响应约百字节；时间线事件不单独铺行，已并入轮次步骤；验证：`cargo test turns`（解析/轮次/分页/裁剪/详情）、`npm run build` |
 | T-A28 | 实时思考归入运行轮次与详情完整展示 | 开发/测试/PM 运行中进入思考阶段，观察时间轴；待思考落盘后在展开的轨迹列表点击该「思考」步骤（以及任一带省略号的工具步骤） | 流式思考显示在当前运行轮次折叠块内部末尾（标「思考中…」），不再作为独立消息行游离在轮次外；点击实时思考可看当前全文；思考落盘/轮结束自动折叠后由正式「思考」步骤替换且不重复；点击轨迹步骤弹出的「轨迹详情」必须显示 `/step?offsets=` 返回的完整正文（不再只有行内 60 字省略预览），超过 64KB 才提示截断；验证：`npm run build` + 浏览器实测（task-27 dev `s140037211` 思考详情 10433 字全量显示） |
 | T-A29 | 原生命令列表在重启/空闲后恢复 | 后端重启后（或打开 ACP 进程已退出的旧任务、尚未跑过的角色），不先发消息，切到 PM/开发/测试角色标签并读取 `GET /tasks/{id}/sessions/{role}/meta`，再在输入框键入 `/` | `meta` 的 `commands`/`availableCommands` 仍为 agent 宣告的命令（pi-acp 10 条）；输入 `/` 立即弹出命令面板（含 `/compact`）；旧任务从 `logs/acp-<role>.jsonl` 尾部恢复或在无 meta 时做一次 `initialize+session/new` 能力探测（等待异步 `available_commands_update`，不调模型）并落盘，meta 的 `commandsKnown=true` 后不再重复探测；验证：`cargo test acp::session::tests` + 浏览器实测（task-27-20261220-185328 修复前无面板、修复后 10 条；task-29-20261210-110113 无 meta 首次探测三角色均 10 条） |
+| T-A30 | 后台发起的 PM 轮收尾后界面不残留运行态 | 不发送任何用户消息，触发一个后台 PM 轮（如直接测试完成后的 `pm_test_result` 分析、交付汇报、信号通知），等待 PM 回复出现在聊天流 | 回复出现后 `GET /api/tasks/{id}` 的 `chatRunning=false` 且前端任务快照同步刷新：不再显示「PM 正在回复」/停止按钮消失、输入框恢复可直接发送，无需刷新页面；PM 角色快照若曾为 running 也同步回 idle；验证：`npm run build` + task-27-20261227-203815 实测（修复前 11:00 回复完成后界面仍卡在 PM 运行中，刷新才好；修复后 SSE `chat` 收尾即刷新任务快照） |
 | T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置、或仅在设置库配了 CLI/模型时，完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`（本地 pi-acp 声明 resume 时走 `session/resume`），不再重发 `brief` |
 
 ## 结果记录表
@@ -68,7 +69,7 @@
 
 ## 判定标准
 
-- T-A01~T-A29 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
+- T-A01~T-A30 与 T-E01~T-E02 全部通过；任一失败按缺陷记录并修复后整套重跑。
 - 重点回归：T-A02/T-A03（不允许每轮重复注入固定提示词）、T-A05/T-A08（原生命令与新会话）、T-A10（旧任务不崩）。
 
 ## 已知边界

@@ -231,6 +231,26 @@ function scheduleDraftSave() {
 
 watch([draft, draftImages], scheduleDraftSave, { flush: 'sync' })
 
+/** 输入框随内容自适应高度（上限对齐 CSS 的 max-height: 140px），避免多行内容被压在 1 行里滚动、首行被裁掉。 */
+const COMPOSER_MAX_HEIGHT = 140
+function resizeComposer() {
+  const el = textareaRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  const next = Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT)
+  el.style.height = `${next}px`
+  const overflow = el.scrollHeight > COMPOSER_MAX_HEIGHT
+  el.style.overflowY = overflow ? 'auto' : 'hidden'
+  // 内容变少时把看过底部的滚动位置拉回顶部，别让首行留在视口外。
+  if (!overflow) el.scrollTop = 0
+}
+
+watch(draft, () => void nextTick(resizeComposer))
+watch(
+  () => props.task?.id,
+  () => void nextTick(resizeComposer),
+)
+
 /**
  * 读某个会话的草稿并回填。
  *
@@ -1226,6 +1246,7 @@ onMounted(() => {
   draftTaskId = props.task?.id ?? null
   draftRole = roleKey.value
   void loadDraft(draftRole, draftTaskId)
+  void nextTick(resizeComposer)
   // 坐标条的高亮要先对一次，刷新后不会一直空着；首次进入/切回 PM 标签时
   // 面板是重新挂载的，不补这次滚动会停在最上面。
   syncActiveMark()

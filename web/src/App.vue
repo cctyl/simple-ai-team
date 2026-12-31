@@ -2025,18 +2025,28 @@ async function finishChatIfDone(id: string) {
   finishingChats.add(id)
   try {
     // 没有待回复的消息时也要读一次对话：这条 `chat` 事件可能来自「你没发消息、
-    // 后台自己写了一轮」（例如交付汇报），此时没有 in-flight 记录，直接返回
-    // 就会把新消息整条丢掉。
+    // 后台自己写了一轮」（例如交付汇报、测试结果分析、信号通知），此时没有
+    // in-flight 记录，直接返回就会把新消息整条丢掉。
     const list = await api.chat(id)
     if (currentId.value === id) messages.value = list
-    if (!isSending(id)) return
+    const wasSending = isSending(id)
+    // 任务快照同样要刷新：后台轮开始时 chatRunning 被置为 true，收尾时后端已置回
+    // false；不刷新的话会一直停在「PM 正在回复」/停止按钮亮着，直到用户手动刷新
+    // （busy 为 false 时兜底轮询也不会跑）。
     const task = await api.getTask(id)
-    if (!isSending(id)) return
+    if (wasSending && !isSending(id)) return
     if (currentId.value === id) {
       current.value = task
-      const index = tasks.value.findIndex((item) => item.id === id)
-      if (index >= 0) tasks.value[index] = task
+      syncCompactState(task)
+      // 若这里正是 PM 会话收尾，顺手把仍停在 running 的角色快照拉回真实状态
+      // （防止 SSE 丢掉 status=idle 时角色窗口卡在「执行中」）。
+      if (roleSessions.value.pm?.status === 'running') {
+        void loadRoleSession('pm', id, true)
+      }
     }
+    const index = tasks.value.findIndex((item) => item.id === id)
+    if (index >= 0) tasks.value[index] = task
+    if (!wasSending) return
     const last = [...list].reverse().find((message) => message.role === 'user' || message.role === 'pm')
     if (last?.role === 'pm' || !task.chatRunning) {
       clearSending(id)
