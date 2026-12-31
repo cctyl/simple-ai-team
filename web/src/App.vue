@@ -96,9 +96,14 @@ let sessionRetryTimer: number | undefined
 const activeSnapshot = computed(() => roleSessions.value[activeRole.value])
 const activeCommands = computed(() => activeSnapshot.value?.commands ?? [])
 
-/** 角色标签上的紧凑上下文用量（如 `20k/256k`）；没有 usage 时返回空串。 */
+/**
+ * 角色标签上的紧凑上下文用量（如 `20k/256k`）。
+ * 优先用已加载快照里 SSE 实时维护的值；快照还没拉的角色回退到任务详情
+ * 常驻下发的 `roleUsage`（来自 sessions/<role>.usage.json），开局就有数字。
+ */
 function roleUsageText(role: RoleKey): string {
-  const usage = roleSessions.value[role]?.usage
+  const usage =
+    roleSessions.value[role]?.usage ?? (current.value?.roleUsage?.[role] ?? undefined)
   if (!usage || typeof usage.used !== 'number') return ''
   const used = Math.round(usage.used / 1000)
   const size =
@@ -273,6 +278,32 @@ function handleSessionEvent(id: string, event: SessionEvent) {
     if (!text) return
     queueRoleLive(role, payload.channel === 'thought' ? 'thought' : 'text', text)
     return
+  }
+  // 统计量不依赖角色快照：任何角色的用量 / 提示词注入都直接更新任务对象，
+  // 三个角色标签与徽标在没加载该角色快照时也能跟着跑。
+  if (current.value && currentId.value === id) {
+    if (event.kind === 'usage') {
+      const payload = event.payload ?? {}
+      if (typeof payload.used === 'number') {
+        const base = current.value.roleUsage ?? { pm: null, dev: null, test: null }
+        current.value = {
+          ...current.value,
+          roleUsage: {
+            ...base,
+            [role]: {
+              used: payload.used,
+              size: typeof payload.size === 'number' ? payload.size : undefined,
+            },
+          },
+        }
+      }
+    } else if (
+      event.kind === 'entry' &&
+      typeof (event.payload ?? {}).source === 'string'
+    ) {
+      // 每条角色 entry 都对应一次提示词注入（run_prompt_raw 同时写记录与 entry）。
+      current.value = { ...current.value, promptCount: (current.value.promptCount ?? 0) + 1 }
+    }
   }
   if (roleLoading.value[role]) {
     rolePending[role].push(event)
@@ -1386,8 +1417,9 @@ async function recoverAfterReconnect() {
     await loadTasks()
     await loadWorkspaces()
     if (id) {
-      // 后端重启过，总线回放不可信：当前页签强制重拉，其余角色作废，切过去时再按需加载。
-      // 不再一次拉齐三个角色——开发 transcript 可能上百 MB。
+      // 后端重启过，总线回放不可信：当前页签强制重拉，其余角色的快照与轮次作废，
+      // 切过去时再按需加载（transcript / 轮次仍是大数据，不随恢复齐拉）。
+      // 角色用量与提示词条数随 loadTask 一起回来，不依赖角色快照。
       for (const role of ROLE_ORDER) {
         if (role !== activeRole.value) {
           setRoleSnapshot(role, null)

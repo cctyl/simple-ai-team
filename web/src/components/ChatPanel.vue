@@ -1119,7 +1119,9 @@ watch(
 const tab = ref<'chat' | 'prompt'>('chat')
 const counts = computed(() => ({
   chat: chatRows.value.length,
-  prompt: props.promptRecords.length,
+  // 记录还没拉（没点开过提示词页签 / 刚换会话）时回退到任务详情的 promptCount，
+  // 徽标显示的是真实注入条数，0 就是真的 0。
+  prompt: props.promptRecords.length || props.task?.promptCount || 0,
 }))
 
 const usageText = computed(() => {

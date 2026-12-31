@@ -178,6 +178,16 @@ export interface Task {
   goal?: GoalInfo | null
   /** 执行清单：没提交过为 null；与目标模式相互独立。 */
   plan?: PlanInfo | null
+  /** 各角色最近一次上下文用量（随任务详情常驻下发，角色标签开局就显示）。 */
+  roleUsage?: { pm: RoleUsage | null; dev: RoleUsage | null; test: RoleUsage | null }
+  /** 提示词注入记录条数；徽标不用等「提示词」页签整表加载。 */
+  promptCount?: number
+}
+
+/** 单个角色的上下文用量：只有 used / size 两个数字。 */
+export interface RoleUsage {
+  used: number
+  size?: number
 }
 
 export interface ChatMessage {

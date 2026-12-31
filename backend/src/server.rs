@@ -742,6 +742,60 @@ struct TaskDto {
     goal: Option<GoalState>,
     /// 执行清单：没提交过为 null；与目标模式相互独立。
     plan: Option<PlanState>,
+    /// 各角色最近一次上下文用量（`sessions/<role>.usage.json`，只有几个数字）。
+    ///
+    /// 统计量随任务详情常驻下发，三个角色标签开局就有用量；
+    /// 按需加载只留给真正大的数据（transcript / 轮次 / 提示词全文记录）。
+    role_usage: RoleUsageDto,
+    /// 提示词注入记录条数（`logs/prompts.jsonl` 非空行数），徽标不用等整表记录加载。
+    prompt_count: usize,
+}
+
+/// 单个角色的上下文用量：只取 used / size 两个数字。
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UsageDto {
+    used: u64,
+    size: Option<u64>,
+}
+
+/// 三个角色的用量表；角色还没跑过为 null。
+#[derive(Debug, Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct RoleUsageDto {
+    pm: Option<UsageDto>,
+    dev: Option<UsageDto>,
+    test: Option<UsageDto>,
+}
+
+/// 从落盘的 usage 文件（ACP `usage_update` 原文）里取出 used / size。
+fn usage_from_file(path: &std::path::Path) -> Option<UsageDto> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let used = value.get("used")?.as_u64()?;
+    Some(UsageDto {
+        used,
+        size: value.get("size").and_then(|size| size.as_u64()),
+    })
+}
+
+/// 读三个角色的 `sessions/<role>.usage.json`。文件只有几十字节，会话 actor
+/// 每次 `usage_update` 都会重写（`write_usage`），这里照最新落盘值下发。
+fn role_usage_dto(ws: &TaskWorkspace) -> RoleUsageDto {
+    let read =
+        |role: &str| usage_from_file(&ws.root.join("sessions").join(format!("{role}.usage.json")));
+    RoleUsageDto {
+        pm: read("pm"),
+        dev: read("dev"),
+        test: read("test"),
+    }
+}
+
+/// 统计 `logs/prompts.jsonl` 的非空行数：只数行不解析内容。
+fn count_prompt_lines(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|raw| raw.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
 }
 
 /// 一行状态用的运行态信息。
@@ -901,6 +955,8 @@ fn task_dto(
         compacting_test: compacting.test,
         goal: state.goal.clone(),
         plan: state.plan.clone(),
+        role_usage: role_usage_dto(ws),
+        prompt_count: count_prompt_lines(&ws.logs_dir().join("prompts.jsonl")),
     }
 }
 
@@ -7436,6 +7492,58 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["ok"], true);
         assert_eq!(json["message"], "");
+    }
+
+    /// 任务详情的轻量统计：usage 只取 used/size，提示词条数只数非空行。
+    #[test]
+    fn role_usage_and_prompt_count_read_lightweight_files() {
+        let dir = std::env::temp_dir().join(format!("ai-team-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("sessions/pm.usage.json"),
+            r#"{"sessionUpdate":"usage_update","size":1000000,"used":125205}"#,
+        )
+        .unwrap();
+        // 坏文件（非 JSON / 缺 used）按没跑过处理，不影响其它角色。
+        std::fs::write(dir.join("sessions/dev.usage.json"), "not json").unwrap();
+        std::fs::write(dir.join("sessions/test.usage.json"), r#"{"used":1}"#).unwrap();
+        std::fs::write(
+            dir.join("logs/prompts.jsonl"),
+            "{\"seq\":1}\n\n   \n{\"seq\":2}\n",
+        )
+        .unwrap();
+
+        let usage = usage_from_file(&dir.join("sessions/pm.usage.json")).unwrap();
+        assert_eq!(usage.used, 125205);
+        assert_eq!(usage.size, Some(1000000));
+        assert!(usage_from_file(&dir.join("sessions/dev.usage.json")).is_none());
+        assert_eq!(
+            usage_from_file(&dir.join("sessions/test.usage.json"))
+                .unwrap()
+                .size,
+            None
+        );
+        assert_eq!(
+            count_prompt_lines(&dir.join("logs/prompts.jsonl")),
+            2,
+            "空行不计入"
+        );
+        assert_eq!(count_prompt_lines(&dir.join("logs/missing.jsonl")), 0);
+
+        let json = serde_json::to_value(RoleUsageDto {
+            pm: Some(UsageDto {
+                used: 1,
+                size: Some(2),
+            }),
+            dev: None,
+            test: None,
+        })
+        .unwrap();
+        assert_eq!(json["pm"]["used"], 1);
+        assert_eq!(json["pm"]["size"], 2);
+        assert!(json["dev"].is_null(), "没跑过的角色序列化为 null");
     }
 
     /// 清单步骤提交：标题折叠空白、步数有上限、空清单拒绝。

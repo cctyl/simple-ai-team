@@ -196,6 +196,13 @@ ACP agent 是常驻子进程：它自己用 shell 起的服务不归框架托管
 
 `role` 为 `pm` / `dev` / `test`。PM 的日常聊天仍走 `POST /api/tasks/{id}/chat`（原样入队 PM 会话，回复落 `chat.jsonl` 并广播 `chat` 事件）。
 
+任务详情与列表（`GET /api/tasks/{id}` / `GET /api/tasks`）额外下发两个轻量统计，前端角色标签与徽标开局即可用，不需要先加载对应角色的会话快照：
+
+- `roleUsage`：`{pm, dev, test}`，每项取自 `sessions/<role>.usage.json` 的 `used` / `size`（会话 actor 每次 `usage_update` 重写该文件），角色没跑过为 `null`；
+- `promptCount`：`logs/prompts.jsonl` 的非空行数。
+
+按需加载只留给大体积数据：transcript、`/turns` 轮次与「提示词」页签的整表记录全文。
+
 **数据边界（角色过程 vs 框架事件）**：角色的思考、工具调用、计划、框架指令只写入
 `sessions/<role>.jsonl`（ACP transcript），不再写入 `logs/timeline.md`；`timeline.md` 只记
 框架事件（阶段、状态迁移、检查/交付、启动/切换 agent、压缩回执、系统提示等）。
