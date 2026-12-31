@@ -11,12 +11,12 @@ if not exist "gradlew.bat" (
     echo [release] ERROR: gradlew.bat is missing.
     goto fail
 )
-if not exist "D:\soft\jdk-17.0.21.0.2+1\bin\java.exe" (
-    echo [release] ERROR: JDK 17 not found at D:\soft\jdk-17.0.21.0.2+1
+if exist "D:\soft\jdk-17.0.21.0.2+1\bin\java.exe" set "JAVA_HOME=D:\soft\jdk-17.0.21.0.2+1"
+if exist "D:\soft\jdk-17.0.19+10\bin\java.exe" set "JAVA_HOME=D:\soft\jdk-17.0.19+10"
+if not exist "%JAVA_HOME%\bin\java.exe" (
+    echo [release] ERROR: JDK 17 not found. Set JAVA_HOME to a JDK 17 installation.
     goto fail
 )
-
-set "JAVA_HOME=D:\soft\jdk-17.0.21.0.2+1"
 
 echo [release] Building signed release APK...
 call gradlew.bat assembleRelease -x lint -x lintVitalRelease --console=plain

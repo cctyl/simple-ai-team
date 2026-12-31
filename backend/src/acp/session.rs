@@ -2345,12 +2345,12 @@ pub async fn probe_session_capabilities(
     kind: AgentKind,
 ) -> Result<PersistedSessionMeta> {
     let role = role_for(kind);
-    // 测试角色未单独配置时与开发保持一致（CLI 与模型都跟随开发）。
+    // 测试角色的绑定与覆盖只看自己的字段：未跑过测试时 test_cli/test_model 都是
+    // None，session_agent_cfg 会回落到设置里「测试」的值（未单独配置时它本来就
+    // 跟随开发）。这里不能拿 dev 的绑定/覆盖来顶——测试单独配置过模型时，
+    // 开发的会话级覆盖会把它顶掉，与实际派发（agent_cfg）的口径不一致。
     let (bound_cli, model) = match kind {
-        AgentKind::Test => (
-            state.test_cli.or(state.dev_cli),
-            state.test_model.clone().or_else(|| state.dev_model.clone()),
-        ),
+        AgentKind::Test => (state.test_cli, state.test_model.clone()),
         AgentKind::Pm => (state.pm_cli, state.pm_model.clone()),
         AgentKind::Dev => (state.dev_cli, state.dev_model.clone()),
     };
@@ -2635,18 +2635,23 @@ fn resolve_acp_command(
     cli: CliKind,
 ) -> Result<(ResolvedCommand, Vec<String>)> {
     let mut cfg = agent.clone();
-    // 只有「自定义命令」（如 ["node","…/pi-acp/dist/index.js"]）才算显式覆盖 ACP 启动方式。
+    // 只取属于当前 CLI 的启动命令覆盖；配置里留给别的 CLI 的命令（例如切了 CLI
+    // 后遗留的 pi-acp 适配器路径）一律不采用，回到当前 CLI 的预设/自动探测。
+    cfg.command = agent.command_for(cli).cloned();
+    cfg.command_cli = cfg.command.as_ref().map(|_| cli);
     // 旧配置常把 command 写成 CLI 本体（"pi" / "codebuddy"）：那不是 ACP 适配器，
     // 照原样启动会跑成无头/交互 CLI、握手必失败。这种情况仍按 CLI 预设补齐
     // （pi → pi-acp；codebuddy → --acp；opencode → acp），命令行里多写的参数保留。
     let mut passthrough: Vec<String> = Vec::new();
-    if let Some(spec) = agent.command.as_ref() {
+    if let Some(spec) = cfg.command.as_ref() {
         let parts = spec.parts();
-        if let Some(head) = parts.first() {
-            if CliKind::from_program(head.trim()).is_some() {
-                cfg.command = None;
-                passthrough = parts[1..].to_vec();
-            }
+        if parts
+            .first()
+            .is_some_and(|head| CliKind::from_program(head.trim()).is_some())
+        {
+            cfg.command = None;
+            cfg.command_cli = None;
+            passthrough = parts[1..].to_vec();
         }
     }
     let explicit = cfg.command.is_some();

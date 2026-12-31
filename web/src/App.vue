@@ -77,6 +77,8 @@ let stepWindowReqSeq = 0
 /** 增量待刷新的角色（SSE entry 到达时标记，节流后统一拉增量）。 */
 const feedDirty = new Set<RoleKey>()
 let feedRefreshTimer: number | undefined
+/** 增量拉取连续失败次数：有限次重试，避免一次网络抖动后页面永久停在旧步数。 */
+const feedDeltaFailures = new Map<RoleKey, number>()
 const roleLive = ref<Record<RoleKey, { text: string; thought: string }>>({
   pm: { text: '', thought: '' },
   dev: { text: '', thought: '' },
@@ -254,6 +256,15 @@ function patchRoleSnapshot(
  */
 function handleSessionEvent(id: string, event: SessionEvent) {
   if (!event || event.taskId !== id) return
+  // 广播总线积压丢事件（Lagged）时后端发 resync：补拉全量增量并刷新快照，避免界面停在旧步数。
+  if (event.kind === 'resync') {
+    for (const role of ROLE_ORDER) {
+      feedDeltaFailures.delete(role)
+      markFeedDirty(role)
+    }
+    if (currentId.value === id) void loadRoleSession(activeRole.value, id, true)
+    return
+  }
   if (!ROLE_ORDER.includes(event.role)) return
   const role = event.role
   if (event.kind === 'delta') {
@@ -331,6 +342,7 @@ async function loadRoleFeed(role: RoleKey, id = currentId.value ?? '', force = f
     const feed = await api.getRoleTurns(id, role, { limit: ROLE_FEED_PAGE })
     if (currentId.value !== id || roleFeedSeq[role] !== seq) return
     stepWindowReq.clear()
+    feedDeltaFailures.delete(role)
     setRoleFeed(role, {
       feed,
       loadingOlder: false,
@@ -500,9 +512,21 @@ async function refreshRoleFeedDelta(role: RoleKey) {
       void loadRoleFeed(role, id, true)
       return
     }
+    feedDeltaFailures.delete(role)
     setRoleFeed(role, mergeFeedDelta(current, delta))
   } catch {
-    /* 网络抖动时等下一次脏标记 */
+    // 网络抖动时自动重试有限次；仍失败则等下一次 SSE 脏标记或重连恢复。
+    const tries = (feedDeltaFailures.get(role) ?? 0) + 1
+    feedDeltaFailures.set(role, tries)
+    if (tries <= 3) {
+      window.setTimeout(() => {
+        if (currentId.value === id && roleFeeds.value[role]) {
+          void refreshRoleFeedDelta(role)
+        } else {
+          feedDeltaFailures.delete(role)
+        }
+      }, 1500 * tries)
+    }
   }
 }
 
@@ -697,6 +721,7 @@ function resetRoleSessions() {
   roleFeeds.value = { pm: null, dev: null, test: null }
   for (const role of ROLE_ORDER) roleFeedSeq[role] += 1
   feedDirty.clear()
+  feedDeltaFailures.clear()
   if (feedRefreshTimer !== undefined) {
     window.clearTimeout(feedRefreshTimer)
     feedRefreshTimer = undefined
@@ -1528,6 +1553,8 @@ async function probeBackend() {
       // 让这次重连被认定为「恢复」，onopen 里才会整体重拉。
       streamRetries = Math.max(streamRetries, 1)
       openStream(currentId.value)
+      // 角色会话流也要显式重建：半开连接不会触发 error，不重建就再也收不到 entry 事件。
+      openSessionStream(currentId.value)
     }
   } else if (wasDisconnected) {
     setLinkState('open')

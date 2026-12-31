@@ -4,13 +4,26 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- 对话气泡：所有需求从一个聊天入口进入 -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M34,32 h40 a10,10 0 0 1 10,10 v22 a10,10 0 0 1 -10,10 H56 L44,84 v-10 h-10 a10,10 0 0 1 -10,-10 V42 a10,10 0 0 1 10,-10 z" />
+        android:pathData="M38,34 H70 a10,10 0 0 1 10,10 v18 a10,10 0 0 1 -10,10 H58 L46,84 v-10 H38 a10,10 0 0 1 -10,-10 V44 a10,10 0 0 1 10,-10 z" />
+    <!-- 中枢连线：agent 之间不直接通讯，全部经中枢中转 -->
+    <path
+        android:strokeColor="#3370FF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M43,45 L54,55 L65,45" />
+    <!-- PM 节点 -->
     <path
         android:fillColor="#3370FF"
-        android:pathData="M46,44 h16 v4 h-6 v18 h-4 v-18 h-6 z" />
+        android:pathData="M39,45 a4,4 0 1 0 8,0 a4,4 0 1 0 -8,0 z" />
+    <!-- 开发节点 -->
     <path
         android:fillColor="#3370FF"
-        android:pathData="M68,44 h4 v22 h-4 z" />
+        android:pathData="M61,45 a4,4 0 1 0 8,0 a4,4 0 1 0 -8,0 z" />
+    <!-- 框架中枢节点 -->
+    <path
+        android:fillColor="#3370FF"
+        android:pathData="M48.5,55 a5.5,5.5 0 1 0 11,0 a5.5,5.5 0 1 0 -11,0 z" />
 </vector>

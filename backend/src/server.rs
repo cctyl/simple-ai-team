@@ -890,7 +890,12 @@ fn task_dto(
             })
             .as_str()
             .to_string(),
-        test_model: state.test_model.clone().unwrap_or_default(),
+        // 与 pm/dev 一致：没有会话级覆盖时回退到设置面板「测试」一栏的默认值，
+        // 否则新会话在界面上总显示「默认模型」，让人以为设置没生效。
+        test_model: state
+            .test_model
+            .clone()
+            .unwrap_or_else(|| cfg.config.test.model.clone().unwrap_or_default()),
         compacting_pm: compacting.pm,
         compacting_dev: compacting.dev,
         compacting_test: compacting.test,
@@ -3032,7 +3037,19 @@ async fn session_events(
                     }
                 }
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // 客户端跟不上广播时中间事件会被丢弃：补发 resync，让前端重拉增量与快照。
+                    let resync = crate::acp::session::SessionEvent {
+                        task_id: task_id.clone(),
+                        role: "pm".to_string(),
+                        at: String::new(),
+                        kind: "resync".to_string(),
+                        payload: serde_json::json!({}),
+                    };
+                    if let Ok(data) = Event::default().json_data(resync) {
+                        yield Ok::<Event, Infallible>(data);
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -6976,7 +6993,7 @@ fn apply_agent_settings(
     dto: &AgentSettingsDto,
 ) -> std::result::Result<AgentSettings, String> {
     let settings = dto.validate(role.label())?;
-    agent.apply_settings(&settings);
+    agent.apply_settings(role, &settings);
     Ok(settings)
 }
 

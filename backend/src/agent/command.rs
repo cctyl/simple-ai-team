@@ -29,8 +29,8 @@ impl ResolvedCommand {
 /// 与角色（PM/开发）无关——任意角色都可以配置任意 CLI。
 pub fn resolve(agent: &AgentConfig, cli: CliKind) -> Result<ResolvedCommand> {
     let spec = agent
-        .command
-        .clone()
+        .command_for(cli)
+        .cloned()
         .unwrap_or_else(|| CommandSpec::Single(cli.default_program().to_string()));
     let parts = spec.parts();
     let Some(head) = parts.first().map(|s| s.trim().to_string()) else {

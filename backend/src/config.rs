@@ -115,8 +115,15 @@ pub struct AgentConfig {
     pub cli: Option<CliKind>,
 
     /// 启动命令。省略时按 CLI 类型自动探测（pi / codebuddy / opencode）。
+    /// 这是给某个 CLI 写的覆盖项，归属由 `command_cli` 记录。
     #[serde(default)]
     pub command: Option<CommandSpec>,
+
+    /// `command` 实际属于哪个 CLI：取配置里的 `cli`，省略时按 command 首参数推断，
+    /// 都认不出来就归到角色默认 CLI。设置面板切换 CLI 只改 `cli`，不改这里；
+    /// 运行期只采用与当前 CLI 匹配的 command，避免沿用上一个 agent 的适配器命令。
+    #[serde(skip)]
+    pub command_cli: Option<CliKind>,
 
     /// 模型标识。模型平时存在设置库（`store.rs`），`config.json` 不写它；
     /// 这里保留字段只为兼容旧配置：库里没有该角色的行时才用它，
@@ -134,6 +141,7 @@ impl Default for AgentConfig {
         Self {
             cli: None,
             command: None,
+            command_cli: None,
             model: None,
             extra_args: Vec::new(),
         }
@@ -143,31 +151,40 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// 实际使用的 CLI 类型：显式配置 > command 首参数推断 > 角色默认值。
     pub fn cli_kind(&self, fallback: CliKind) -> CliKind {
-        self.cli.unwrap_or_else(|| {
-            self.command
-                .as_ref()
-                .and_then(|spec| spec.parts().first().cloned())
-                .and_then(|head| CliKind::from_program(&head))
-                .unwrap_or(fallback)
-        })
+        self.cli
+            .or_else(|| {
+                self.command
+                    .as_ref()
+                    .and_then(|spec| spec.parts().first().cloned())
+                    .and_then(|head| CliKind::from_program(head.trim()))
+            })
+            .unwrap_or(fallback)
+    }
+
+    /// 记录 `command` 归属的 CLI。必须在 `cli` 被设置覆盖前调用一次；
+    /// 已记录的归属不会因切换 CLI 而丢失，切回原 CLI 时命令还能恢复使用。
+    pub fn bind_command_cli(&mut self, fallback: CliKind) {
+        if self.command.is_some() && self.command_cli.is_none() {
+            self.command_cli = Some(self.cli_kind(fallback));
+        }
+    }
+
+    /// 当前 CLI 真正生效的启动命令覆盖：`command` 不是给这个 CLI 配的就返回 None。
+    pub fn command_for(&self, cli: CliKind) -> Option<&CommandSpec> {
+        let spec = self.command.as_ref()?;
+        match self.command_cli {
+            Some(bound) if bound != cli => None,
+            _ => Some(spec),
+        }
     }
 
     /// 用设置库/设置面板的值覆盖：CLI 类型、模型。
     ///
-    /// `command` 指向另一个 CLI 时改回自动探测，避免把 pi 的参数喂给 codebuddy
-    /// （反之亦然）；自定义命令（node 直连等）无法识别时保持原样。
-    pub fn apply_settings(&mut self, settings: &AgentSettings) {
-        if let Some(head) = self
-            .command
-            .as_ref()
-            .and_then(|spec| spec.parts().into_iter().next())
-        {
-            if let Some(other) = CliKind::from_program(head.trim()) {
-                if other != settings.cli {
-                    self.command = None;
-                }
-            }
-        }
+    /// `command` 保持原样并保留它的 CLI 归属；实际解析启动命令时通过
+    /// [`command_for`](Self::command_for) 只取当前 CLI 的覆盖，切到别的 agent
+    /// （无论是 pi、codebuddy 还是任何自定义适配器）自动回到新 CLI 的预设/自动探测。
+    pub fn apply_settings(&mut self, role: Role, settings: &AgentSettings) {
+        self.bind_command_cli(role.default_cli());
         self.cli = Some(settings.cli);
         self.model = settings.model.clone();
     }
@@ -317,6 +334,7 @@ fn default_pm_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
         command: None,
+        command_cli: None,
         model: Some(DEFAULT_PM_MODEL.to_string()),
         extra_args: Vec::new(),
     }
@@ -326,6 +344,7 @@ fn default_dev_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
         command: None,
+        command_cli: None,
         model: Some(DEFAULT_DEV_MODEL.to_string()),
         extra_args: Vec::new(),
     }
@@ -335,24 +354,27 @@ fn default_test_agent() -> AgentConfig {
     AgentConfig {
         cli: None,
         command: None,
+        command_cli: None,
         model: Some(DEFAULT_DEV_MODEL.to_string()),
         extra_args: Vec::new(),
     }
 }
 
 /// 测试角色在设置库里只存 CLI/模型（没有自己的 `command`），但设置库里有 `test` 行时
-/// 不再整体继承开发；若测试与开发是同一个 CLI，就复用开发的 ACP 启动命令。
+/// 不再整体继承开发；若测试与开发是同一个 CLI，就复用该 CLI 实际生效的 ACP 启动命令。
 ///
 /// 否则 pi 的本地适配器路径只配在 `pm`/`dev` 上，测试会回落到 PATH 里的另一份
 /// `pi-acp`（例如旧的 npm 全局安装），三个角色跑的不是同一个适配器。
 fn inherit_dev_command_for_test(config: &mut Config) {
-    if config.test.command.is_some() {
-        return;
-    }
     let dev_cli = config.dev.cli_kind(Role::Dev.default_cli());
     let test_cli = config.test.cli_kind(Role::Test.default_cli());
+    if config.test.command_for(test_cli).is_some() {
+        return;
+    }
     if dev_cli == test_cli {
-        config.test.command = config.dev.command.clone();
+        let inherited = config.dev.command_for(dev_cli).cloned();
+        config.test.command_cli = inherited.as_ref().map(|_| dev_cli);
+        config.test.command = inherited;
     }
 }
 
@@ -396,6 +418,11 @@ impl LoadedConfig {
         }
 
         let store = SettingsStore::new(settings_db_path(&config, &base_dir));
+        // 先把配置文件里各角色的 command 绑定到它原本所属的 CLI，再用设置库覆盖 CLI/模型；
+        // 这样切换 CLI 后旧 CLI 的启动命令不会跟着跑，切回原 CLI 也还能恢复。
+        for role in [Role::Pm, Role::Dev, Role::Test] {
+            config.agent_mut(role).bind_command_cli(role.default_cli());
+        }
         // 库里的行覆盖文件里的同名项；库不可用（首次运行、权限不足）就退回文件配置，
         // 不能让设置面板的问题挡住整个调度器。
         let mut test_explicit = test_in_file;
@@ -405,7 +432,7 @@ impl LoadedConfig {
                     if role == Role::Test {
                         test_explicit = true;
                     }
-                    config.agent_mut(role).apply_settings(&settings);
+                    config.agent_mut(role).apply_settings(role, &settings);
                 }
             }
             Err(err) => {
@@ -433,7 +460,7 @@ impl LoadedConfig {
     pub fn save_settings(&mut self, items: &[(Role, AgentSettings)]) -> Result<()> {
         self.store.save(items)?;
         for (role, settings) in items {
-            self.config.agent_mut(*role).apply_settings(settings);
+            self.config.agent_mut(*role).apply_settings(*role, settings);
         }
         Ok(())
     }
@@ -636,41 +663,77 @@ mod tests {
     #[test]
     fn apply_settings_overrides_cli_and_model() {
         let mut agent = AgentConfig::default();
-        agent.apply_settings(&settings(CliKind::Codebuddy, Some("m1")));
+        agent.apply_settings(Role::Pm, &settings(CliKind::Codebuddy, Some("m1")));
         assert_eq!(agent.cli, Some(CliKind::Codebuddy));
         assert_eq!(agent.model.as_deref(), Some("m1"));
 
         // 空模型 = 交回 CLI 自选
-        agent.apply_settings(&settings(CliKind::Codebuddy, None));
+        agent.apply_settings(Role::Pm, &settings(CliKind::Codebuddy, None));
         assert_eq!(agent.model, None);
     }
 
     #[test]
-    fn apply_settings_resets_command_of_other_cli() {
+    fn apply_settings_command_belongs_to_original_cli_only() {
         let mut agent = AgentConfig {
             command: Some(CommandSpec::Single("codebuddy".to_string())),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None));
-        assert_eq!(agent.command, None, "codebuddy→pi 应改回自动探测");
+        agent.apply_settings(Role::Pm, &settings(CliKind::Pi, None));
+        assert!(
+            agent.command_for(CliKind::Pi).is_none(),
+            "codebuddy 的命令不能给 pi 使用"
+        );
+        assert!(
+            agent.command_for(CliKind::Codebuddy).is_some(),
+            "切回原 CLI 仍能恢复原命令"
+        );
+        assert_eq!(agent.cli, Some(CliKind::Pi));
+    }
 
-        // 同 CLI 的命令、以及无法识别的自定义命令都保持不动
+    #[test]
+    fn apply_settings_drops_command_bound_to_previous_cli_for_any_adapter() {
+        // 配置里的 cli 声明了命令归属；无论适配器命令长什么样（node 脚本、
+        // 任意 agent 的适配器路径），切到别的 CLI 都不沿用。
+        let adapter = CommandSpec::Many(vec![
+            "node".to_string(),
+            "d:/any/agent-adapter/dist/index.js".to_string(),
+        ]);
         let mut agent = AgentConfig {
-            command: Some(CommandSpec::Single("pi".to_string())),
+            cli: Some(CliKind::Opencode),
+            command: Some(adapter.clone()),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None));
-        assert!(agent.command.is_some());
+        agent.apply_settings(Role::Dev, &settings(CliKind::Codebuddy, None));
+        assert_eq!(agent.command_for(CliKind::Codebuddy), None);
+        assert_eq!(agent.command_for(CliKind::Opencode), Some(&adapter));
 
+        let mut agent = AgentConfig {
+            cli: Some(CliKind::Codebuddy),
+            command: Some(adapter),
+            ..Default::default()
+        };
+        agent.apply_settings(Role::Dev, &settings(CliKind::Codebuddy, None));
+        assert!(
+            agent.command_for(CliKind::Codebuddy).is_some(),
+            "同 CLI 的自定义适配器命令保持生效"
+        );
+    }
+
+    #[test]
+    fn apply_settings_binds_unlabelled_command_to_role_default_cli() {
+        // 没写 cli、首参数是 node 看不出 CLI 的命令，归到角色默认 CLI；
+        // 切到别的 CLI 时同样不会被误用。
         let mut agent = AgentConfig {
             command: Some(CommandSpec::Many(vec![
                 "node".to_string(),
-                "C:/x/bin/codebuddy.js".to_string(),
+                "C:/x/pi-acp/dist/index.js".to_string(),
             ])),
             ..Default::default()
         };
-        agent.apply_settings(&settings(CliKind::Pi, None));
-        assert!(agent.command.is_some(), "node 直连的自定义命令不应被重置");
+        agent.apply_settings(Role::Pm, &settings(CliKind::Pi, None));
+        assert!(agent.command_for(CliKind::Pi).is_some());
+        agent.apply_settings(Role::Pm, &settings(CliKind::Codebuddy, None));
+        assert!(agent.command_for(CliKind::Codebuddy).is_none());
     }
 
     #[test]
@@ -716,5 +779,42 @@ mod tests {
         assert_eq!(loaded.config.pm.model.as_deref(), Some("db-pm"));
         assert_eq!(loaded.config.pm.cli, Some(CliKind::Codebuddy));
         assert_eq!(loaded.config.dev.model.as_deref(), Some("file-dev"));
+    }
+
+    #[test]
+    fn load_ignores_file_command_after_settings_switch_cli() {
+        let dir =
+            std::env::temp_dir().join(format!("ai-team-config-switch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "workspaceRoot": "../ws",
+                "pm": {"cli": "pi", "command": ["node", "d:/project/pi-acp/dist/index.js"]},
+                "dev": {"cli": "codebuddy"}
+            }"#,
+        )
+        .unwrap();
+        let store = SettingsStore::new(settings_db_path(&Config::default(), &dir));
+        store
+            .save(&[(
+                Role::Pm,
+                settings(CliKind::Codebuddy, Some("glm-5.3-flash")),
+            )])
+            .unwrap();
+
+        let loaded = LoadedConfig::load(&path).unwrap();
+        assert_eq!(loaded.config.pm.cli, Some(CliKind::Codebuddy));
+        assert!(
+            loaded.config.pm.command_for(CliKind::Codebuddy).is_none(),
+            "切到 codebuddy 后不能沿用配置文件里 pi 的启动命令"
+        );
+        assert!(
+            loaded.config.pm.command_for(CliKind::Pi).is_some(),
+            "原 pi 命令仍保留，切回 pi 时可用"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

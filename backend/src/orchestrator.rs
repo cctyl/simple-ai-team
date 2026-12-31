@@ -40,17 +40,10 @@ pub fn session_agent_cfg(
     let mut cfg = base.clone();
     let fallback = role.default_cli();
     let cli = cli.unwrap_or_else(|| base.cli_kind(fallback));
-    // 只有能明确认出命令属于另一个 CLI 时才丢掉命令，让自动探测接管；
-    // `["node", "d:/.../pi-acp/dist/index.js"]` 这类自定义命令认不出 CLI，必须原样保留。
-    let command_cli = cfg
-        .command
-        .as_ref()
-        .and_then(|spec| spec.parts().into_iter().next())
-        .and_then(|head| CliKind::from_program(head.trim()));
-    let configured_cli = cfg.cli.or(command_cli).unwrap_or(fallback);
-    if configured_cli != cli {
-        cfg.command = None;
-    }
+    // 只有配置里属于这个 CLI 的启动命令才沿用；别的 CLI 的命令（切了 CLI 后
+    // 遗留在配置里的旧适配器路径）自动丢弃，按新 CLI 的预设/自动探测解析。
+    cfg.command = base.command_for(cli).cloned();
+    cfg.command_cli = cfg.command.as_ref().map(|_| cli);
     cfg.cli = Some(cli);
     if let Some(model) = model {
         cfg.model = Some(model.clone()).filter(|m| !m.trim().is_empty());

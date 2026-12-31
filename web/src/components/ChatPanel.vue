@@ -107,11 +107,22 @@ const otherModes = computed(() => {
   const modes = snapshot.value?.modes ?? []
   return isThinkingModeList(modes) ? [] : modes
 })
-const otherConfigOptions = computed(() =>
-  (snapshot.value?.configOptions ?? []).filter(
-    (option) => !isThinkingConfigOption(option) && (option.options?.length ?? 0) > 0,
-  ),
-)
+/** ACP 允许 agent 同时用顶层 `modes` 与 `configOptions` 的 mode 项描述同一个会话模式
+ *（如 codebuddy 的 Permission Mode），两者只渲染一份：优先顶层 modes。 */
+function isModeConfigOption(option: { id?: string; category?: string }) {
+  const id = (option.id ?? '').toLowerCase()
+  const category = (option.category ?? '').toLowerCase()
+  return id === 'mode' || category === 'mode'
+}
+const otherConfigOptions = computed(() => {
+  const showModesSelect = otherModes.value.length > 0
+  return (snapshot.value?.configOptions ?? []).filter(
+    (option) =>
+      !isThinkingConfigOption(option) &&
+      !(showModesSelect && isModeConfigOption(option)) &&
+      (option.options?.length ?? 0) > 0,
+  )
+})
 
 const draft = ref('')
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -1063,7 +1074,14 @@ function isLiveThoughtTurn(key: string): boolean {
 const turnStateSignature = computed(() => {
   const parts: string[] = []
   for (const item of feedRows.value) {
-    if (item.kind === 'turn') parts.push(`${item.row.key}:${item.row.state}`)
+    if (item.kind !== 'turn') continue
+    const key = item.row.key
+    const win = props.feed?.stepWindows[key]
+    parts.push(
+      `${key}:${item.row.state}:${item.row.version}:${
+        win ? `${win.offset}/${win.total}/${win.loading ? 1 : 0}/${win.steps.length}/${win.error ? 1 : 0}` : 'none'
+      }`,
+    )
   }
   return `${props.task?.id ?? ''}:${roleKey.value}|${parts.join('|')}`
 })
@@ -1087,6 +1105,9 @@ watch(
       } else if (prev === 'running') {
         // 这一轮已经结束，动作内容折叠起来，只留摘要；最终回复在折叠块外面。
         openTurns[key] = false
+      } else if (isTurnOpen(key)) {
+        // 已结束但被手动展开的轮次：强制刷新/重连后步骤窗口会被清空，需要补回最新一页。
+        maybeEnsureTurnSteps(key)
       }
       turnSeenStates.set(key, state)
     }
@@ -2250,7 +2271,7 @@ function onKeydown(event: KeyboardEvent) {
                     isTurnOpen(item.row.key) &&
                     item.row.stepRemote &&
                     !item.row.stepError &&
-                    (item.row.stepTotal ?? 0) > 0
+                    item.row.steps.length > 0
                   "
                   class="turn-steps-pager"
                 >
