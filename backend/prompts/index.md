@@ -7,7 +7,7 @@
 | 模板 | 用途 | 占位符 | 使用时机 |
 |---|---|---|---|
 | `brief_pm.md` | PM 固定规则：职责、控制接口、目录、行为约束、技能 | `CONTROL_RULE` `SKILL_BRIEF` `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `TESTS_FILE` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` | 新建 PM ACP 会话时下发一次：agent 支持 `sessionCapabilities.systemPrompt` 则随 `session/new` 以 append 传入，否则作为首条内部消息；压缩后（非 systemPrompt 会话）、换 agent/换会话时再下发一次 |
-| `brief_dev.md` | 开发角色固定规则：目录边界、每轮流程、报告格式、信号接口、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `SIGNAL_BASE` `SIGNAL_TOKEN` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换开发 ACP 会话时下发一次，规则同 `brief_pm` |
+| `brief_dev.md` | 开发角色固定规则：目录边界、工程约定（按真实规模评估方案、成本放在正确的层，前后端通用的判断原则）、每轮流程、报告格式、信号接口、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `SIGNAL_BASE` `SIGNAL_TOKEN` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换开发 ACP 会话时下发一次，规则同 `brief_pm` |
 | `brief_test.md` | 测试角色固定规则：只写测试报告、正式验收逐条执行、探索摸底自由探索、报告格式与 CHECK 结论、信号接口、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `ASSIGN_FILE` `SIGNAL_BASE` `SIGNAL_TOKEN` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换测试 ACP 会话时下发一次，规则同 `brief_pm` |
 
 **注意**：用户聊天消息原样作为 `session/prompt` 发送，不再包裹任何固定提示词或历史块；只有「压缩后 / 切换 agent / 切换会话」时才会重新下发对应 `brief_*`。
@@ -19,7 +19,7 @@
 | `pm_docs.md` | 需求文档产出 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `GOAL` | `/plan` 触发的文档阶段；校验失败重试追加 `retry_docs.md` |
 | `pm_prototype.md` | 原型图与交接规格 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `GOAL` | `/prototype` 触发；校验失败重试追加 `retry_prototype.md` |
 | `pm_context.md` | 生成/增量更新项目 `AGENTS.md` | `WORK_DIR` `AGENTS_FILE` `EXISTING_RULE` | `POST /context`；失败重试追加 `retry_context.md` |
-| `pm_review.md` | 检查与裁定，写 `REVIEW-n.md` 与 `CHECK` 行 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REVIEW_DIR` `REVIEW_NO` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `STEP_SCOPE` `VERDICT` | 开发发来 `done` 信号且报告校验通过后由框架运行检查环节；有清单时注入 `review_step_scope.md`，用例不合格时追加 `pm_tests_invalid.md`，缺报告/缺结论/缺用例表时补发 `pm_review_remind.md` / `pm_recheck.md` / `pm_review_tests_remind.md` |
+| `pm_review.md` | 检查与裁定，写 `REVIEW-n.md` 与 `CHECK` 行；含反模式规范检查清单（过滤下推/连接管理/持久化/复用/依赖），命中判不通过 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `ASSIGN_FILE` `REVIEW_DIR` `REVIEW_NO` `REPORT_FILE` `PREV_REPORT_FILE` `PREV_REVIEW_FILE` `STEP_SCOPE` `VERDICT` | 开发发来 `done` 信号且报告校验通过后由框架运行检查环节；有清单时注入 `review_step_scope.md`，用例不合格时追加 `pm_tests_invalid.md`，缺报告/缺结论/缺用例表时补发 `pm_review_remind.md` / `pm_recheck.md` / `pm_review_tests_remind.md` |
 | `pm_replan.md` | （旧自动打回链路遗留，新信号流程不再调用）检查/测试未通过后的规划 | `TASK_DIR` `WORK_DIR` `DOCS_DIR` `TESTS_FILE` `TEST_FILE` `ASSIGN_FILE` `REVIEW_FILE` `REPORT_FILE` `PREV_REVIEW_FILE` `PREV_REPORT_FILE` `GOAL` | 旧会话/兼容保留 |
 | `pm_goal_check.md` | 目标模式下追问目标是否达成（末行 `GOAL: DONE`） | `GOAL` `PLAN_BLOCK` `TASK_DIR` `WORK_DIR` `DOCS_DIR` | 目标模式开启时及每个长任务正常结束后 |
 | `pm_plan_check.md` | 执行清单推进下一步 | `PLAN_BLOCK` `TASK_DIR` `WORK_DIR` `DOCS_DIR` | 清单进行中且非目标模式，每个长任务正常结束后 |
