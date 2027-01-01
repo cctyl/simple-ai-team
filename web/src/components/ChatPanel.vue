@@ -1033,16 +1033,19 @@ const chatRows = computed<ChatRow[]>(() => {
 const feedRows = computed<FeedItem[]>(() => {
   const items: { feed: FeedItem; sortKey: string; order: number }[] = []
   let order = 0
-  chatRows.value.forEach((row) => {
+  // 轮次先入列：轮次按结束时间排序，而回复气泡（PM 来自 chat.jsonl、开发/测试
+  // 来自 turn_end 前后落盘的 agent 条目）与 turn_end 常在同一秒，平局时让轮次
+  // 排在前面，回复气泡才会落在轨迹折叠块下方（轮内思考/工具先于回复发布）。
+  turnRows.value.forEach((row) => {
     items.push({
-      feed: { key: `c:${row.key}`, kind: 'chat', row },
+      feed: { key: `t:${row.key}`, kind: 'turn', row },
       sortKey: sortStampOf(row.stamp),
       order: order++,
     })
   })
-  turnRows.value.forEach((row) => {
+  chatRows.value.forEach((row) => {
     items.push({
-      feed: { key: `t:${row.key}`, kind: 'turn', row },
+      feed: { key: `c:${row.key}`, kind: 'chat', row },
       sortKey: sortStampOf(row.stamp),
       order: order++,
     })

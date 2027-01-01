@@ -167,8 +167,9 @@ fun buildRoleWindowFeed(
     }
 
     val rawItems = mutableListOf<RoleFeedItem>()
-    bubbles.forEach { bubble -> rawItems.add(RoleFeedBubble("b:${bubble.key}", bubble)) }
+    // 轮次先入列：回复气泡与 turn_end 常在同一秒，平局时轮次排前，回复落在轨迹下方。
     turns.forEach { turn -> rawItems.add(RoleFeedTurn("t:${turn.key}", turn)) }
+    bubbles.forEach { bubble -> rawItems.add(RoleFeedBubble("b:${bubble.key}", bubble)) }
     feed.notices.forEach { step ->
         rawItems.add(RoleFeedNotice("n:${step.id}", mapStepDtoToUi(role, step)))
     }
