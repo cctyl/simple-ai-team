@@ -170,7 +170,9 @@ struct Live {
     /// 而不把模型放进 configOptions）；此时本地 configOptions 里的 model 项是合成的。
     model_via_set_model: bool,
     applied_model: Option<String>,
-    needs_brief_refresh: bool,
+    /// 待并入下一条 prompt 的角色规则（非 systemPrompt 会话：会话建立后的首条消息、
+    /// 或压缩后的规则补发）。合并成一条消息发送，不再有独立的静默确认轮。
+    pending_brief: Option<String>,
     replaying: bool,
     agent_info: Option<Value>,
     capabilities_raw: Option<Value>,
@@ -201,8 +203,6 @@ struct TurnCtx {
     usage: ContextUsage,
     compaction_seen: bool,
     update_count: usize,
-    /// 角色规则下发轮：只留给模型，不把模型回复/思考/工具动作写进 transcript 或界面。
-    silent: bool,
 }
 
 /// 一次会话请求（由 orchestrator 的 run_pm / run_dev / run_test 调用）。
@@ -1610,33 +1610,6 @@ async fn run_worker(
                 }
                 let result = process_turn(&mut live, *job, &shared, &events, &task_id, role).await;
                 let _ = reply.send(result);
-                // 压缩后补发角色规则（非 systemPrompt 会话）。
-                let refresh_brief = live
-                    .as_ref()
-                    .map(|l| l.needs_brief_refresh)
-                    .unwrap_or(false);
-                if refresh_brief {
-                    if let Some(l) = live.as_mut() {
-                        l.needs_brief_refresh = false;
-                        let brief = l.last_brief.clone();
-                        if !brief.trim().is_empty() {
-                            let mut cancel_source: Option<String> = None;
-                            if let Err(err) = refresh_brief_turn(
-                                l,
-                                &shared,
-                                &events,
-                                &task_id,
-                                role,
-                                &brief,
-                                &mut cancel_source,
-                            )
-                            .await
-                            {
-                                eprintln!("[ACP] 压缩后补发角色规则失败：{err:#}");
-                            }
-                        }
-                    }
-                }
             }
             ActorMsg::Rotate { reply } => {
                 if let Some(old) = live.take() {
@@ -1980,9 +1953,10 @@ async fn ensure_live(
     apply_pending_selection(live_ref, saved_meta.as_ref(), shared, events, task_id, role).await;
     apply_bypass_mode(live_ref, shared, events, task_id, role).await;
     persist_live_meta(live_ref);
-    if !live_ref.brief_delivered && !job.brief.trim().is_empty() {
-        deliver_brief_via_prompt(live_ref, &job.brief, shared, events, task_id, role).await?;
-        live_ref.brief_delivered = true;
+    if !live_ref.brief_delivered && !job.brief.trim().is_empty() && !live_ref.brief_is_system {
+        // 非 systemPrompt 会话：角色规则并入本条 prompt（会话首条消息）一起发送，
+        // 不再单独发一轮「只回已了解」的确认轮——独立轮会被不守约的 agent 拿去开工（抢跑）。
+        live_ref.pending_brief = Some(job.brief.clone());
     }
     if live_ref.last_brief.is_empty() {
         live_ref.last_brief = job.brief.clone();
@@ -2014,7 +1988,7 @@ impl Live {
             brief_is_system: false,
             model_via_set_model: false,
             applied_model: None,
-            needs_brief_refresh: false,
+            pending_brief: None,
             replaying: false,
             agent_info: None,
             capabilities_raw: None,
@@ -3276,63 +3250,6 @@ async fn request_pump(
     }
 }
 
-async fn deliver_brief_via_prompt(
-    live: &mut Live,
-    brief: &str,
-    shared: &Arc<Mutex<Shared>>,
-    events: &broadcast::Sender<SessionEvent>,
-    task_id: &str,
-    role: AgentKind,
-) -> Result<()> {
-    let mut cancel_source = None;
-    let outcome = run_prompt_raw(
-        live,
-        shared,
-        events,
-        task_id,
-        role,
-        brief,
-        "system",
-        "brief",
-        "BRIEF",
-        &[],
-        None,
-        &mut cancel_source,
-    )
-    .await;
-    match outcome {
-        Ok(_) => Ok(()),
-        Err(err) => Err(anyhow!("下发角色规则失败：{err:#}")),
-    }
-}
-
-async fn refresh_brief_turn(
-    live: &mut Live,
-    shared: &Arc<Mutex<Shared>>,
-    events: &broadcast::Sender<SessionEvent>,
-    task_id: &str,
-    role: AgentKind,
-    brief: &str,
-    cancel_source: &mut Option<String>,
-) -> Result<()> {
-    run_prompt_raw(
-        live,
-        shared,
-        events,
-        task_id,
-        role,
-        brief,
-        "system",
-        "brief-refresh",
-        "BRIEF",
-        &[],
-        None,
-        cancel_source,
-    )
-    .await
-    .map(|_| ())
-}
-
 fn run_prompt_turn<'a>(
     live: &'a mut Live,
     shared: &'a Arc<Mutex<Shared>>,
@@ -3381,18 +3298,36 @@ async fn run_prompt_raw(
     cancel: Option<watch::Receiver<Option<String>>>,
     cancel_source: &mut Option<String>,
 ) -> Result<PromptOutcome> {
-    // 不支持 systemPrompt 的 agent 收到的是角色规则正文，挂上外层说明避免模型把它当用户提问执行。
-    let brief_prompt = is_brief_prompt(source, stage);
-    let sent_prompt = if brief_prompt {
-        crate::prompts::render(crate::prompts::BRIEF_FRAME, &[("BRIEF", prompt)])
-    } else {
-        prompt.to_string()
+    // 非 systemPrompt 会话的首条消息（或压缩后的第一条）：角色规则并入正式指令一起发。
+    let pending_brief = live.pending_brief.take();
+    let sent_prompt = match &pending_brief {
+        Some(brief) => {
+            // 规则已随首条消息发出：本轮起走正常 prompt，不再重复合并。
+            live.brief_delivered = true;
+            crate::prompts::render(
+                crate::prompts::BRIEF_MERGED,
+                &[("BRIEF", brief), ("PROMPT", prompt)],
+            )
+        }
+        None => prompt.to_string(),
     };
-    // 记录本轮用户/框架消息到 transcript（brief 也是可见的内部规则消息，但用 system 类型）。
+    // 记录本轮用户/框架消息到 transcript；合并首发时，角色规则先落一条 brief 条目
+    // （只写文件不推界面，界面上的「角色规则」步骤来自 turns.rs 对 brief 条目的映射）。
+    if let Some(brief) = &pending_brief {
+        let brief_entry = json!({
+            "at": timestamp(),
+            "role": role.id(),
+            "type": "brief",
+            "source": "system",
+            "stage": "brief",
+            "text": brief,
+        });
+        append_record(&live.task_dir, role, &brief_entry);
+    }
     let user_entry = json!({
         "at": timestamp(),
         "role": role.id(),
-        "type": if source == "system" { "brief" } else { "user" },
+        "type": "user",
         "source": source,
         "stage": stage,
         "text": prompt,
@@ -3414,17 +3349,13 @@ async fn run_prompt_raw(
             CliKind::Opencode => "opencode".to_string(),
         },
         stage: stage.to_string(),
-        template: if source == "system" {
-            "BRIEF".to_string()
+        template: if pending_brief.is_some() {
+            format!("brief+{template}")
         } else {
             template.to_string()
         },
         chars: sent_prompt.chars().count(),
-        vars: if source == "system" {
-            Vec::new()
-        } else {
-            vars.to_vec()
-        },
+        vars: vars.to_vec(),
         prompt: sent_prompt.clone(),
     };
     if let Ok(line) = serde_json::to_string(&record)
@@ -3450,7 +3381,6 @@ async fn run_prompt_raw(
         usage: ContextUsage::default(),
         compaction_seen: false,
         update_count: 0,
-        silent: brief_prompt,
     };
     let _ = &ctx.stage;
 
@@ -3536,8 +3466,9 @@ async fn run_prompt_raw(
     let (final_text, _thought_text) =
         flush_turn_buffers(&live.task_dir, &mut ctx, events, task_id, role);
 
-    if ctx.compaction_seen && !live.brief_is_system {
-        live.needs_brief_refresh = true;
+    // 压缩把会话里的规则也压掉了：规则挂到下一条 prompt 一起重发（不再单独发一轮）。
+    if ctx.compaction_seen && !live.brief_is_system && !live.last_brief.trim().is_empty() {
+        live.pending_brief = Some(live.last_brief.clone());
     }
     if let Some(tool_calls) = None::<Vec<Value>> {
         let _ = tool_calls;
@@ -3576,17 +3507,15 @@ async fn run_prompt_raw(
         "error": error,
         "errorKind": error_kind.map(AgentErrorKind::id),
     });
-    if !ctx.silent {
-        append_record(&live.task_dir, role, &end_entry);
-        emit(events, task_id, role, "entry", end_entry);
-    }
+    append_record(&live.task_dir, role, &end_entry);
+    emit(events, task_id, role, "entry", end_entry);
     if ctx.compaction_seen {
         emit(
             events,
             task_id,
             role,
             "compaction",
-            json!({ "stage": stage, "needsBriefRefresh": live.needs_brief_refresh }),
+            json!({ "stage": stage }),
         );
     }
 
@@ -3622,9 +3551,6 @@ fn handle_live_incoming(
             "type": "notice",
             "text": format!("已自动批准工具权限：{title}"),
         });
-        if ctx.silent {
-            return;
-        }
         let task_dir = live.task_dir.clone();
         append_record(&task_dir, role, &entry);
         emit(events, task_id, role, "entry", entry);
@@ -3661,30 +3587,6 @@ fn handle_update(
         .unwrap_or("");
     ctx.update_count += 1;
     let task_dir = live.task_dir.clone();
-    // 角色规则下发轮：模型只是确认收到规则，回复/思考/工具动作不进 transcript、
-    // 不推给前端、不写时间线；只保留命令列表、配置与用量等会话状态更新。
-    if ctx.silent
-        && matches!(
-            kind,
-            "agent_message_chunk"
-                | "agent_thought_chunk"
-                | "user_message_chunk"
-                | "tool_call"
-                | "tool_call_update"
-                | "plan"
-                | "plan_update"
-                | "plan_removed"
-                | "notice"
-                | "compaction_update"
-                | "compaction_summary_chunk"
-        )
-    {
-        if matches!(kind, "compaction_update" | "compaction_summary_chunk") {
-            ctx.compaction_seen = true;
-            ctx.usage.compacted = true;
-        }
-        return;
-    }
     match kind {
         "agent_message_chunk" => {
             let msg_id = update
@@ -4012,10 +3914,6 @@ fn handle_incoming_quiet(live: &mut Live, incoming: Incoming) {
     }
 }
 
-fn is_brief_prompt(source: &str, stage: &str) -> bool {
-    source == "system" && matches!(stage, "brief" | "brief-refresh")
-}
-
 #[cfg(test)]
 fn take_turn_text(final_text: &mut String, thought_text: &mut String) -> (String, String) {
     (std::mem::take(final_text), std::mem::take(thought_text))
@@ -4052,7 +3950,7 @@ fn flush_pending_thought(
 ) {
     let thought = std::mem::take(&mut ctx.thought_text);
     ctx.current_thought_id = None;
-    if ctx.silent || thought.trim().is_empty() {
+    if thought.trim().is_empty() {
         return;
     }
     write_thought_entry(task_dir, &thought, events, task_id, role);
@@ -4072,7 +3970,7 @@ fn flush_pending_agent(
 ) {
     let text = std::mem::take(&mut ctx.agent_text);
     ctx.current_agent_id = None;
-    if ctx.silent || text.trim().is_empty() {
+    if text.trim().is_empty() {
         return;
     }
     let entry = json!({
@@ -4096,12 +3994,6 @@ fn flush_turn_buffers(
 ) -> (String, String) {
     let thought_text = std::mem::take(&mut ctx.thought_text);
     ctx.current_thought_id = None;
-    if ctx.silent {
-        ctx.agent_text.clear();
-        ctx.current_agent_id = None;
-        ctx.final_text.clear();
-        return (String::new(), String::new());
-    }
     // 思考发生在回复之前：先落 thought 再落 agent，角色窗口按文件顺序映射时才不会
     // 出现「思考排在回复之后」的时序颠倒。
     if !thought_text.trim().is_empty() {
@@ -4260,46 +4152,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 非 systemPrompt 会话的首条消息：角色规则并入正式指令一起发送，
+    /// transcript 先落 brief 条目再落指令条目（界面上的「角色规则」步骤来自 brief 条目）。
     #[test]
-    fn only_role_rule_prompts_are_silent_brief_turns() {
-        assert!(is_brief_prompt("system", "brief"));
-        assert!(is_brief_prompt("system", "brief-refresh"));
-        assert!(!is_brief_prompt("user", "manual"));
-        assert!(!is_brief_prompt("framework", "dev-1"));
-    }
-
-    #[test]
-    fn flush_turn_buffers_skips_recording_for_silent_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "ai-team-silent-turn-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let (events, _) = broadcast::channel(8);
-        let mut ctx = TurnCtx {
-            stage: "brief".to_string(),
-            source: "system".to_string(),
-            final_text: "已了解".to_string(),
-            agent_text: "已了解".to_string(),
-            thought_text: "想一下".to_string(),
-            current_agent_id: None,
-            current_thought_id: None,
-            tool_titles: HashMap::new(),
-            usage: ContextUsage::default(),
-            compaction_seen: false,
-            update_count: 0,
-            silent: true,
-        };
-        let (text, thought) = flush_turn_buffers(&dir, &mut ctx, &events, "t1", AgentKind::Dev);
-        assert!(text.is_empty());
-        assert!(thought.is_empty());
-        assert!(ctx.final_text.is_empty());
-        assert!(SessionManager::read_transcript(&dir, AgentKind::Dev).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn merged_first_prompt_keeps_rules_before_work_order() {
+        let merged = crate::prompts::render(
+            crate::prompts::BRIEF_MERGED,
+            &[("BRIEF", "角色规则正文"), ("PROMPT", "实现登录功能")],
+        );
+        let rules = merged.find("角色规则正文").expect("规则在场");
+        let prompt = merged.find("实现登录功能").expect("指令在场");
+        assert!(rules < prompt, "规则必须排在指令前面");
+        assert!(merged.contains("本轮正式指令"), "两段之间要有分隔说明");
     }
 
     fn test_turn_ctx(thought: &str, final_text: &str) -> TurnCtx {
@@ -4315,7 +4179,6 @@ mod tests {
             usage: ContextUsage::default(),
             compaction_seen: false,
             update_count: 0,
-            silent: false,
         }
     }
 

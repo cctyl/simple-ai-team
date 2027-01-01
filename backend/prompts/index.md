@@ -6,7 +6,7 @@
 
 | 模板 | 用途 | 占位符 | 使用时机 |
 |---|---|---|---|
-| `brief_pm.md` | PM 固定规则：职责、控制接口、目录、行为约束、技能 | `CONTROL_RULE` `SKILL_BRIEF` `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `TESTS_FILE` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` | 新建 PM ACP 会话时下发一次：agent 支持 `sessionCapabilities.systemPrompt` 则随 `session/new` 以 append 传入，否则作为首条内部消息；压缩后（非 systemPrompt 会话）、换 agent/换会话时再下发一次 |
+| `brief_pm.md` | PM 固定规则：职责、控制接口、目录、行为约束、技能 | `CONTROL_RULE` `SKILL_BRIEF` `TASK_DIR` `WORK_DIR` `DOCS_DIR` `PROTOTYPE_DIR` `TESTS_FILE` `TASK_ID` `CONTROL_URL` `CONTROL_TOKEN` | 新建 PM ACP 会话时下发一次：agent 支持 `sessionCapabilities.systemPrompt` 则随 `session/new` 以 append 传入，否则并入会话首条消息；压缩后（非 systemPrompt 会话）挂到下一条 prompt 重发 |
 | `brief_dev.md` | 开发角色固定规则：目录边界、工程约定（按真实规模评估方案、成本放在正确的层，前后端通用的判断原则）、每轮流程、报告格式、信号接口、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `SIGNAL_BASE` `SIGNAL_TOKEN` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换开发 ACP 会话时下发一次，规则同 `brief_pm` |
 | `brief_test.md` | 测试角色固定规则：只写测试报告、正式验收逐条执行、探索摸底自由探索、报告格式与 CHECK 结论、信号接口、长跑进程、技能 | `WORK_DIR` `TASK_DIR` `ASSIGN_FILE` `SIGNAL_BASE` `SIGNAL_TOKEN` `BACKGROUND_RULE` `SKILL_BRIEF` | 新建/切换测试 ACP 会话时下发一次，规则同 `brief_pm` |
 
@@ -51,7 +51,7 @@
 
 | 模板 | 用途 | 占位符 | 使用时机 |
 |---|---|---|---|
-| `brief_frame.md` | 角色规则以普通提示词下发时的外层说明：声明这是会话初始化规则、不是用户提问，要求不要调用工具或执行任务，只回复确认 | `BRIEF` | agent 不支持 `systemPrompt`（如 pi-acp）时包在 `brief_pm` / `brief_dev` / `brief_test` 外层；该轮模型输出与工具动作静默，不进 transcript/界面 |
+| `brief_merged.md` | 非 systemPrompt 会话首条消息的外层结构：角色规则在前、本轮正式指令在后，中间分隔说明 | `BRIEF` `PROMPT` | agent 不支持 `systemPrompt` 时，会话首条 prompt（含压缩后的第一条）由它在 `brief_pm` / `brief_dev` / `brief_test` 外层包一层后合并发送；无独立确认轮 |
 | `control_rule.md` | PM 控制接口完整说明（嵌入在 `brief_pm` 中；含信号响应决策、`/test` 直接测试、`/retest` 正式测试、`/deliver` 交付、`/adjust` 中途调整、同一轮一个 PM 长任务、调用后立即结束本轮等时序硬规则） | `BASE` `TOKEN` `DOCS_DIR` `TASK_DIR` `TESTS_FILE` `BACKGROUND_RULE` | 渲染进 `brief_pm` 的 `CONTROL_RULE` |
 | `background_rule.md` | 长跑进程托管规则 | `EXEC_BASE` `TOKEN` | 渲染进 `brief_pm` / `brief_dev` / `brief_test` 的 `BACKGROUND_RULE` |
 | `skill_brief.md` / `skill_brief_none.md` | 技能清单段（有/空） | `SKILL_LIST` / 无 | 渲染进各 `brief_*` 的 `SKILL_BRIEF` |

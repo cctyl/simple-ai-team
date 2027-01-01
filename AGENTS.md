@@ -158,7 +158,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 **提示词维护规则（硬性）：** 所有发给 CLI 的提示词正文只能存在于 `backend/prompts/*.md` 模板中（含按运行时条件选择/追加的片段模板），**严禁在代码里写死提示词文字**。新增、修改、删除任何模板必须同步更新 `backend/prompts/index.md` 索引（文件、用途、占位符、使用时机），并跑 `cargo test every_template_placeholder_is_provided` 保证占位符不漏。模板是 `include_str!` 编译期内嵌，改完需重新编译后端才生效。
 
-**提示词模型**：固定角色规则只在**会话建立时下发一次**（新建/切换 agent/切换会话；agent 支持 `sessionCapabilities.systemPrompt` 时随 `session/new` 以 append 传入，否则作为首条内部消息；压缩后对非 systemPrompt 会话补发一次），正文在 `brief_pm.md` / `brief_dev.md` / `brief_test.md`。以内部消息（prompt）下发时外层包 `brief_frame.md`（声明这是会话初始化规则、不是用户提问、不要调用工具或执行任务），且该轮模型回复/思考/工具动作静默处理，不写进 transcript、不推给界面——否则模型会把规则当用户请求去读任务目录或 `chat.jsonl` 并抢答历史问题。每条用户聊天消息**原样**作为 `session/prompt` 发送，不包裹任何固定提示词或历史块（`pm_full_replay` 只在换 PM agent / 轮换会话时按 `history_replay.md` 模板回放一次旧聊天记录）；阶段模板只保留本轮动态内容（路径、轮次、报告编号、硬约束、当前步等）。
+**提示词模型**：固定角色规则只在**会话建立时下发一次**（新建/切换 agent/切换会话；agent 支持 `sessionCapabilities.systemPrompt` 时随 `session/new` 以 append 传入，否则把规则**并入会话首条 prompt**（外层包 `brief_merged.md`：规则在前、本轮指令在后，一条消息一次轮；压缩后同样挂到下一条 prompt 重发），transcript 先落 `brief` 条目再落指令条目。不存在独立的「只回已了解」静默确认轮——独立轮曾被不守约的 agent 拿去直接开工（抢跑 13 分钟全程隐形），合并后第一轮就是可见的工作轮。每条用户聊天消息**原样**作为 `session/prompt` 发送，不包裹任何固定提示词或历史块（`pm_full_replay` 只在换 PM agent / 轮换会话时按 `history_replay.md` 模板回放一次旧聊天记录）；阶段模板只保留本轮动态内容（路径、轮次、报告编号、硬约束、当前步等）。
 
 `prompts.rs` 用 `include_str!` 编译期内嵌 `backend/prompts/` 下的全部模板（角色规则 + 主模板 + 片段模板），`render()` 只做 `{{KEY}}` 替换。`orchestrator.rs` 与 `chat.rs` 只保留「发不发、发哪份」的运行时判断，文字一律来自模板渲染。模板索引见 `backend/prompts/index.md`。
 

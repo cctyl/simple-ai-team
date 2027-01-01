@@ -7,7 +7,7 @@
 ## 被测行为
 
 - 后端作为 ACP v1 客户端，为每个任务的 `pm` / `dev` / `test` 各启动一个常驻 ACP agent 会话；`POST /chat` 与 `POST /sessions/{role}/prompt` 发送的消息正文就是 `session/prompt` 的 `prompt` 文本。
-- 固定角色规则只通过 `brief_pm.md` / `brief_dev.md` / `brief_test.md` 在会话建立时下发一次（`systemPrompt` 能力支持则随 `session/new`，否则作为新会话首条内部消息）；压缩后（非 systemPrompt 会话）、切换 agent、切换会话时重新下发一次。
+- 固定角色规则只通过 `brief_pm.md` / `brief_dev.md` / `brief_test.md` 在会话建立时下发一次（`systemPrompt` 能力支持则随 `session/new`，否则**并入会话首条消息**：外层 `brief_merged.md`，规则在前、本轮指令在后，无独立确认轮）；压缩后（非 systemPrompt 会话）挂到下一条 prompt 重发，切换 agent、切换会话时重新下发一次。
 - 中栏 `PM / 开发 / 测试` 三个角色标签页各自展示会话 transcript、输入框与原生命令（`available_commands_update`）、会话级 `configOptions`/`modes`、停止与新会话按钮。
 
 ## 前置条件
@@ -57,6 +57,7 @@
 | T-A34 | 角色标签运行态不依赖切换页签 | 停在 PM 页签，让测试/开发角色启动一轮执行（不点开对应标签），观察顶部角色标签；等该轮结束再看一次 | 未切到测试/开发标签前，对应标签在 `status=connecting/running` 期间即显示转圈（`.role-tab-busy`）、排队时有数字，结束后转圈消失；`GET /api/tasks/{id}` 的 `roleStatus.<role>` 与之一致（`{status,queued}`，无存活 actor 的角色为 `idle/0`），并随 `session-events` 的 `status` 事件实时变化；验证：`cargo test server::tests::role_status_defaults_to_idle_without_actor`、`npm run build` |
 | T-A35 | 角色说话与轨迹的先后顺序 | 让开发/测试角色跑一轮「先输出一段说明，再连续调用多个工具，最后给结论」的执行，运行中观察角色窗口；结束后再看同一轮；另在 PM 窗口发一条会触发思考+长回复的消息，结束后观察回复气泡与该轮折叠块的先后 | 运行中：已经说完的说明作为气泡出现在运行中轨迹折叠块**上方**，底部只保留正在流式输出的当前文本，不会再把一段早已说完的话固定在不断更新的轨迹下面；工具调用前的文本在 `sessions/<role>.jsonl` 中已经是独立的 `agent` 条目（位于对应 `tool_call` 之前），整轮合并回复仍与聊天/信号判断一致；结束后折叠块与回复气泡位置保持同一时间顺序；PM 的回复气泡时间戳与 `turn_end` 同秒时，气泡同样排在轨迹折叠块**下方**（同秒平局轮次优先，Web/Android 一致）；验证：`cargo test acp::session::tests::flush_pending_agent_writes_once_before_tools_and_keeps_full_reply`、`npm run build` |
 | T-A36 | 额度耗尽等模型接口错误识别后直接停止 | 让测试角色在一轮 `test_exec` 中触发模型额度/限流错误（如 codebuddy 返回 `Quota exceeded: 429` 且 `data.category=quota`、`data.code=6004`），观察 `logs/prompts.jsonl`、`sessions/test.jsonl` 与任务状态 | 该轮 `turn_end` 的 `errorKind=quota_exhausted`；框架直接停止并写明「额度/配额耗尽」与原始错误，不再补发 `test_remind`，也不新建测试会话重发 `BRIEF`+`test_exec`（提醒轮/重跑轮若命中同样停止）；其他 Agent 返回通用额度/限流文案（如 `insufficient_quota`、`rate limit`、`insufficient balance`）同样识别；验证：`cargo test acp::errors::tests` |
+| T-A37 | 非 systemPrompt 会话首条消息合并规则与指令 | 新建会话（codebuddy/pi 均可）触发一次派单或聊天，检查 `logs/prompts.jsonl` 首条记录、`sessions/<role>.jsonl` 开头与 `timeline.md` 的连接日志 | `prompts.jsonl` 首条记录模板为 `brief+<工作单模板>`（如 `brief+dev_implement`），`prompt` 全文以「会话初始化 + 本轮任务」开头且规则正文排在正式指令之前；transcript 依次为 `brief` 条目 → 首条 `user` 条目 → 本轮动作，**没有**独立的「只回已了解」静默确认轮（不存在 brief 专属 turn_end）；首条消息的模型回复/工具调用正常进 transcript 与界面（第一轮就是工作轮）；`systemPrompt` 能力协商不受影响（声明了能力的 agent 仍走 `session/new` 传入）；压缩后下一条 prompt 再次带上规则（模板再次为 `brief+…`）；验证：`cargo test prompts::tests::brief_merged_keeps_rules_before_prompt`、`cargo test acp::session::tests::merged_first_prompt_keeps_rules_before_work_order` |
 | T-E02 | 独立测试角色与重启恢复 | 在已交付任务的聊天中让 PM 补写 `docs/TESTS.md` 并调用 `/control/retest`；测试结束后重启后端并再观察一轮 | PM 在聊天中受理重测（202），先写合法 `TESTS.md` 再调接口；`test` 角色未单独配置、或仅在设置库配了 CLI/模型时，完整继承开发的 ACP 启动命令并成功启动（不退回 PATH 里不存在的 `pi-acp`）；`sessions/test.jsonl` 仅 1 条 `brief` 后接 `test_exec` 轮；`report/TEST-1.md` 含逐条结果与 `CHECK: PASS`，测试通过后回到 `delivered` 并写交付摘要；重启后端后 PM 收尾轮记为 `session_resumed`（本地 pi-acp 声明 resume 时走 `session/resume`），不再重发 `brief` |
 
 ## 结果记录表

@@ -7,7 +7,7 @@ pub const BRIEF_DEV: &str = include_str!("../prompts/brief_dev.md");
 pub const BRIEF_TEST: &str = include_str!("../prompts/brief_test.md");
 /// 不支持 `systemPrompt` 的 agent（如 pi-acp）把角色规则当普通提示词下发时的外层说明：
 /// 明确告知这是会话初始化规则，不要当成用户提问或任务指令去执行。
-pub const BRIEF_FRAME: &str = include_str!("../prompts/brief_frame.md");
+pub const BRIEF_MERGED: &str = include_str!("../prompts/brief_merged.md");
 
 pub const PM_DOCS: &str = include_str!("../prompts/pm_docs.md");
 pub const PM_PROTOTYPE: &str = include_str!("../prompts/pm_prototype.md");
@@ -431,14 +431,19 @@ mod tests {
         assert!(PM_TESTS_INVALID.contains("用例需修订"));
     }
 
-    /// 模板里的占位符必须都能被渲染替换，漏传会原样留在提示词里。
+    /// 会话首条消息模板：规则在前、本轮指令在后，两段用分隔说明隔开。
     #[test]
-    fn brief_frame_marks_rules_as_non_user_message() {
-        let framed = render(BRIEF_FRAME, &[("BRIEF", "规则正文")]);
-        assert!(framed.contains("不是用户提问"));
-        assert!(framed.contains("不要调用任何工具"));
-        assert!(framed.contains("规则正文"));
-        assert!(!framed.contains("{{"));
+    fn brief_merged_keeps_rules_before_prompt() {
+        let merged = render(
+            BRIEF_MERGED,
+            &[("BRIEF", "规则正文"), ("PROMPT", "实现登录")],
+        );
+        assert!(merged.contains("不是用户提问"));
+        assert!(merged.contains("本轮正式指令"));
+        let rules = merged.find("规则正文").expect("规则正文在场");
+        let prompt = merged.find("实现登录").expect("指令在场");
+        assert!(rules < prompt, "规则必须排在指令前面");
+        assert!(!merged.contains("{{"));
     }
 
     #[test]
@@ -459,6 +464,7 @@ mod tests {
             ("REASON", "N"),
             ("HISTORY", "H"),
             ("MESSAGE", "M"),
+            ("PROMPT", "本轮正式指令"),
             ("RECENT", "E"),
             ("STATUS", "S"),
             ("TASK_ID", "T1"),
@@ -527,7 +533,7 @@ mod tests {
             BRIEF_PM,
             BRIEF_DEV,
             BRIEF_TEST,
-            BRIEF_FRAME,
+            BRIEF_MERGED,
             PM_DOCS,
             PM_PROTOTYPE,
             PM_CONTEXT,

@@ -285,7 +285,7 @@ PM 调 `/control/deliver` 交付；FAIL 由 PM 决定修代码/改用例/接受�
 框架不再拉起无头压缩进程，压缩全部通过 ACP 会话完成：`usage_update` 自报的 `used` 写入
 `state.devContextTokens`；超过 `compactTokens` 或上一轮开发日志超过 `compactLogBytes` 时，
 向该角色 ACP 会话发送原生命令 `/compact`（FIFO 队列），失败只记警告、不阻断派单。
-agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 会话会自动补发一次角色规则。
+agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 会话把角色规则挂到下一条 prompt 一起重发（不再单独发确认轮）。
 手动压缩接口 `POST /api/tasks/{id}/compact` 的 `target` 支持 `pm` / `dev` / `test`，三个角色共用同一入口。
 `/control/dev` 遇到 `length`、或开发没写出报告时弃用当前开发会话（清空 `devSessionId`），
 下一次进入全新 ACP 会话并重新下发 `brief_dev.md`。用户手动暂停（取消当前 turn）不弃用会话，
@@ -323,7 +323,7 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 | | pi | codebuddy | opencode |
 |---|---|---|---|
 | ACP 启动 | 适配器命令（如 `["node","d:/project/pi-acp/dist/index.js"]`，写进 `config.json` 的 `command`） | 默认 `codebuddy --acp` | 默认 `opencode acp` |
-| 能力 | 适配器支持 `loadSession`/`resume`/slash 命令/usage；不支持 `systemPrompt`，角色规则走新会话首条消息 | 原生 ACP；支持 `loadSession`/slash 命令等（能力按 `initialize` 返回协商） | 原生 ACP |
+| 能力 | 适配器支持 `loadSession`/`resume`/slash 命令/usage；不支持 `systemPrompt`，角色规则并入新会话首条消息 | 原生 ACP；支持 `loadSession`/slash 命令等（能力按 `initialize` 返回协商） | 原生 ACP |
 | 压缩 | 原生命令 `/compact` | 原生命令 `/compact` | 原生命令 `/compact` |
 | 权限模式（免询问） | 无权限模式（`modes` 是思考等级，默认即免询问） | 会话启动/恢复后切 `bypassPermissions`（`fullAccess` 兜底） | 会话启动/恢复后切 `build`（全工具；`plan` 只读不可用） |
 
@@ -332,7 +332,7 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 **错误识别与额度耗尽**：ACP 的错误响应统一是 JSON-RPC 2.0 的 `{code, message, data}`，协议只规定了少量协议级错误码（`-32000` 认证、`-32002` 资源不存在、`-32800` 已取消等），额度、限流、余额这类模型/服务商错误没有标准码，不同 Agent / 模型会用各自的 `message` 与 `data` 表达。后端在 `acp/client.rs` 保留完整的 `code`/`message`/`data`，再由 `acp/errors.rs` 按「协议码 + 各 Agent 适配规则 + 通用服务商规则」归一化成 `agent::AgentErrorKind`（目前有 `QuotaExhausted` 额度/配额耗尽、`AuthRequired` 需要重新认证），随 `AgentRunResult.error_kind` 交给编排层，`turn_end` 记录也会带 `errorKind`。`orchestrator.rs::stop_on_fatal_turn_error` 对这类致命错误直接停止任务并写明原因：不补发 `test_remind`、不换新测试会话重发 `BRIEF`+`test_exec`，避免额度耗尽时连续发无效请求。**适配新 Agent / 新模型**时在 `acp/errors.rs` 的 `ADAPTERS` 登记该 CLI 的结构化字段（示例：codebuddy 的 `data.category = "quota"` / `data.code = "6004"`）与特有文案关键词；各家通用的 OpenAI 风格字段（`error.type = "insufficient_quota"` 等）与中英文额度/限流关键词放在 `COMMON_QUOTA_FIELDS` / `COMMON_QUOTA_KEYWORDS`，新增模型家族的常见文案补这里，并补 `acp::errors::tests` 用例。
 
 会话能力全部按 `initialize` / `session/new` 返回值协商：`session/resume` 优先（不重放历史），
-没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；
+没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时角色规则并入会话首条 prompt（外层包 `brief_merged.md`：规则在前、本轮指令在后，一条消息一次轮，无独立确认轮，transcript 仍先落 `brief` 条目供界面显示与审计）；
 `available_commands_update` 驱动前端的 `/` 命令面板；`session/request_permission` 自动批准并记入 transcript。
 `configOptions`/`modes`/`availableCommands` 会落盘到 `sessions/<role>.meta.json`，后端重启或 ACP 进程还没启动时 `/sessions/{role}/meta` 仍能返回；旧任务没有 meta（或旧版 meta 里 `commands` 为空且 `commandsKnown=false`）时，后端会从 `logs/acp-<role>.jsonl` 恢复，或做一次 `initialize` + `session/new` 能力探测（等待响应后异步到达的 `available_commands_update`，不调用模型），再写回 meta。
 `codebuddy`/`opencode` 的 `command` 显式配置时原样使用（需要自行带上 `--acp`/`acp` 等参数），
