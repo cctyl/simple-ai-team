@@ -307,6 +307,13 @@ function handleSessionEvent(id: string, event: SessionEvent) {
     queueRoleLive(role, payload.channel === 'thought' ? 'thought' : 'text', text)
     return
   }
+  // 落盘的文本/思考条目一到，对应实时缓冲就交棒给正式气泡/步骤，
+  // 不论该角色快照是否已加载都要清，避免同一条话同时挂在底部和轨迹上方。
+  if (event.kind === 'entry') {
+    const type = typeof (event.payload ?? {}).type === 'string' ? (event.payload ?? {}).type : ''
+    if (type === 'agent') clearRoleLive(role, 'text')
+    else if (type === 'thought') clearRoleLive(role, 'thought')
+  }
   // 统计量不依赖角色快照：任何角色的用量 / 提示词注入都直接更新任务对象，
   // 三个角色标签与徽标在没加载该角色快照时也能跟着跑。
   if (current.value && currentId.value === id) {
@@ -327,9 +334,10 @@ function handleSessionEvent(id: string, event: SessionEvent) {
       }
     } else if (
       event.kind === 'entry' &&
+      (event.payload ?? {}).type === 'user' &&
       typeof (event.payload ?? {}).source === 'string'
     ) {
-      // 每条角色 entry 都对应一次提示词注入（run_prompt_raw 同时写记录与 entry）。
+      // 每次提示词注入写一条 user entry（同时写 prompts.jsonl），agent/thought 不算。
       current.value = { ...current.value, promptCount: (current.value.promptCount ?? 0) + 1 }
     } else if (event.kind === 'status') {
       // 运行态同样不依赖角色快照：没加载过快照的角色也要立刻显示转圈 / 排队数。

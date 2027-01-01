@@ -329,6 +329,8 @@ agent 自身触发的压缩通过 `compaction_update` 记录，非 systemPrompt 
 
 **权限模式不向用户暴露**：所有角色、所有 CLI 统一按免询问运行，界面不再渲染模式选择。后端在会话启动/恢复（每次 `ensure_live`）后调用 `apply_bypass_mode`，从 agent 返回的 `modes` 里按候选 `bypassPermissions` → `bypass` → `fullAccess` → `build`（忽略大小写）选出免询问模式并 `session/set_mode` 切过去；pi 的 `modes` 是思考等级（`is_thinking_modes`），不参与切换。`/sessions/{role}/config` 的 `modeId` 与 `mode` 配置项对权限模式 agent 直接拒绝（避免绕过），思考等级类 `modeId` 仍放行。`session/request_permission` 仍自动批准作为兜底。**适配新 Agent CLI** 时要确认它是否有权限模式（ACP `modes` 或 `configOptions` 的 `mode` 项）及其免询问模式的 id：名字不统一时要加进 `BYPASS_MODE_IDS`（或在外层适配器里保证默认免询问），并把该 CLI 补进上表「权限模式（免询问）」一列。
 
+**错误识别与额度耗尽**：ACP 的错误响应统一是 JSON-RPC 2.0 的 `{code, message, data}`，协议只规定了少量协议级错误码（`-32000` 认证、`-32002` 资源不存在、`-32800` 已取消等），额度、限流、余额这类模型/服务商错误没有标准码，不同 Agent / 模型会用各自的 `message` 与 `data` 表达。后端在 `acp/client.rs` 保留完整的 `code`/`message`/`data`，再由 `acp/errors.rs` 按「协议码 + 各 Agent 适配规则 + 通用服务商规则」归一化成 `agent::AgentErrorKind`（目前有 `QuotaExhausted` 额度/配额耗尽、`AuthRequired` 需要重新认证），随 `AgentRunResult.error_kind` 交给编排层，`turn_end` 记录也会带 `errorKind`。`orchestrator.rs::stop_on_fatal_turn_error` 对这类致命错误直接停止任务并写明原因：不补发 `test_remind`、不换新测试会话重发 `BRIEF`+`test_exec`，避免额度耗尽时连续发无效请求。**适配新 Agent / 新模型**时在 `acp/errors.rs` 的 `ADAPTERS` 登记该 CLI 的结构化字段（示例：codebuddy 的 `data.category = "quota"` / `data.code = "6004"`）与特有文案关键词；各家通用的 OpenAI 风格字段（`error.type = "insufficient_quota"` 等）与中英文额度/限流关键词放在 `COMMON_QUOTA_FIELDS` / `COMMON_QUOTA_KEYWORDS`，新增模型家族的常见文案补这里，并补 `acp::errors::tests` 用例。
+
 会话能力全部按 `initialize` / `session/new` 返回值协商：`session/resume` 优先（不重放历史），
 没有 `resume` 时才 `session/load`；`systemPrompt` 能力缺失时把角色规则作为新会话首条内部消息（外层包 `brief_frame.md` 并静默该轮输出，模型只确认收到规则，不会抢答或执行任务）；
 `available_commands_update` 驱动前端的 `/` 命令面板；`session/request_permission` 自动批准并记入 transcript。

@@ -8,7 +8,7 @@
 //! 不关心谁触发。
 
 use crate::acp::{SendTurnRequest, SessionManager};
-use crate::agent::{AgentKind, AgentRunResult};
+use crate::agent::{AgentErrorKind, AgentKind, AgentRunResult};
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
@@ -2128,6 +2128,22 @@ impl Runner {
         }
     }
 
+    /// 轮次失败属于额度耗尽/认证失效这类接口错误时直接停下：提醒、重试、换新会话
+    /// 都不解决问题，只会重复发请求。返回 true 表示已停止，调用方应直接返回。
+    fn stop_on_fatal_turn_error(&mut self, result: &AgentRunResult) -> Result<bool> {
+        let Some(kind) = result.error_kind.filter(|kind| kind.is_fatal()) else {
+            return Ok(false);
+        };
+        self.state.end_job();
+        let detail = result.error.as_deref().unwrap_or("未返回错误详情");
+        self.stop(format!(
+            "{}执行失败（{}）：{detail}。已停下，不补发提醒也不换会话重试，处理后重新派发即可",
+            result.kind.label(),
+            kind.label()
+        ))?;
+        Ok(true)
+    }
+
     /// 跑一轮测试并落盘报告：正式测试与 PM 直接派发的测试共用这一套流程。
     async fn run_test_round(
         &mut self,
@@ -2188,6 +2204,11 @@ impl Runner {
         // 测试结论只认落盘文件：口头 CHECK 不算数，文件缺失时先补发一次，
         // 仍没有就停（实测里测试 agent 只在回复里写 CHECK、没写文件，曾被当成通过）。
         let mut verdict = protocol::verdict_from_file(&test_path);
+        // 额度耗尽/认证失效这类接口错误不是「模型忘了写报告」：补发提醒和换新会话
+        // 重试都只会继续失败（还会重复下发 BRIEF + test_exec），直接停下等用户处理。
+        if verdict.is_none() && self.stop_on_fatal_turn_error(&result)? {
+            return Ok(TestOutcome::Stopped);
+        }
         if verdict.is_none() {
             self.reporter
                 .warn_agent("test", "测试报告缺失或没有 CHECK 结论，补发一次格式指令");
@@ -2208,6 +2229,9 @@ impl Runner {
                         self.reporter.warn_agent("test", err);
                     }
                     verdict = protocol::verdict_from_file(&test_path);
+                    if verdict.is_none() && self.stop_on_fatal_turn_error(&re)? {
+                        return Ok(TestOutcome::Stopped);
+                    }
                 }
                 Err(err) => {
                     self.state.end_job();
@@ -2235,6 +2259,9 @@ impl Runner {
                         self.reporter.warn_agent("test", err);
                     }
                     verdict = protocol::verdict_from_file(&test_path);
+                    if verdict.is_none() && self.stop_on_fatal_turn_error(&re)? {
+                        return Ok(TestOutcome::Stopped);
+                    }
                 }
                 Err(err) => {
                     self.state.end_job();

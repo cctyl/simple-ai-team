@@ -45,6 +45,39 @@ pub struct ContextUsage {
     pub compact_pre_tokens: Option<u64>,
 }
 
+/// 轮次失败的结构化类别：由 ACP 错误响应按协议码 + 各 Agent 适配规则归一化得到。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentErrorKind {
+    /// 模型/服务商额度、配额、余额或频率限制耗尽：提醒、重试、换会话都无济于事。
+    QuotaExhausted,
+    /// 认证凭证失效或未登录。
+    AuthRequired,
+}
+
+impl AgentErrorKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            AgentErrorKind::QuotaExhausted => "quota_exhausted",
+            AgentErrorKind::AuthRequired => "auth_required",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentErrorKind::QuotaExhausted => "额度/配额耗尽",
+            AgentErrorKind::AuthRequired => "需要重新认证",
+        }
+    }
+
+    /// 接口/账号层面的致命错误：停下等用户处理，不要补发提醒或换新会话重试。
+    pub fn is_fatal(self) -> bool {
+        matches!(
+            self,
+            AgentErrorKind::QuotaExhausted | AgentErrorKind::AuthRequired
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentRunResult {
     pub stage: String,
@@ -56,6 +89,8 @@ pub struct AgentRunResult {
     pub session_id: Option<String>,
     pub final_text: String,
     pub error: Option<String>,
+    /// 错误的归一化类别；识别不出或正常结束为 None。
+    pub error_kind: Option<AgentErrorKind>,
     pub stdout_log: PathBuf,
     pub stderr_log: PathBuf,
     pub duration: Duration,

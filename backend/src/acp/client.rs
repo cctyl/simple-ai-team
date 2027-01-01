@@ -23,13 +23,21 @@ pub enum Incoming {
 
 #[derive(Debug, Clone)]
 pub struct RpcError {
+    /// JSON-RPC 错误码；本进程合成的传输错误使用内部码（见 `INTERNAL_CLOSED` / `INTERNAL_TIMEOUT`）。
+    pub code: Option<i64>,
     pub message: String,
     pub data: Option<Value>,
 }
 
+/// 本进程合成的 RPC 错误码：放在 ACP / JSON-RPC 保留区间之外，
+/// 避免被误认成协议码（例如 `-32000` 在 ACP 里表示需要认证）。
+pub const INTERNAL_CLOSED: i64 = -1000;
+pub const INTERNAL_TIMEOUT: i64 = -1001;
+
 impl RpcError {
-    pub fn new(_code: i64, message: impl Into<String>) -> Self {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self {
+            code: Some(code),
             message: message.into(),
             data: None,
         }
@@ -165,7 +173,7 @@ impl Connection {
             // 进程输出关掉：所有挂起请求立即失败，避免永久挂起。
             if let Ok(mut pending) = inner_for_stdout.pending.lock() {
                 for (_, tx) in pending.drain() {
-                    let _ = tx.send(Err(RpcError::new(-32000, "ACP agent 连接已关闭")));
+                    let _ = tx.send(Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭")));
                 }
             }
         });
@@ -202,7 +210,7 @@ impl Connection {
         self.inner
             .stdin_tx
             .send(line)
-            .map_err(|_| RpcError::new(-32000, "ACP agent stdin 已关闭"))?;
+            .map_err(|_| RpcError::new(INTERNAL_CLOSED, "ACP agent stdin 已关闭"))?;
         Ok(())
     }
 
@@ -282,6 +290,7 @@ fn dispatch_message(
                     .unwrap_or("未知错误")
                     .to_string();
                 Err(RpcError {
+                    code: error.get("code").and_then(Value::as_i64),
                     message,
                     data: error.get("data").cloned(),
                 })

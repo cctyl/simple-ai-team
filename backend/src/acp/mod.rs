@@ -2,8 +2,10 @@
 //!
 //! - `client`：常驻 agent 子进程 + NDJSON JSON-RPC 2.0 传输
 //! - `session`：每 (任务, 角色) 的会话 actor、队列、transcript、SSE 事件
+//! - `errors`：按协议码 + 各 Agent 适配规则识别常见错误（额度耗尽、认证失败）
 
 pub mod client;
+pub mod errors;
 pub mod session;
 
 pub use session::{

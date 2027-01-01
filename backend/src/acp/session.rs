@@ -7,9 +7,12 @@
 //! - 角色规则（brief）只在新建会话时下发一次（systemPrompt 或首条内部消息），
 //!   压缩后/换会话/换 agent 时再补发一次。
 
-use super::client::{Connection, ConnectionHandle, Incoming, RpcError};
+use super::client::{
+    Connection, ConnectionHandle, INTERNAL_CLOSED, INTERNAL_TIMEOUT, Incoming, RpcError,
+};
+use super::errors;
 use crate::agent::command::{self, ResolvedCommand};
-use crate::agent::{AgentKind, AgentRunResult, ContextUsage};
+use crate::agent::{AgentErrorKind, AgentKind, AgentRunResult, ContextUsage};
 use crate::config::{AgentConfig, CliKind, CommandSpec, LoadedConfig, Role};
 use crate::orchestrator::session_agent_cfg;
 use crate::state::{TaskState, timestamp};
@@ -186,7 +189,11 @@ impl Live {
 struct TurnCtx {
     stage: String,
     source: String,
+    /// 整轮累计回复：返回给上层落聊天/信号判断，不因中途落盘清空。
     final_text: String,
+    /// 当前这段尚未落盘的助手文本；遇到工具/计划/新消息时先落成独立的
+    /// `agent` 条目，保证 transcript 顺序与真实发生顺序一致。
+    agent_text: String,
     thought_text: String,
     current_agent_id: Option<String>,
     current_thought_id: Option<String>,
@@ -1854,6 +1861,7 @@ async fn process_turn(
                 session_id: Some(live.session_id.clone()),
                 final_text: String::new(),
                 error: Some(format!("{err:#}")),
+                error_kind: None,
                 stdout_log: job.logs_dir.join(format!("acp-{}.jsonl", role.id())),
                 stderr_log: job.logs_dir.join(format!("acp-{}.stderr.log", role.id())),
                 duration,
@@ -1885,6 +1893,7 @@ fn cancelled_result(
             "user" => "用户停止了执行".to_string(),
             _ => "执行已被停止".to_string(),
         }),
+        error_kind: None,
         stdout_log: job.logs_dir.join(format!("acp-{}.jsonl", job.role.id())),
         stderr_log: job
             .logs_dir
@@ -1899,6 +1908,7 @@ struct PromptOutcome {
     final_text: String,
     cancelled: bool,
     error: Option<String>,
+    error_kind: Option<AgentErrorKind>,
     usage: ContextUsage,
     event_count: usize,
 }
@@ -1914,6 +1924,7 @@ impl PromptOutcome {
             session_id: None,
             final_text: self.final_text.trim().to_string(),
             error: self.error,
+            error_kind: self.error_kind,
             stdout_log: PathBuf::new(),
             stderr_log: PathBuf::new(),
             duration,
@@ -3249,17 +3260,17 @@ async fn request_pump(
             result = &mut rx => {
                 return match result {
                     Ok(inner) => inner.map(|value| (value, notes)),
-                    Err(_) => Err(RpcError::new(-32000, "ACP agent 连接已关闭")),
+                    Err(_) => Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭")),
                 };
             }
             note = incoming.recv() => {
                 match note {
                     Some(note) => notes.push(note),
-                    None => return Err(RpcError::new(-32000, "ACP agent 连接已关闭")),
+                    None => return Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭")),
                 }
             }
             _ = &mut deadline => {
-                return Err(RpcError::new(-32001, format!("{method} 超时")));
+                return Err(RpcError::new(INTERNAL_TIMEOUT, format!("{method} 超时")));
             }
         }
     }
@@ -3431,6 +3442,7 @@ async fn run_prompt_raw(
         stage: stage.to_string(),
         source: source.to_string(),
         final_text: String::new(),
+        agent_text: String::new(),
         thought_text: String::new(),
         current_agent_id: None,
         current_thought_id: None,
@@ -3453,7 +3465,7 @@ async fn run_prompt_raw(
     let mut cancel = cancel;
     let mut cancel_fired = false;
     let mut incoming = std::mem::replace(&mut live.incoming, mpsc::unbounded_channel().1);
-    let turn_result: Result<Value> = loop {
+    let turn_result: std::result::Result<Value, RpcError> = loop {
         enum Step {
             Response(Result<Value, RpcError>),
             Note(Option<Incoming>),
@@ -3467,7 +3479,7 @@ async fn run_prompt_raw(
             tokio::select! {
                 result = &mut rx => Step::Response(match result {
                     Ok(inner) => inner,
-                    Err(_) => Err(RpcError::new(-32000, "ACP agent 连接已关闭")),
+                    Err(_) => Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭")),
                 }),
                 note = incoming.recv() => Step::Note(note),
                 changed = async {
@@ -3487,17 +3499,19 @@ async fn run_prompt_raw(
             tokio::select! {
                 result = &mut rx => Step::Response(match result {
                     Ok(inner) => inner,
-                    Err(_) => Err(RpcError::new(-32000, "ACP agent 连接已关闭")),
+                    Err(_) => Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭")),
                 }),
                 note = incoming.recv() => Step::Note(note),
             }
         };
         match step {
-            Step::Response(result) => break result.map_err(|err| anyhow!(err.describe())),
+            Step::Response(result) => break result,
             Step::Note(Some(note)) => {
                 handle_live_incoming(live, &mut ctx, note, shared, events, task_id, role);
             }
-            Step::Note(None) => break Err(anyhow!("ACP agent 连接已关闭")),
+            Step::Note(None) => {
+                break Err(RpcError::new(INTERNAL_CLOSED, "ACP agent 连接已关闭"));
+            }
             Step::Cancelled(source) => {
                 cancel_fired = true;
                 if let Some(source) = source {
@@ -3536,7 +3550,11 @@ async fn run_prompt_raw(
         .unwrap_or("")
         .to_string();
     let cancelled = stop_reason == "cancelled" || cancel_fired;
-    let mut error = turn_result.as_ref().err().map(|err| format!("{err:#}"));
+    let rpc_error = turn_result.as_ref().err();
+    let mut error = rpc_error.map(RpcError::describe);
+    // 协议码 + 各 Agent 适配规则归一化：额度耗尽/认证失效要能被调度层识别，
+    // 不能只当作普通字符串错误处理。
+    let error_kind = rpc_error.and_then(|err| errors::classify(live.cli, err));
     if error.is_none() && stop_reason == "refusal" {
         error = Some("agent 拒绝继续（stopReason: refusal）".to_string());
     }
@@ -3556,6 +3574,7 @@ async fn run_prompt_raw(
         "cancelled": cancelled,
         "compaction": ctx.compaction_seen,
         "error": error,
+        "errorKind": error_kind.map(AgentErrorKind::id),
     });
     if !ctx.silent {
         append_record(&live.task_dir, role, &end_entry);
@@ -3575,6 +3594,7 @@ async fn run_prompt_raw(
         final_text,
         cancelled,
         error,
+        error_kind,
         usage: ctx.usage,
         event_count: ctx.update_count,
     })
@@ -3697,13 +3717,18 @@ fn handle_update(
                 ctx.compaction_seen = true;
                 ctx.usage.compacted = true;
             }
-            if let Some(prev) = ctx.current_agent_id.clone() {
-                if prev != msg_id && !ctx.final_text.is_empty() {
-                    // 保留累积文本，消息分片继续拼入同一轮的 final_text。
-                }
+            if let Some(prev) = ctx.current_agent_id.clone()
+                && prev != msg_id
+                && !ctx.agent_text.trim().is_empty()
+            {
+                // 换新消息（通常发生在工具结果之后）：上一段话先独立落盘，
+                // 不能和后面的话拼成一条，否则时间线上看不出它是在工具之前说的。
+                flush_pending_thought(&task_dir, ctx, events, task_id, role);
+                flush_pending_agent(&task_dir, ctx, events, task_id, role);
             }
             ctx.current_agent_id = Some(msg_id.clone());
             ctx.final_text.push_str(&text);
+            ctx.agent_text.push_str(&text);
             emit(
                 events,
                 task_id,
@@ -3722,6 +3747,8 @@ fn handle_update(
             if text.is_empty() {
                 return;
             }
+            // 文本之后开始思考：先把已说的这段落盘，保证「文本 → 思考」的顺序。
+            flush_pending_agent(&task_dir, ctx, events, task_id, role);
             ctx.current_thought_id = Some(msg_id.clone());
             ctx.thought_text.push_str(&text);
             emit(
@@ -3734,9 +3761,10 @@ fn handle_update(
         }
         "user_message_chunk" => {}
         "tool_call" => {
-            // 思考发生在工具调用之前；先把已累计的思考落盘，否则它会被拖到
-            // turn_end 才写，折叠块里就排到所有工具之后（时序颠倒）。
+            // 思考和文本都发生在工具调用之前；先把已累计的内容落盘，否则它们会被拖到
+            // turn_end 才写，时间线上就排到所有工具之后（时序颠倒）。
             flush_pending_thought(&task_dir, ctx, events, task_id, role);
+            flush_pending_agent(&task_dir, ctx, events, task_id, role);
             let tool_call_id = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -3809,8 +3837,9 @@ fn handle_update(
             emit(events, task_id, role, "entry", entry);
         }
         "plan" | "plan_update" | "plan_removed" => {
-            // 计划同样可能出现在思考之后、工具之前；保持按发生顺序记录。
+            // 计划同样可能出现在思考/文本之后、工具之前；保持按发生顺序记录。
             flush_pending_thought(&task_dir, ctx, events, task_id, role);
+            flush_pending_agent(&task_dir, ctx, events, task_id, role);
             let entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
@@ -3987,13 +4016,7 @@ fn is_brief_prompt(source: &str, stage: &str) -> bool {
     source == "system" && matches!(stage, "brief" | "brief-refresh")
 }
 
-fn take_turn_buffers(ctx: &mut TurnCtx) -> (String, String) {
-    let (final_text, thought_text) = take_turn_text(&mut ctx.final_text, &mut ctx.thought_text);
-    ctx.current_agent_id = None;
-    ctx.current_thought_id = None;
-    (final_text, thought_text)
-}
-
+#[cfg(test)]
 fn take_turn_text(final_text: &mut String, thought_text: &mut String) -> (String, String) {
     (std::mem::take(final_text), std::mem::take(thought_text))
 }
@@ -4035,6 +4058,35 @@ fn flush_pending_thought(
     write_thought_entry(task_dir, &thought, events, task_id, role);
 }
 
+/// 把当前累计的助手文本立即写进 transcript 并清空缓冲（整轮累计的 `final_text` 保留）。
+///
+/// 文本可能发生在工具调用之前：只在 turn_end 落盘会让它排到所有工具之后，
+/// 界面看起来像「话说完了才回到上面的轨迹」，实际时序颠倒；工具/计划/新消息到达时
+/// 先落成独立的 `agent` 条目，气泡才能按真实时间出现在轨迹前面。
+fn flush_pending_agent(
+    task_dir: &Path,
+    ctx: &mut TurnCtx,
+    events: &broadcast::Sender<SessionEvent>,
+    task_id: &str,
+    role: AgentKind,
+) {
+    let text = std::mem::take(&mut ctx.agent_text);
+    ctx.current_agent_id = None;
+    if ctx.silent || text.trim().is_empty() {
+        return;
+    }
+    let entry = json!({
+        "at": timestamp(),
+        "role": role.id(),
+        "type": "agent",
+        "stage": ctx.stage,
+        "source": ctx.source,
+        "text": text.trim(),
+    });
+    append_record(task_dir, role, &entry);
+    emit(events, task_id, role, "entry", entry);
+}
+
 fn flush_turn_buffers(
     task_dir: &Path,
     ctx: &mut TurnCtx,
@@ -4042,8 +4094,12 @@ fn flush_turn_buffers(
     task_id: &str,
     role: AgentKind,
 ) -> (String, String) {
-    let (final_text, thought_text) = take_turn_buffers(ctx);
+    let thought_text = std::mem::take(&mut ctx.thought_text);
+    ctx.current_thought_id = None;
     if ctx.silent {
+        ctx.agent_text.clear();
+        ctx.current_agent_id = None;
+        ctx.final_text.clear();
         return (String::new(), String::new());
     }
     // 思考发生在回复之前：先落 thought 再落 agent，角色窗口按文件顺序映射时才不会
@@ -4051,19 +4107,9 @@ fn flush_turn_buffers(
     if !thought_text.trim().is_empty() {
         write_thought_entry(task_dir, &thought_text, events, task_id, role);
     }
-    if !final_text.trim().is_empty() {
-        let entry = json!({
-            "at": timestamp(),
-            "role": role.id(),
-            "type": "agent",
-            "stage": ctx.stage,
-            "source": ctx.source,
-            "text": final_text.trim(),
-        });
-        append_record(&task_dir, role, &entry);
-        emit(events, task_id, role, "entry", entry);
-    }
-    (final_text, thought_text)
+    flush_pending_agent(task_dir, ctx, events, task_id, role);
+    // 返回整轮累计回复给上层（聊天落库/信号判断），而不是只返回最后一段。
+    (std::mem::take(&mut ctx.final_text), thought_text)
 }
 
 fn content_text(content: Option<&Value>) -> String {
@@ -4238,6 +4284,7 @@ mod tests {
             stage: "brief".to_string(),
             source: "system".to_string(),
             final_text: "已了解".to_string(),
+            agent_text: "已了解".to_string(),
             thought_text: "想一下".to_string(),
             current_agent_id: None,
             current_thought_id: None,
@@ -4260,6 +4307,7 @@ mod tests {
             stage: "chat".to_string(),
             source: "user".to_string(),
             final_text: final_text.to_string(),
+            agent_text: final_text.to_string(),
             thought_text: thought.to_string(),
             current_agent_id: None,
             current_thought_id: None,
@@ -4325,6 +4373,37 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["type"], "thought");
         assert_eq!(entries[1]["type"], "tool_call");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文本在工具之前说出来：先落盘成独立 agent 条目，整轮累计回复仍完整返回给上层。
+    #[test]
+    fn flush_pending_agent_writes_once_before_tools_and_keeps_full_reply() {
+        let dir = turn_temp_dir("agent-before-tool");
+        let (events, _) = broadcast::channel(8);
+        let mut ctx = test_turn_ctx("", "我先检查环境");
+        ctx.final_text.push_str("。检查完了，通过。");
+        flush_pending_agent(&dir, &mut ctx, &events, "t1", AgentKind::Test);
+        assert!(ctx.agent_text.is_empty(), "文本缓冲应已清空");
+        assert!(ctx.current_agent_id.is_none());
+        assert_eq!(ctx.final_text, "我先检查环境。检查完了，通过。");
+
+        append_record(
+            &dir,
+            AgentKind::Test,
+            &json!({"at":"2027-01-01 07:40:01","role":"test","type":"tool_call","toolCallId":"c1","title":"read","kind":"read","status":"pending"}),
+        );
+        ctx.agent_text.push_str("。检查完了，通过。");
+        let (text, _) = flush_turn_buffers(&dir, &mut ctx, &events, "t1", AgentKind::Test);
+        assert_eq!(text, "我先检查环境。检查完了，通过。");
+        let entries = SessionManager::read_transcript(&dir, AgentKind::Test);
+        let types: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["type"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(types, vec!["agent", "tool_call", "agent"]);
+        assert_eq!(entries[0]["text"], "我先检查环境");
+        assert_eq!(entries[2]["text"], "。检查完了，通过。");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
