@@ -1152,8 +1152,9 @@ const planPercent = computed(() =>
       </div>
     </div>
 
-    <!-- 技能：本项目的技能管理，与设置页的技能面板是同一个组件 -->
-    <section v-show="tab === 'skills'" class="panel-body skills">
+    <!-- 技能：本项目的技能管理，与设置页的技能面板是同一个组件。
+         按需挂载：只有切到「技能」页签时才拉取，离开即卸载，不做常驻轮询。 -->
+    <section v-if="tab === 'skills'" class="panel-body skills">
       <SkillManager
         v-if="task?.workspaceId"
         scope="project"

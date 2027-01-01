@@ -182,11 +182,6 @@ const tab = ref<'general' | 'skills'>(props.initialTab === 'skills' ? 'skills' :
 const globalSkillCount = ref(0)
 const skillManager = ref<InstanceType<typeof SkillManager> | null>(null)
 
-watch(tab, (value) => {
-  // 切回技能页时重读一次；组件内部自己按 3 秒轮询同步状态。
-  if (value === 'skills') void skillManager.value?.reload()
-})
-
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   void load()

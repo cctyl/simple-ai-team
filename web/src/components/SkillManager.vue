@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { api, type DirEntry, type SkillInfo, type SkillSyncStatus } from '../api'
 
 /**
@@ -29,7 +29,6 @@ const inheritedGlobals = ref<SkillInfo[]>([])
 const sync = ref<SkillSyncStatus | null>(null)
 const error = ref('')
 const busy = ref(false)
-let timer: number | undefined
 
 async function load() {
   if (busy.value) return
@@ -212,15 +211,9 @@ watch(
 )
 
 onMounted(() => {
+  // 只取一次当前状态；面板按需挂载（切到技能页签 / 打开设置技能页），
+  // 不常驻轮询，同步状态在下次进入面板或手动刷新时再更新。
   void load()
-  // 同步是后台任务：跟着轮询，状态行才会在同步完成后自己更新。
-  timer = window.setInterval(() => {
-    if (!document.hidden) void load()
-  }, 3000)
-})
-
-onUnmounted(() => {
-  if (timer) window.clearInterval(timer)
 })
 </script>
 
