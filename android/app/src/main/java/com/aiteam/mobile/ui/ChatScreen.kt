@@ -1,5 +1,7 @@
 package com.aiteam.mobile.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -17,6 +19,8 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -91,6 +95,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -521,7 +526,12 @@ private fun ChatTab(
                             if (row.message.role == "report") {
                                 ReportCard(message = row.message)
                             } else {
-                                MessageBubble(message = row.message, firstOfGroup = row.firstOfGroup)
+                                MessageBubble(
+                                    message = row.message,
+                                    firstOfGroup = row.firstOfGroup,
+                                    baseUrl = vm.baseUrl,
+                                    taskId = task.id,
+                                )
                             }
                         }
                         is ChatRow.Pending -> PendingBubble(text = row.text)
@@ -751,7 +761,12 @@ private fun DayDivider(label: String) {
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessageDto, firstOfGroup: Boolean) {
+private fun MessageBubble(
+    message: ChatMessageDto,
+    firstOfGroup: Boolean,
+    baseUrl: String = "",
+    taskId: String = "",
+) {
     val colors = AiTeamTheme.colors
     val isUser = message.role == "user"
     val isEvent = message.role == "event"
@@ -866,8 +881,59 @@ private fun MessageBubble(message: ChatMessageDto, firstOfGroup: Boolean) {
                     modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
                 )
             }
+            // 消息附件（三份文档、原型页面）：文件名芯片，点开用浏览器打开
+            if (message.files.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                BubbleFiles(files = message.files, baseUrl = baseUrl, taskId = taskId)
+            }
         }
     }
+}
+
+/** 附件文件名芯片流：项目内 `code:` 文件走 `/api/file/...`，会话文档走任务资源接口。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BubbleFiles(files: List<String>, baseUrl: String, taskId: String) {
+    val colors = AiTeamTheme.colors
+    val context = LocalContext.current
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        files.forEach { file ->
+            val name = file.trimEnd('/').substringAfterLast('/').substringAfterLast('\\')
+            Surface(
+                color = colors.surfaceAlt,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, colors.border),
+                modifier = Modifier.clickable {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(chatFileUrl(baseUrl, taskId, file)))
+                    runCatching { context.startActivity(intent) }
+                },
+            ) {
+                Text(
+                    text = name,
+                    fontSize = 11.sp,
+                    color = colors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+/** 附件地址：`code:` 前缀是项目内文件（绝对路径），其余是会话目录相对路径。 */
+private fun chatFileUrl(baseUrl: String, taskId: String, file: String): String {
+    val root = baseUrl.trimEnd('/')
+    if (file.startsWith("code:")) {
+        val path = file.removePrefix("code:").replace('\\', '/')
+        val encoded = path.split('/').filter { it.isNotEmpty() }.joinToString("/") { segment ->
+            java.net.URLEncoder.encode(segment, "UTF-8").replace("%3A", ":").replace("+", "%20")
+        }
+        return "$root/api/file/$encoded"
+    }
+    val query = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
+    return "$root/api/tasks/$taskId/file/raw?path=$query"
 }
 
 @Composable
@@ -1614,7 +1680,7 @@ private fun RoleChatTab(
                             is RoleDisplayRow.Base -> {
                                 when (val item = row.item) {
                                     is RoleFeedDay -> DayDivider(item.label)
-                                    is RoleFeedBubble -> RoleBubbleRow(item.bubble, role)
+                                    is RoleFeedBubble -> RoleBubbleRow(item.bubble, role, vm.baseUrl, task.id)
                                     is RoleFeedNotice -> RoleNoticeRow(item.step)
                                     is RoleFeedTurn -> RoleTurnCard(
                                         turn = item.turn,
@@ -1740,7 +1806,7 @@ private fun RoleChatTab(
 private const val STEP_WINDOW = 20
 
 @Composable
-private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String) {
+private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String, baseUrl: String, taskId: String) {
     val colors = AiTeamTheme.colors
     if (bubble.role == "report" && bubble.message != null) {
         ReportCard(bubble.message)
@@ -1750,11 +1816,18 @@ private fun RoleBubbleRow(bubble: RoleBubbleUi, role: String) {
         MessageBubble(
             message = ChatMessageDto(role = "user", text = bubble.text, at = bubble.stamp),
             firstOfGroup = true,
+            baseUrl = baseUrl,
+            taskId = taskId,
         )
         return
     }
     if (role == "pm" && bubble.message != null) {
-        MessageBubble(message = bubble.message, firstOfGroup = true)
+        MessageBubble(
+            message = bubble.message,
+            firstOfGroup = true,
+            baseUrl = baseUrl,
+            taskId = taskId,
+        )
         return
     }
     val label = roleDisplayLabel(role)

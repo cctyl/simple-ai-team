@@ -426,9 +426,13 @@ impl Runner {
         self.append_chat(ChatMessage::new("event", text));
     }
 
-    /// 带可点击文件的事件：前端把 `files` 渲染成文件名按钮。
-    fn append_event_with_files(&mut self, text: &str, files: Vec<String>) {
-        self.append_chat(ChatMessage::with_files("event", text, files));
+    /// 带可点击文件的完成/决定通知：以 PM 口吻写进对话流，前端把 `files` 渲染成
+    /// 文件名芯片（与文档汇报 `announce_docs` 同一条路径）。
+    ///
+    /// 不能写成 `event` 行：事件在服务端会被并入角色轨迹步骤（`turns.rs` 只搬文本），
+    /// 附件字段带不过去；给用户看的完成消息属于对话流，不是执行轨迹。
+    fn append_pm_with_files(&mut self, text: &str, files: Vec<String>) {
+        self.append_chat(ChatMessage::with_files("pm", text, files));
     }
 
     /// 三份文档的内容快照，用来判断 PM 有没有在聊天里改动它们。
@@ -1618,7 +1622,7 @@ impl Runner {
                 "原型已生成，本次产出在 `{dir_label}`（历次原型各自独立成目录，互不覆盖）。点下面的文件名直接用浏览器打开（地址是 `/api/file/<项目绝对路径>`，不含会话 ID）；其中 `DESIGN.md` 是交给开发的规格说明；确认后告诉 PM「可以开发了」；要改就直接说哪里不对。"
             )
         };
-        self.append_event_with_files(&text, files);
+        self.append_pm_with_files(&text, files);
         if self.state.goal_active() {
             self.reporter
                 .info_agent("pm", "原型已就绪，目标模式继续推进");
@@ -2935,7 +2939,7 @@ impl Runner {
                     self.append_chat(ChatMessage::new("pm", &reply));
                 }
                 let summary = end_summary(&reply);
-                self.append_event_with_files(
+                self.append_pm_with_files(
                     &format!("PM 决定结束任务：{summary}"),
                     vec![review_file],
                 );
@@ -2950,7 +2954,7 @@ impl Runner {
                     ))?;
                     return Ok(false);
                 }
-                self.append_event_with_files(
+                self.append_pm_with_files(
                     &format!("PM 已规划下一轮：打回开发（第 {reject_no} 次）"),
                     vec![review_file],
                 );

@@ -14,9 +14,8 @@ import {
   type SlashCommand,
   type Task,
 } from '../api'
-import { projectFileUrl } from '../fileUrl'
 import { renderMarkdown } from '../markdown'
-import FileIcon from './FileIcon.vue'
+import MsgFiles from './MsgFiles.vue'
 import SessionAgents from './SessionAgents.vue'
 import ThinkingLevelSelect from './ThinkingLevelSelect.vue'
 import { isThinkingConfigOption } from '../roleThinking'
@@ -685,24 +684,10 @@ function imageUrl(path: string): string {
   return `/api/tasks/${id}/file/raw?path=${encodeURIComponent(path)}`
 }
 
-/** 附件路径：`code:` 前缀表示相对项目目录，其余相对会话目录。 */
-function attachmentPath(file: string): string {
-  return file.startsWith('code:') ? file.slice(5) : file
-}
-
-/** 附件按钮只显示文件名，完整路径放在 title 里。 */
+/** 附件按钮只显示文件名，完整路径放在 title 里（图片缩略图与大图共用）。 */
 function baseName(path: string): string {
-  const clean = attachmentPath(path)
+  const clean = path.startsWith('code:') ? path.slice(5) : path
   return clean.split('/').pop() ?? clean
-}
-
-/** 项目内文件走 `/api/file/<项目绝对路径>`，不带会话 ID。 */
-function isProjectFile(file: string): boolean {
-  return file.startsWith('code:')
-}
-
-function previewUrl(file: string): string {
-  return projectFileUrl(props.projectRoot, attachmentPath(file))
 }
 
 /** 轨迹：agent 的动作流水，按事件流到达顺序展示。 */
@@ -2150,31 +2135,11 @@ function onKeydown(event: KeyboardEvent) {
                     </div>
                   </div>
                   <!-- 消息附件：项目内文件点开走 /api/file/...，会话文档弹预览 -->
-                  <div v-if="item.row.files.length" class="msg-files">
-                    <template v-for="file in item.row.files" :key="file">
-                      <a
-                        v-if="isProjectFile(file)"
-                        class="msg-file"
-                        :href="previewUrl(file)"
-                        target="_blank"
-                        rel="noreferrer"
-                        :title="previewUrl(file)"
-                      >
-                        <FileIcon :path="attachmentPath(file)" />
-                        <span>{{ baseName(file) }}</span>
-                      </a>
-                      <button
-                        v-else
-                        type="button"
-                        class="msg-file"
-                        :title="`预览 ${file}`"
-                        @click="emit('openFile', file)"
-                      >
-                        <FileIcon :path="file" />
-                        <span>{{ baseName(file) }}</span>
-                      </button>
-                    </template>
-                  </div>
+                  <MsgFiles
+                    :files="item.row.files"
+                    :project-root="props.projectRoot"
+                    @open-file="emit('openFile', $event)"
+                  />
                 </div>
               </div>
 
@@ -2192,45 +2157,6 @@ function onKeydown(event: KeyboardEvent) {
                   </div>
                   <div class="report-card">
                     <div class="text markdown" v-html="renderMarkdown(item.row.text)"></div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 事件 -->
-              <div v-else class="row r-evt">
-                <span class="gut">{{ item.row.time }}</span>
-                <span class="spine"><span class="avatar evt-dot"><i></i></span></span>
-                <div class="cont">
-                  <div class="evt-line">
-                    <span class="evt-kind">事件</span>
-                    <span class="evt-text">{{ item.row.text }}</span>
-                    <time>{{ item.row.time }}</time>
-                  </div>
-                  <!-- 事件附件：原型页面按钮，href 是 /api/file/<相对项目根的路径> -->
-                  <div v-if="item.row.files.length" class="msg-files">
-                    <template v-for="file in item.row.files" :key="file">
-                      <a
-                        v-if="isProjectFile(file)"
-                        class="msg-file"
-                        :href="previewUrl(file)"
-                        target="_blank"
-                        rel="noreferrer"
-                        :title="previewUrl(file)"
-                      >
-                        <FileIcon :path="attachmentPath(file)" />
-                        <span>{{ baseName(file) }}</span>
-                      </a>
-                      <button
-                        v-else
-                        type="button"
-                        class="msg-file"
-                        :title="`预览 ${file}`"
-                        @click="emit('openFile', file)"
-                      >
-                        <FileIcon :path="file" />
-                        <span>{{ baseName(file) }}</span>
-                      </button>
-                    </template>
                   </div>
                 </div>
               </div>
