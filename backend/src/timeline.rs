@@ -400,6 +400,10 @@ impl Reporter {
         self.log_kind("error", "[错误]", None, msg);
     }
 
+    pub fn error_agent(&self, agent: &str, msg: &str) {
+        self.log_kind("error", &format!("[错误@{agent}]"), Some(agent), msg);
+    }
+
     /// 写一行调度器事件：`tag` 是 `[调度器]` / `[调度器@dev]` 这类前缀。
     fn log_kind(&self, kind: &str, tag: &str, agent: Option<&str>, msg: &str) {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -608,6 +612,7 @@ mod tests {
 
         reporter.info_agent("pm", "PM 检查用时 206 秒");
         reporter.warn_agent("dev", "开发会话恢复失败");
+        reporter.error_agent("test", "测试执行失败（额度/配额耗尽）");
 
         let e1 = rx.try_recv().expect("应收到第一条事件");
         assert_eq!(e1.agent.as_deref(), Some("pm"));
@@ -615,10 +620,21 @@ mod tests {
         let e2 = rx.try_recv().expect("应收到第二条事件");
         assert_eq!(e2.agent.as_deref(), Some("dev"));
         assert_eq!(e2.kind, "warn");
+        let e3 = rx.try_recv().expect("应收到第三条事件");
+        assert_eq!(e3.agent.as_deref(), Some("test"));
+        assert_eq!(e3.kind, "error");
 
         let timeline = std::fs::read_to_string(dir.join("timeline.md")).unwrap();
         assert!(timeline.contains("[调度器@pm] PM 检查用时 206 秒"));
         assert!(timeline.contains("[警告@dev] 开发会话恢复失败"));
+        assert!(timeline.contains("[错误@test] 测试执行失败（额度/配额耗尽）"));
+        assert!(
+            parse_line(
+                "- 2026-12-31 14:33:03 [错误@test] 测试执行失败（额度/配额耗尽）",
+                "task-1"
+            )
+            .is_some_and(|e| e.kind == "error" && e.agent.as_deref() == Some("test"))
+        );
         let scheduler = std::fs::read_to_string(dir.join("scheduler.log")).unwrap();
         assert!(scheduler.contains("[调度器@pm]"));
 

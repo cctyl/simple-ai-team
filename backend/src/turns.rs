@@ -435,6 +435,18 @@ pub fn filter_side_channels_since(
     (kept_events, kept_messages)
 }
 
+/// 某个角色窗口应显示的时间线事件：全局框架事件（无角色归属的阶段/状态流转、
+/// 任务级失败）+ 本角色归属的事件（`[调度器@dev]` / `[错误@test]` 等）。
+///
+/// 别的角色专属事件不进来：测试执行失败不该出现在开发/PM 窗口，反之亦然。
+pub fn filter_events_for_role(events: &[TimelineEvent], role: &str) -> Vec<TimelineEvent> {
+    events
+        .iter()
+        .filter(|event| event.agent.as_deref().is_none_or(|agent| agent == role))
+        .cloned()
+        .collect()
+}
+
 pub struct FeedInput<'a> {
     pub role: &'a str,
     pub entries: &'a [IndexedEntry],
@@ -1776,6 +1788,61 @@ mod tests {
         assert_eq!(turn.steps[0].kind, "command");
         assert_eq!(feed.notices.len(), 1);
         assert_eq!(feed.notices[0].text, "派工单已写入");
+    }
+
+    /// 回归：带角色归属的框架事件（`[调度器@test]` / `[错误@test]`）只进该角色窗口，
+    /// 全局事件（阶段/状态流转、任务级失败）三个窗口都看得到；测试失败不能混进开发窗口。
+    #[test]
+    fn role_scoped_events_only_reach_their_own_window() {
+        let raw = [
+            "- 2027-01-02 15:58:00 [调度器] 状态：检查中 → 测试中",
+            "- 2027-01-02 15:58:10 [调度器@test] 测试会话已建立",
+            "- 2027-01-02 15:58:13 [错误@test] 测试执行失败（额度/配额耗尽）",
+            "- 2027-01-02 15:58:20 [调度器@pm] PM 检查结论：PASS",
+            "- 2027-01-02 15:58:30 [错误] 项目目录不存在",
+        ];
+        let events: Vec<TimelineEvent> = raw
+            .iter()
+            .map(|line| crate::timeline::parse_line(line, "task-1").expect("事件行应能解析"))
+            .collect();
+
+        let feed_for = |role: &str| {
+            let scoped = filter_events_for_role(&events, role);
+            build_role_feed(&FeedInput {
+                role,
+                entries: &[],
+                events: &scoped,
+                messages: &[],
+                created_at: "2027-01-02 15:00:00",
+            })
+        };
+
+        let dev_texts: Vec<String> = feed_for("dev")
+            .notices
+            .iter()
+            .map(|notice| notice.text.clone())
+            .collect();
+        assert_eq!(
+            dev_texts,
+            vec!["状态：检查中 → 测试中", "项目目录不存在"],
+            "开发窗口只能看全局事件，测试/PM 专属事件不进来"
+        );
+
+        let test_texts: Vec<String> = feed_for("test")
+            .notices
+            .iter()
+            .map(|notice| notice.text.clone())
+            .collect();
+        assert_eq!(
+            test_texts,
+            vec![
+                "状态：检查中 → 测试中",
+                "测试会话已建立",
+                "测试执行失败（额度/配额耗尽）",
+                "项目目录不存在"
+            ],
+            "测试窗口应看到自己的事件与全局事件，不该看到 PM 专属事件"
+        );
     }
 
     #[test]

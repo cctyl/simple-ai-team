@@ -2733,17 +2733,9 @@ async fn get_role_turns(
         .unwrap_or_default();
     let feed = tokio::task::spawn_blocking(move || {
         // 角色窗口只收：全局框架事件（阶段/状态流转、交付通知）+ 本角色归属的事件
-        // （`[调度器@dev]` 落盘的 agent 启动、检查结论等）。PM 的检查过程不该
-        // 出现在开发窗口，反之亦然。
-        let all_events: Vec<_> = timeline_events_for(&ws)
-            .into_iter()
-            .filter(|event| {
-                event
-                    .agent
-                    .as_deref()
-                    .is_none_or(|agent| agent == kind.id())
-            })
-            .collect();
+        // （`[调度器@dev]`、`[错误@test]` 等）。PM 的检查过程、测试失败都不该
+        // 出现在别的角色窗口，过滤规则见 `turns::filter_events_for_role`。
+        let all_events = crate::turns::filter_events_for_role(&timeline_events_for(&ws), kind.id());
         let all_messages = crate::chat::load(&ws.chat_path());
         let build = |entries: &[crate::turns::IndexedEntry],
                      truncated_start: bool,
@@ -2901,16 +2893,11 @@ async fn get_role_turn_steps(
             let at = crate::turns::normalize_at(raw);
             at >= start_at && at <= end_at
         };
-        let events: Vec<_> = timeline_events_for(&ws)
-            .into_iter()
-            .filter(|event| in_span(&event.at))
-            .filter(|event| {
-                event
-                    .agent
-                    .as_deref()
-                    .is_none_or(|agent| agent == kind.id())
-            })
-            .collect();
+        let events: Vec<_> =
+            crate::turns::filter_events_for_role(&timeline_events_for(&ws), kind.id())
+                .into_iter()
+                .filter(|event| in_span(&event.at))
+                .collect();
         let messages: Vec<_> = crate::chat::load(&ws.chat_path())
             .into_iter()
             .filter(|message| message.role == "event" && in_span(&message.at))
@@ -3610,6 +3597,19 @@ fn append_system_event(app: &Arc<AppState>, id: &str, text: &str) {
     };
     if let Ok(reporter) = crate::timeline::Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone()) {
         reporter.info(text);
+    }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
+    app.publish_sync_event(id);
+}
+
+/// 写一条归属某个角色的系统事件：时间线落 `[调度器@角色]`（只进该角色窗口），
+/// 聊天事件照旧全局留痕（PM 窗口与聊天记录能看到这次停下/提醒）。
+fn append_role_system_event(app: &Arc<AppState>, id: &str, role: &str, text: &str) {
+    let Ok(ws) = open_ws(app, id) else {
+        return;
+    };
+    if let Ok(reporter) = crate::timeline::Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone()) {
+        reporter.info_agent(role, text);
     }
     let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
     app.publish_sync_event(id);
@@ -4721,7 +4721,7 @@ fn append_role_signal_event(app: &Arc<AppState>, ws: &TaskWorkspace, role: &str,
     app.publish_sync_event(&ws.task_id);
 }
 
-fn stop_role_stalled(app: &Arc<AppState>, id: &str, text: &str) {
+fn stop_role_stalled(app: &Arc<AppState>, id: &str, role: &str, text: &str) {
     let Ok(ws) = open_ws(app, id) else {
         return;
     };
@@ -4736,7 +4736,7 @@ fn stop_role_stalled(app: &Arc<AppState>, id: &str, text: &str) {
         state.stop_to_chat(text);
         Ok(())
     });
-    append_system_event(app, id, text);
+    append_role_system_event(app, id, role, text);
     if let Err(err) = crate::notify::emit(
         &app.cfg().base_dir,
         id,
@@ -4872,7 +4872,7 @@ fn role_turn_finished_ex(
             let label = signal_role_label(kind);
             let text =
                 format!("{label}连续两轮正常结束后没有发信号也没有产出新文件，已停下等你处理");
-            stop_role_stalled(app, id, &text);
+            stop_role_stalled(app, id, kind.id(), &text);
         }
         return;
     };
@@ -4882,7 +4882,7 @@ fn role_turn_finished_ex(
             "{} 连续 5 次发送信号但没有新的产出文件，已停下等你处理",
             signal_role_label(kind)
         );
-        stop_role_stalled(app, id, &text);
+        stop_role_stalled(app, id, kind.id(), &text);
         return;
     }
 
@@ -5293,9 +5293,10 @@ fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::Rendere
                 }
             }
             if let Err(err) = &result {
-                append_system_event(
+                append_role_system_event(
                     &app_bg,
                     &task_id,
+                    "pm",
                     &format!("PM 信号通知回合调用失败：{err:#}"),
                 );
                 return;
@@ -5342,9 +5343,10 @@ fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::Rendere
             .map(|state| state.signal_action_chase)
             .unwrap_or(3);
             if misses <= 2 {
-                append_system_event(
+                append_role_system_event(
                     &app_bg,
                     &task_id,
+                    "pm",
                     &format!("PM 收到信号通知后没有调用接口，框架再提醒一次（第 {misses}/2 次）"),
                 );
                 current = prompts::render_meta(
@@ -5355,7 +5357,7 @@ fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::Rendere
                 continue;
             }
             let text = "PM 收到信号通知后连续 2 次没有调用控制接口，已停下等你处理".to_string();
-            stop_role_stalled(&app_bg, &task_id, &text);
+            stop_role_stalled(&app_bg, &task_id, "pm", &text);
             return;
         }
     });

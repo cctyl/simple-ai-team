@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Task } from '../api'
 
 const props = defineProps<{ task: Task }>()
@@ -54,6 +54,65 @@ const hint = computed(() => {
     return '在聊天里说「停一下」或点停止按钮可以中断'
   return ''
 })
+
+// 状态条一行放不下长错误（429 响应原文动辄上千字）：点开弹窗看全文，也能复制。
+const detailOpen = ref(false)
+const copied = ref(false)
+let copyTimer: number | undefined
+
+function openDetail() {
+  copied.value = false
+  detailOpen.value = true
+}
+
+async function copyError() {
+  const text = props.task.lastError ?? ''
+  if (!text) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      throw new Error('clipboard unavailable')
+    }
+  } catch {
+    // 局域网 http 下不是安全上下文拿不到 clipboard API：退回临时 textarea 复制。
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    try {
+      document.execCommand('copy')
+    } catch {
+      /* 复制失败不影响查看详情 */
+    }
+    document.body.removeChild(area)
+  }
+  copied.value = true
+  window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => {
+    copied.value = false
+  }, 1600)
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && detailOpen.value) detailOpen.value = false
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.clearTimeout(copyTimer)
+})
+
+// 换了会话（或错误已清除）就收起弹窗，避免详情停留在上一份错误上。
+watch(
+  () => [props.task.id, props.task.lastError] as const,
+  () => {
+    detailOpen.value = false
+  },
+)
 </script>
 
 <template>
@@ -61,8 +120,30 @@ const hint = computed(() => {
     <span class="status-dot"></span>
     <span class="status-text">{{ text }}</span>
     <span v-if="hint" class="status-hint">{{ hint }}</span>
-    <span v-if="task.lastError" class="status-error">
-      {{ task.lastError }}
-    </span>
+    <button
+      v-if="task.lastError"
+      type="button"
+      class="status-error"
+      :title="`${task.lastError}\n（点击查看完整详情）`"
+      @click="openDetail"
+    >
+      <span class="status-error-text">{{ task.lastError }}</span>
+      <span class="status-error-more">详情</span>
+    </button>
   </div>
+  <Teleport to="body">
+    <div v-if="detailOpen && task.lastError" class="modal-mask" @click.self="detailOpen = false">
+      <div class="modal error-modal" role="dialog" aria-modal="true" aria-label="错误详情">
+        <h3>执行出错</h3>
+        <p class="modal-hint">任务已停下，处理完下面的问题后在聊天里重新派发即可。</p>
+        <pre class="error-detail">{{ task.lastError }}</pre>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" @click="copyError">
+            {{ copied ? '已复制' : '复制' }}
+          </button>
+          <button type="button" class="btn primary" @click="detailOpen = false">关闭</button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>

@@ -8,7 +8,7 @@
 //! 不关心谁触发。
 
 use crate::acp::{SendTurnRequest, SessionManager};
-use crate::agent::{AgentErrorKind, AgentKind, AgentRunResult};
+use crate::agent::{AgentKind, AgentRunResult};
 use crate::chat::{self, ChatMessage};
 use crate::config::{AgentConfig, CliKind, LoadedConfig, Role};
 use crate::prompts;
@@ -476,25 +476,41 @@ impl Runner {
 
     /// 停止当前长任务并回到讨论态（新语义：没有暂停档，停止即回空闲）。
     ///
-    /// `reason` 会同时写进台账（last_error）与聊天事件，必须写明
+    /// `reason` 会同时写进台账（last_error）与事件流，必须写明
     /// 「谁停的、停了什么」，例如「用户停止了开发」「PM 通过控制接口停止了开发」。
     ///
     /// 默认按「出错」记一条手机通知；正常的主动停止走 [`Self::manual_stop`]。
+    /// 任务级原因（与单个角色无关）用本方法，写无归属的 `[错误]` 事件。
     fn stop(&mut self, reason: impl Into<String>) -> Result<()> {
-        self.finish_stop(reason, Some("error"))
+        self.finish_stop(None, reason, Some("error"))
+    }
+
+    /// 由某个角色的失败触发的停止：错误事件打上角色归属，只进该角色窗口，
+    /// 不让「测试执行失败」这类消息混进开发/PM 的轨迹。
+    fn stop_agent(&mut self, agent: AgentKind, reason: impl Into<String>) -> Result<()> {
+        self.finish_stop(Some(agent.id()), reason, Some("error"))
     }
 
     /// 停下并按指定类别发通知（`stopped` / `reflection` / `takeover` 等）。
     fn stop_with_kind(&mut self, reason: impl Into<String>, kind: &'static str) -> Result<()> {
-        self.finish_stop(reason, Some(kind))
+        self.finish_stop(None, reason, Some(kind))
     }
 
-    fn finish_stop(&mut self, reason: impl Into<String>, kind: Option<&'static str>) -> Result<()> {
+    fn finish_stop(
+        &mut self,
+        agent: Option<&str>,
+        reason: impl Into<String>,
+        kind: Option<&'static str>,
+    ) -> Result<()> {
         let reason = reason.into();
         // 通知里的状态标签要写「停在哪一阶段」：stop_to_chat 之后一律是讨论中，
         // 写出去会让手机端以为任务从没开始跑过。
         let stage = self.state.status.label().to_string();
-        self.reporter.error(&reason);
+        if let Some(agent) = agent {
+            self.reporter.error_agent(agent, &reason);
+        } else {
+            self.reporter.error(&reason);
+        }
         self.state.stop_to_chat(reason.clone());
         self.save()?;
         if let Some(kind) = kind {
@@ -883,7 +899,7 @@ impl Runner {
             return Ok(());
         }
         if let Some(err) = &result.error {
-            self.reporter.warn(err);
+            self.reporter.warn_agent("pm", err);
         }
         let reply = result.final_text.trim();
         if !reply.is_empty() {
@@ -1027,7 +1043,7 @@ impl Runner {
                 if readonly {
                     bail!("PM 调用失败：{err}");
                 }
-                self.stop(format!("PM 回复失败，已停下：{err:#}"))?;
+                self.stop_agent(AgentKind::Pm, format!("PM 回复失败，已停下：{err:#}"))?;
                 return Ok("PM 回复失败，已停下。".to_string());
             }
         };
@@ -1413,7 +1429,7 @@ impl Runner {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("PM 写文档失败，已停下：{err:#}"))?;
+                    self.stop_agent(AgentKind::Pm, format!("PM 写文档失败，已停下：{err:#}"))?;
                     return Ok(());
                 }
             };
@@ -1466,9 +1482,10 @@ impl Runner {
         }
 
         self.state.end_job();
-        self.stop(format!(
-            "文档产出失败（已重试 {retries} 次），可让 PM 重试：{last_reason}"
-        ))?;
+        self.stop_agent(
+            AgentKind::Pm,
+            format!("文档产出失败（已重试 {retries} 次），可让 PM 重试：{last_reason}"),
+        )?;
         Ok(())
     }
 
@@ -1520,7 +1537,7 @@ impl Runner {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("PM 画原型失败，已停下：{err:#}"))?;
+                    self.stop_agent(AgentKind::Pm, format!("PM 画原型失败，已停下：{err:#}"))?;
                     return Ok(false);
                 }
             };
@@ -1561,7 +1578,7 @@ impl Runner {
 
         self.state.end_job();
         if !validated {
-            self.stop(format!(
+            self.stop_agent(AgentKind::Pm, format!(
                 "原型交接包产出失败（已重试 {retries} 次），可重新派发：{dir_display}；原因：{last_reason}"
             ))?;
             return Ok(false);
@@ -1700,7 +1717,7 @@ impl Runner {
                 Ok(result) => result,
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("PM 生成说明书失败，已停下：{err:#}"))?;
+                    self.stop_agent(AgentKind::Pm, format!("PM 生成说明书失败，已停下：{err:#}"))?;
                     return Ok(());
                 }
             };
@@ -1738,9 +1755,10 @@ impl Runner {
         }
 
         self.state.end_job();
-        self.stop(format!(
-            "项目说明书生成失败（已重试 {retries} 次），可重试：{last_reason}"
-        ))?;
+        self.stop_agent(
+            AgentKind::Pm,
+            format!("项目说明书生成失败（已重试 {retries} 次），可重试：{last_reason}"),
+        )?;
         Ok(())
     }
 
@@ -1792,7 +1810,7 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.stop(format!("开发启动失败，已停下：{err:#}"))?;
+                self.stop_agent(AgentKind::Dev, format!("开发启动失败，已停下：{err:#}"))?;
                 return Ok(false);
             }
         };
@@ -1839,10 +1857,13 @@ impl Runner {
                 ""
             };
             self.state.end_job();
-            self.stop(format!(
-                "开发执行失败：{}（{err}）。可让 PM 重新派单或直接重试{hint}",
-                result.describe_failure()
-            ))?;
+            self.stop_agent(
+                AgentKind::Dev,
+                format!(
+                    "开发执行失败：{}（{err}）。可让 PM 重新派单或直接重试{hint}",
+                    result.describe_failure()
+                ),
+            )?;
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {
@@ -2143,11 +2164,14 @@ impl Runner {
         };
         self.state.end_job();
         let detail = result.error.as_deref().unwrap_or("未返回错误详情");
-        self.stop(format!(
-            "{}执行失败（{}）：{detail}。已停下，不补发提醒也不换会话重试，处理后重新派发即可",
-            result.kind.label(),
-            kind.label()
-        ))?;
+        self.stop_agent(
+            result.kind,
+            format!(
+                "{}执行失败（{}）：{detail}。已停下，不补发提醒也不换会话重试，处理后重新派发即可",
+                result.kind.label(),
+                kind.label()
+            ),
+        )?;
         Ok(true)
     }
 
@@ -2190,7 +2214,10 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("测试进程启动失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Test,
+                        format!("测试进程启动失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(TestOutcome::Stopped);
                 }
             }
@@ -2242,7 +2269,10 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("补写测试报告失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Test,
+                        format!("补写测试报告失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(TestOutcome::Stopped);
                 }
             }
@@ -2272,7 +2302,10 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("换新测试会话后重跑失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Test,
+                        format!("换新测试会话后重跑失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(TestOutcome::Stopped);
                 }
             }
@@ -2280,19 +2313,25 @@ impl Runner {
 
         if !test_path.is_file() {
             self.state.end_job();
-            self.stop(format!(
-                "测试没有写出报告文件 {}（口头结论不算证据）",
-                self.ws.test_relative(round)
-            ))?;
+            self.stop_agent(
+                AgentKind::Test,
+                format!(
+                    "测试没有写出报告文件 {}（口头结论不算证据）",
+                    self.ws.test_relative(round)
+                ),
+            )?;
             return Ok(TestOutcome::Stopped);
         }
 
         let Some(verdict) = verdict else {
             self.state.end_job();
-            self.stop(format!(
-                "测试报告没有 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
-                self.ws.test_relative(round)
-            ))?;
+            self.stop_agent(
+                AgentKind::Test,
+                format!(
+                    "测试报告没有 CHECK: PASS / CHECK: FAIL 结论（{}），无法继续",
+                    self.ws.test_relative(round)
+                ),
+            )?;
             return Ok(TestOutcome::Stopped);
         };
 
@@ -2599,7 +2638,7 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.stop(format!("PM 检查启动失败，可点重试：{err:#}"))?;
+                self.stop_agent(AgentKind::Pm, format!("PM 检查启动失败，可点重试：{err:#}"))?;
                 return Ok(None);
             }
         };
@@ -2625,10 +2664,13 @@ impl Runner {
         if verdict.is_none() {
             if let Some(err) = &result.error {
                 self.state.end_job();
-                self.stop(format!(
-                    "PM 检查调用失败，未产出检查结论，可点重试：{}（{err}）",
-                    result.describe_failure()
-                ))?;
+                self.stop_agent(
+                    AgentKind::Pm,
+                    format!(
+                        "PM 检查调用失败，未产出检查结论，可点重试：{}（{err}）",
+                        result.describe_failure()
+                    ),
+                )?;
                 return Ok(None);
             }
             self.reporter
@@ -2655,7 +2697,10 @@ impl Runner {
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("补发检查结论失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Pm,
+                        format!("补发检查结论失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(None);
                 }
             }
@@ -2667,9 +2712,10 @@ impl Runner {
                 .as_deref()
                 .unwrap_or("模型没有输出 CHECK 结论行");
             self.state.end_job();
-            self.stop(format!(
-                "PM 检查没有给出 CHECK: PASS / CHECK: FAIL 结论，无法自动判定（{detail}）"
-            ))?;
+            self.stop_agent(
+                AgentKind::Pm,
+                format!("PM 检查没有给出 CHECK: PASS / CHECK: FAIL 结论，无法自动判定（{detail}）"),
+            )?;
             return Ok(None);
         };
 
@@ -2694,16 +2740,22 @@ impl Runner {
                     }
                     if !review_path.is_file() {
                         self.state.end_job();
-                        self.stop(format!(
-                            "PM 检查结论没有写入 {}，无法作为验收依据",
-                            self.ws.review_relative(round)
-                        ))?;
+                        self.stop_agent(
+                            AgentKind::Pm,
+                            format!(
+                                "PM 检查结论没有写入 {}，无法作为验收依据",
+                                self.ws.review_relative(round)
+                            ),
+                        )?;
                         return Ok(None);
                     }
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("补写 PM 检查报告失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Pm,
+                        format!("补写 PM 检查报告失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(None);
                 }
             }
@@ -2736,16 +2788,22 @@ impl Runner {
                     tests_check = self.ws.review_tests_check(round);
                     if !tests_check.ok {
                         self.state.end_job();
-                        self.stop(format!(
-                            "检查报告的「测试用例执行」仍不完整（{}），无法作为验收依据",
-                            tests_check.describe()
-                        ))?;
+                        self.stop_agent(
+                            AgentKind::Pm,
+                            format!(
+                                "检查报告的「测试用例执行」仍不完整（{}），无法作为验收依据",
+                                tests_check.describe()
+                            ),
+                        )?;
                         return Ok(None);
                     }
                 }
                 Err(err) => {
                     self.state.end_job();
-                    self.stop(format!("补写测试用例执行记录失败，可点重试：{err:#}"))?;
+                    self.stop_agent(
+                        AgentKind::Pm,
+                        format!("补写测试用例执行记录失败，可点重试：{err:#}"),
+                    )?;
                     return Ok(None);
                 }
             }
@@ -2876,7 +2934,7 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.stop(format!("PM 规划下一轮失败，已停下：{err:#}"))?;
+                self.stop_agent(AgentKind::Pm, format!("PM 规划下一轮失败，已停下：{err:#}"))?;
                 return Ok(false);
             }
         };
@@ -2901,22 +2959,28 @@ impl Runner {
 
         // 规划只允许补写检查报告；结论行必须仍是原来的 FAIL。
         let Some(verdict) = protocol::verdict_from_file(&review_path) else {
-            self.stop(format!(
-                "PM 规划后检查报告 {} 缺少 CHECK 结论，无法继续",
-                self.ws.review_relative(review_round)
-            ))?;
+            self.stop_agent(
+                AgentKind::Pm,
+                format!(
+                    "PM 规划后检查报告 {} 缺少 CHECK 结论，无法继续",
+                    self.ws.review_relative(review_round)
+                ),
+            )?;
             return Ok(false);
         };
         if verdict != CheckVerdict::Fail && !from_test_fail {
-            self.stop(format!(
-                "规划环节改动了检查结论（{} 变成 {}），已停止；请检查 PM 是否覆盖了原报告",
-                self.ws.review_relative(review_round),
-                verdict.label()
-            ))?;
+            self.stop_agent(
+                AgentKind::Pm,
+                format!(
+                    "规划环节改动了检查结论（{} 变成 {}），已停止；请检查 PM 是否覆盖了原报告",
+                    self.ws.review_relative(review_round),
+                    verdict.label()
+                ),
+            )?;
             return Ok(false);
         }
         if from_test_fail && verdict != CheckVerdict::Pass {
-            self.stop(format!(
+            self.stop_agent(AgentKind::Pm, format!(
                 "测试未通过后的规划环节改动了检查结论（{} 变成 {}），已停止；测试失败应改代码或用例，不要改已通过的检查结论",
                 self.ws.review_relative(review_round),
                 verdict.label()
@@ -2928,7 +2992,7 @@ impl Runner {
         let next_step = protocol::parse_next_step(&review_text);
         if next_step.is_none() {
             self.reporter
-                .warn("PM 没有写“下一步”，框架按默认“打回开发”处理");
+                .warn_agent("pm", "PM 没有写“下一步”，框架按默认“打回开发”处理");
             self.append_event("PM 没有写“下一步”，框架按默认“打回开发”处理");
         }
         let next_step = next_step.unwrap_or(protocol::NextStep::Fix);
@@ -2951,7 +3015,7 @@ impl Runner {
             }
             protocol::NextStep::Fix => {
                 if dev_instruction.is_none() {
-                    self.stop(format!(
+                    self.stop_agent(AgentKind::Pm, format!(
                         "PM 决定打回，但 {} 没有可注入的开发指令（缺 `## 本轮开发指令`，旧格式也没有 `## 下一轮安排` / `## 不通过项`）；已停止，不让开发去猜",
                         self.ws.review_relative(review_round)
                     ))?;
@@ -2978,10 +3042,13 @@ impl Runner {
         let review_text =
             std::fs::read_to_string(self.ws.review_path(review_round)).unwrap_or_default();
         let Some(dev_instruction) = extract_dev_instruction(&review_text) else {
-            self.stop(format!(
-                "{} 没有可注入的开发指令，无法启动修复；请让 PM 补写 `## 本轮开发指令`",
-                self.ws.review_relative(review_round)
-            ))?;
+            self.stop_agent(
+                AgentKind::Pm,
+                format!(
+                    "{} 没有可注入的开发指令，无法启动修复；请让 PM 补写 `## 本轮开发指令`",
+                    self.ws.review_relative(review_round)
+                ),
+            )?;
             return Ok(false);
         };
 
@@ -3039,7 +3106,10 @@ impl Runner {
             Ok(result) => result,
             Err(err) => {
                 self.state.end_job();
-                self.stop(format!("开发修复启动失败，可点重试：{err:#}"))?;
+                self.stop_agent(
+                    AgentKind::Dev,
+                    format!("开发修复启动失败，可点重试：{err:#}"),
+                )?;
                 return Ok(false);
             }
         };
@@ -3064,10 +3134,13 @@ impl Runner {
                 ""
             };
             self.state.end_job();
-            self.stop(format!(
-                "开发修复执行失败：{}（{err}）{hint}",
-                fix_result.describe_failure()
-            ))?;
+            self.stop_agent(
+                AgentKind::Dev,
+                format!(
+                    "开发修复执行失败：{}（{err}）{hint}",
+                    fix_result.describe_failure()
+                ),
+            )?;
             return Ok(false);
         }
         if !crate::workspace::file_is_non_empty(&self.ws.dev_report_path(report_round), 50) {

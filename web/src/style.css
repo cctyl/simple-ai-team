@@ -1276,15 +1276,6 @@ body.panel-resizing {
   background: var(--fg);
 }
 
-.status-error {
-  margin: 0;
-  padding: 8px 12px;
-  border-top: 1px dashed var(--border);
-  background: var(--danger-soft);
-  color: #991b1b;
-  font-size: 12px;
-}
-
 /* ---------- 按钮 ---------- */
 
 .btn {
@@ -5714,10 +5705,64 @@ body.panel-resizing {
 .status-error {
   margin-left: auto;
   max-width: 45%;
-  color: #dc2626;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 9px;
+  border: none;
+  border-radius: 7px;
+  background: var(--danger-soft);
+  color: #b91c1c;
+  font: inherit;
+  font-size: 12px;
+  text-align: right;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.status-error:hover {
+  background: #fbdcdc;
+}
+
+.status-error-text {
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.status-error-more {
+  flex: none;
+  color: #b91c1c;
+  font-size: 11.5px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.status-error:hover .status-error-text {
+  text-decoration: underline;
+}
+
+.error-modal {
+  width: min(720px, 100%);
+}
+
+.error-detail {
+  margin: 0 0 12px;
+  max-height: 50vh;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: #7f1d1d;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
 }
 
 @keyframes statusFade {
