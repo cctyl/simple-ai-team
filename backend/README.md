@@ -67,6 +67,7 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 4. 框架把任务书落成 `assign/ASSIGN.md`（旧的归档成 `ASSIGN-00N.md`），立即启动开发；固定开发规则在 `brief_dev.md` 中会话建立时下发一次，每轮结束前开发必须调用 `POST /api/tasks/{id}/signal` 发 `done` 或 `blocked`（开发/测试各有自己的令牌 `control-dev.token` / `control-test.token`，信号只收固定枚举，不能带自由文字）。用户原话只汇总进 `input/REQUIREMENT.md` 当背景，不会转给开发。任务书里的 `## 硬约束` 会**原文注入**开发本轮指令（`{{HARD_RULES}}`）。
 5. **信号驱动（框架不再自动打回/自动测试/自动交付）**：开发发 `done` 且报告校验通过 → 框架跑一轮 `pm_review.md` 检查 → 生成 `REVIEW-<n>.md` 的 `CHECK: PASS/FAIL` → 给 PM 发固定通知（`pm_review_fail.md` 等），**PM 自己调接口决定下一步**：FAIL 调 `/control/dev` 打回并写新任务书（打回计数在此累计；打满 `maxRejectCount`（默认 3，按步骤统计：完成一步清零，目标模式同样适用）先触发反思重排，不设反思次数上限）；PASS 有清单下一步调 `/control/dev`；需正式验收调 `/control/retest`（独立测试角色写 `report/TEST-<n>.md`，完成后发 `done`，框架通知 PM 决策：PASS 调 `/control/deliver`，FAIL 由 PM 选改代码/改用例/接受风险）；不需要正式测试调 `/control/deliver`（框架写 `DELIVERY.md`/`docs/CHANGELOG.md` 并让 PM 汇报）。`blocked` 信号会通知 PM 并附该角色最后 20 条会话动作摘要。
    **防遗忘**：开发/测试轮次正常结束但没发信号 → L1 框架直接提醒该角色补信号；下一轮仍无信号 → L2 通知 PM（附动作摘要）；再不行 → L3 停下并 `takeover` 通知用户。PM 收到通知后只回复文字不调接口也会被提醒最多 2 次后停下通知用户。同一角色连续 5 次信号但没有新产出文件也会停下通知用户。信号接口与轮次状态都在 `state.json`（`devSignal`/`testSignal`、`devWatchdogLevel`/`testWatchdogLevel`、`signalBurst` 等）。
+   **卡住挂起**：PM 判断卡在用户侧（缺设备/授权/密钥/信息）时调 `/control/blocked`（或 `/control/steps/{n}` 标 `blocked`），任务挂起等用户：`state.json.blockedNote` 记卡点、聊天与时间线留事件、发一条 `takeover` 通知；挂起期间框架不再催办（信号通知轮、清单追问、目标追问全部跳过），不写 `last_error`、不判停摆、不结束目标；PM 下一次派活即解除。`GET /api/tasks/{id}` 额外下发 `blockedNote` 与 `waitingForUser`。
    中途调整已派出角色走 `/control/adjust`：内容先落盘 `assign/ADJUST-<n>.md`，再排队注入（不打断当前 turn）。检查报告仍是 PM 的审计/裁定记录（含「测试用例执行」「本轮进展判定」等）；PM 可改 `HANDOFF.md`/`ASSIGN.md`/`TESTS.md`，不能改需求/验收标准/源码。
 
 ## 5. 控制接口（PM 用 curl 调用）
@@ -81,7 +82,8 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 | POST | `/prototype` | 只画原型，写完停下等审核；`goal` 作为页面清单写进提示词 |
 | POST | `/steps` | 提交 / 替换执行清单（只提交未完成的部分，已完成的自动保留）；1–20 步 |
 | GET | `/steps/current` | 查当前该做哪一步（第几步 / 共几步 / 标题 / 验收 / 前几步证据）；停止后、换会话后用它接上下文 |
-| POST | `/steps/{n}` | 只接受 `blocked`（写清卡在哪）；`done` 返回 400——完成由框架按检查结论自动标记 |
+| POST | `/steps/{n}` | 只接受 `blocked`（写清卡在哪）；`done` 返回 400——完成由框架按检查结论自动标记；标 `blocked` 等价于 `/blocked`（挂起等用户） |
+| POST | `/blocked` | PM 宣告「卡住、需要用户做什么」：body `{"note":"卡在哪 + 需要用户做什么"}`（必填，上限 2000 字）；任务挂起等用户——框架停止信号/清单/目标三处催办、不写 `last_error`、不判停摆、不结束目标，并发一条 `takeover` 手机通知；有执行清单时同时把当前步标成 `blocked`；PM 下一次派活（`/dev`、`/plan`、`/prototype`、`/test`、`/retest`、`/deliver`、`/adjust`）自动解除；任务正在执行时 409 |
 | POST | `/test` | 直接把测试派给独立测试角色（不经过开发与检查）；要求 `docs/TESTS.md` 存在非空；测完回讨论态并把报告交回 PM 分析，不交付、不打回；测试需发 `done` 信号 |
 | POST | `/retest` | 正式验收测试（检查 PASS 后调用；要求最近一次检查 PASS 且 `TESTS.md` 通过格式校验）；跑完发信号通知 PM 决策，不自动交付/打回 |
 | POST | `/deliver` | PM 主动交付；要求最近检查 PASS、清单无后续未完成步骤、有合规测试用例时最近正式测试 PASS；正式测试 FAIL 须显式带 body `{"accept_test_risk":true}` 确认风险；框架写 `DELIVERY.md`/`CHANGELOG.md` 并让 PM 汇报 |
@@ -111,6 +113,8 @@ npm run dev        # 8788，监听 0.0.0.0，/api 代理到 8787
 - **追问不会无声断掉**：每轮清单追问结束后，PM 既没派活也没推进步骤时框架再催一次
   （最多 2 次，计数在 `state.json.chaseMisses`，真派活 / 标完成一步 / 提交新清单都清零）；
   连催两次还不派活就写 `last_error` 停下、留一条聊天事件并发 `takeover` 手机通知，等用户发话。
+  **当前步已被 PM 标成 `blocked`（或任务级 `blockedNote` 非空）时不再追问**：挂起等用户，
+  PM 再次派活即解除。
   判断「已经有活在跑」按任务句柄而不是台账状态：开发从 `/control/dev` 受理到真正落地要等
   PM 串行门与压缩，这段窗口里状态还是讨论态，再催就会催出一次重复派单（实测把刚压缩好的
   开发会话顶掉）。

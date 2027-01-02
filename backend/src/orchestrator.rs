@@ -94,6 +94,9 @@ fn merge_external_fields_from_disk(mut next: TaskState, disk: &TaskState) -> Tas
     next.dev_signal_consumed = disk.dev_signal_consumed;
     next.test_signal_consumed = disk.test_signal_consumed;
     next.signal_action_chase = disk.signal_action_chase;
+    // 卡住标记只由控制接口（`/control/blocked`、`/control/steps/{n}`）改：
+    // Runner 内存里的旧值不能把它写回，否则「挂起等用户」会被一次收尾悄悄清掉。
+    next.blocked_note = disk.blocked_note.clone();
     next.signal_burst = disk.signal_burst;
     next.last_signal_marker = disk.last_signal_marker.clone();
     next.reject_counted_review = disk.reject_counted_review;

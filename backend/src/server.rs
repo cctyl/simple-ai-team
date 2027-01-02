@@ -742,6 +742,10 @@ struct TaskDto {
     goal: Option<GoalState>,
     /// 执行清单：没提交过为 null；与目标模式相互独立。
     plan: Option<PlanState>,
+    /// PM 宣告「卡住、需要用户做什么」的任务级说明；`None` = 没有挂起。
+    blocked_note: Option<String>,
+    /// true = 任务正挂起等用户（任务级卡点或清单当前步卡住），框架不再催办。
+    waiting_for_user: bool,
     /// 各角色最近一次上下文用量（`sessions/<role>.usage.json`，只有几个数字）。
     ///
     /// 统计量随任务详情常驻下发，三个角色标签开局就有用量；
@@ -999,6 +1003,10 @@ fn task_dto(
         compacting_test: compacting.test,
         goal: state.goal.clone(),
         plan: state.plan.clone(),
+        // PM 宣告「卡住、需要用户做什么」的任务级说明；null = 没有挂起。
+        blocked_note: state.blocked_note.clone(),
+        // true = 任务正挂起等用户（任务级卡点或清单当前步卡住），框架不再催办。
+        waiting_for_user: state.waiting_for_user(),
         role_usage: role_usage_dto(ws),
         role_status: role_status_dto(&state.task_id),
         prompt_count: count_prompt_lines(&ws.logs_dir().join("prompts.jsonl")),
@@ -3294,6 +3302,7 @@ fn spawn_advance_check(app: &Arc<AppState>, id: &str) {
         // 「有人开始干活」以任务句柄为准：等 PM 串行门的开发此刻还没落盘成执行态。
         if (!state.goal_active() && !state.plan_active())
             || state.status.is_busy()
+            || state.waiting_for_user()
             || app_bg.is_executing(&task_id)
         {
             return;
@@ -3427,6 +3436,15 @@ fn after_advance_check(app: &Arc<AppState>, id: &str, before_done: usize) {
         }
         None => {}
     }
+    // PM 在这一轮里宣告了「卡住、需要用户做什么」：这是明确处理过，不再催派活。
+    if open_ws(app, id)
+        .and_then(|ws| load_state(&ws))
+        .ok()
+        .is_some_and(|state| state.waiting_for_user())
+    {
+        reset_plan_chase(app, id);
+        return;
+    }
     // 没有派活：如果刚才标记完成了一步，立刻把下一步提醒送到，用户不用再发消息。
     if plan_active {
         let after_done = state
@@ -3557,6 +3575,10 @@ fn maybe_advance(app: &Arc<AppState>, id: &str) {
         return;
     };
     if !state.goal_active() && !state.plan_active() {
+        return;
+    }
+    // PM 已宣告「卡住、需要用户做什么」：挂起等用户，不催、不追问、不结束目标。
+    if state.waiting_for_user() {
         return;
     }
     // 已经有别的活在跑（换单后的新开发、PM 在写文档）：它的收尾会再进这里一次。
@@ -5242,6 +5264,10 @@ fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::Rendere
             if state.hidden {
                 return;
             }
+            // 已经挂起等用户：不再发通知、也不再催 PM 派活。
+            if state.waiting_for_user() {
+                return;
+            }
             let before = app_bg.action_seq(&task_id);
             let state_path = ws.state_path();
             let task_dir = ws.display_root();
@@ -5288,6 +5314,19 @@ fn spawn_pm_notice_loop(app: &Arc<AppState>, id: &str, initial: prompts::Rendere
             let acted =
                 app_bg.action_seq(&task_id) > before || had_intent || app_bg.is_executing(&task_id);
             if acted {
+                if let Ok(ws) = open_ws(&app_bg, &task_id) {
+                    let _ = TaskState::patch_try(&ws.state_path(), |state| {
+                        state.signal_action_chase = 0;
+                        Ok(())
+                    });
+                }
+                return;
+            }
+            // PM 宣告了「卡住、需要用户做什么」：这是有效处理，停止催办。
+            if after_state
+                .as_ref()
+                .is_some_and(|state| state.waiting_for_user())
+            {
                 if let Ok(ws) = open_ws(&app_bg, &task_id) {
                     let _ = TaskState::patch_try(&ws.state_path(), |state| {
                         state.signal_action_chase = 0;
@@ -5544,6 +5583,8 @@ async fn control_deliver(
             );
         }
     }
+    // PM 真派活了：解除「卡住等用户」。
+    clear_blocked_state(&app, &id);
     app.bump_action(&id);
     if app.chat_running(&id) || app.pending_intent_kind(&id).is_some() {
         ensure_intent_slot(&app, &id, IntentKind::Deliver)?;
@@ -5669,6 +5710,8 @@ async fn control_adjust(
     std::fs::write(&path, body_text)
         .map_err(|err| ApiError::internal(format!("写入调整文件失败：{err:#}")))?;
     let adjust_file = ws.relative_display(&path.display().to_string());
+    // PM 正在直接指挥角色：解除「卡住等用户」，后续信号照常通知。
+    clear_blocked_state(&app, &id);
     app.bump_action(&id);
     append_role_signal_event(
         &app,
@@ -5923,6 +5966,8 @@ fn register_intent(
     ensure_intent_slot(app, id, kind)?;
 
     // 同类型 last-wins：先登记（最新一次覆盖旧意图），dev 再据此立即启动。
+    // PM 真派活了：解除「卡住等用户」。
+    clear_blocked_state(app, id);
     app.set_intent(id, kind, feature, fresh, &goal, &reason, new_session, step);
     app.bump_action(id);
 
@@ -6344,6 +6389,116 @@ async fn control_steps(
     ))
 }
 
+/// PM 宣告「卡住、需要用户做什么」后的统一收尾：留时间线与聊天事件、计入动作、
+/// 发一条手机通知。挂起期间框架不再催办（见 `TaskState::waiting_for_user`）。
+fn announce_blocked(
+    app: &Arc<AppState>,
+    id: &str,
+    ws: &TaskWorkspace,
+    state: &TaskState,
+    text: &str,
+) {
+    if let Ok(reporter) = crate::timeline::Reporter::with_bus(&ws.logs_dir(), id, app.bus.clone()) {
+        reporter.info(text);
+    }
+    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", text));
+    app.bump_action(id);
+    if let Err(err) = crate::notify::emit(
+        &app.cfg().base_dir,
+        id,
+        &state.title,
+        "takeover",
+        text,
+        &state.status.label().to_string(),
+    ) {
+        eprintln!("[通知] 写入失败：{err:#}");
+    }
+    app.publish_sync_event(id);
+}
+
+/// PM 真派活了：解除「卡住等用户」（真正开跑时 `begin_stage` 还会再清一次）。
+fn clear_blocked_state(app: &Arc<AppState>, id: &str) {
+    if let Ok(ws) = open_ws(app, id) {
+        let _ = TaskState::patch_try(&ws.state_path(), |state| {
+            state.clear_blocked();
+            Ok(())
+        });
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockedRequest {
+    #[serde(default)]
+    note: String,
+}
+
+/// `POST /control/blocked`：PM 宣告「卡住、需要用户做什么」，任务挂起等用户。
+///
+/// 与 `/control/steps/{n}` 标 `blocked` 同义，但不依赖执行清单：没有清单的任务
+/// 也能用。挂起期间框架不催办、不判停摆、不结束目标；PM 下一次派活自动解除。
+async fn control_blocked(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<BlockedRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = body
+        .map_err(|_| {
+            ApiError::bad_request("blocked 接口需要 JSON：{\"note\":\"卡在哪、需要用户做什么\"}")
+        })?
+        .0;
+    let ws = open_ws(&app, &id)?;
+    check_control_token(&ws, &headers)?;
+    let note = req.note.trim();
+    if note.is_empty() {
+        return Err(ApiError::bad_request(
+            "note 不能为空：写清卡在哪、需要用户做什么",
+        ));
+    }
+    if note.chars().count() > 2000 {
+        return Err(ApiError::bad_request("note 太长（上限 2000 字）"));
+    }
+    let state = load_state(&ws)?;
+    // 只挡「真有长任务在跑」（开发/测试/PM 长任务）；PM 自己正在聊天或回通知时允许标卡住，
+    // 这正是它一边回复用户一边宣告卡住的场景。
+    let job_running = app
+        .jobs
+        .lock()
+        .map(|jobs| jobs.contains_key(&id))
+        .unwrap_or(false);
+    if state.status.is_busy() || job_running {
+        return Err(ApiError::conflict(
+            "有任务正在执行：等这一轮结束再标卡住，或先用 /control/stop 叫停",
+        ));
+    }
+    let state = TaskState::patch_try(&ws.state_path(), |state| {
+        // 有清单就同时把当前步标成卡住；没有清单（或已走完）只记任务级卡点。
+        let current_step = state
+            .plan
+            .as_ref()
+            .filter(|plan| plan.is_active())
+            .and_then(|plan| plan.current())
+            .map(|step| step.id);
+        if let Some(step_id) = current_step {
+            state.mark_step(step_id, StepStatus::Blocked, Vec::new(), note.to_string())?;
+        }
+        state.set_blocked(note);
+        Ok(())
+    })
+    .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
+    let text = format!(
+        "PM 标记卡住，等你处理：{}",
+        crate::protocol::one_line(note, 60)
+    );
+    announce_blocked(&app, &id, &ws, &state, &text);
+    Ok(Json(json!({
+        "blocked": true,
+        "blockedNote": state.blocked_note,
+        "plan": state.plan,
+    })))
+}
+
 /// `POST /control/steps/{step}`：标记当前步卡住。
 ///
 /// 完成不再由 PM 手工标记：框架按检查结论自动写 `done`，这里只接受 `blocked`
@@ -6371,7 +6526,7 @@ async fn control_step_update(
     };
     let note = req.note.trim().to_string();
     let state = TaskState::patch_try(&ws.state_path(), |state| {
-        state.mark_step(step, status, Vec::new(), note)
+        state.mark_step(step, status, Vec::new(), note.clone())
     })
     .map_err(|err| ApiError::conflict(format!("{err:#}")))?;
     let (done, total) = state
@@ -6380,17 +6535,12 @@ async fn control_step_update(
         .map(|plan| plan.progress())
         .unwrap_or((0, 0));
     let text = format!(
-        "执行清单第 {step} 步卡住：{}",
+        "执行清单第 {step} 步卡住，等你处理：{}",
         crate::protocol::one_line(&req.note, 60)
     );
-    if let Ok(reporter) = crate::timeline::Reporter::with_bus(&ws.logs_dir(), &id, app.bus.clone())
-    {
-        reporter.info(&text);
-    }
-    let _ = chat::append(&ws.chat_path(), &ChatMessage::new("event", &text));
-    app.publish_sync_event(&id);
+    announce_blocked(&app, &id, &ws, &state, &text);
     Ok(Json(
-        json!({ "plan": state.plan, "done": done, "total": total }),
+        json!({ "plan": state.plan, "done": done, "total": total, "waitingForUser": true }),
     ))
 }
 
@@ -6477,6 +6627,8 @@ async fn control_retest(
     }
     // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
     // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
+    // PM 真派活了：解除「卡住等用户」。
+    clear_blocked_state(&app, &id);
     if app.chat_running(&id) {
         ensure_intent_slot(&app, &id, IntentKind::Test)?;
         app.set_intent(&id, IntentKind::Test, "", false, "", "", false, None);
@@ -6530,6 +6682,8 @@ async fn control_test(
     }
     // PM 在回复用户的那一轮里调用时不能立刻开跑（本轮还没结束），
     // 登记成意图由 send_chat 在 PM 说完后接管；202 只代表已受理。
+    // PM 真派活了：解除「卡住等用户」。
+    clear_blocked_state(&app, &id);
     if app.chat_running(&id) {
         ensure_intent_slot(&app, &id, IntentKind::TestDirect)?;
         app.set_intent(&id, IntentKind::TestDirect, "", false, "", "", false, None);
@@ -7571,6 +7725,7 @@ pub async fn serve(
         .route("/tasks/{id}/control/plan", post(control_plan))
         .route("/tasks/{id}/control/prototype", post(control_prototype))
         .route("/tasks/{id}/control/steps", post(control_steps))
+        .route("/tasks/{id}/control/blocked", post(control_blocked))
         .route(
             "/tasks/{id}/control/steps/current",
             get(control_steps_current),

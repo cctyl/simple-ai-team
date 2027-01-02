@@ -478,6 +478,11 @@ pub struct TaskState {
     /// 旧 state.json 没有这个字段，默认 0。
     #[serde(default)]
     pub chase_misses: u32,
+    /// PM 宣告「卡住、需要用户做什么」的任务级说明（`/control/blocked`）。
+    /// 有执行清单时当前步同时被标成 `Blocked`；两者任一存在都算「在等用户」，
+    /// 框架不再催办。旧 state.json 没有这个字段，默认 `None`。
+    #[serde(default)]
+    pub blocked_note: Option<String>,
     #[serde(default)]
     pub artifacts: Artifacts,
     #[serde(default)]
@@ -567,6 +572,7 @@ impl TaskState {
             dev_expected_report: None,
             test_expected_report: None,
             chase_misses: 0,
+            blocked_note: None,
             artifacts: Artifacts::default(),
             history: Vec::new(),
             last_error: None,
@@ -664,6 +670,8 @@ impl TaskState {
         self.transition_inner(to, reason, true);
         // 真有活开跑了，上一轮的「叫了没派活」不算数了。
         self.chase_misses = 0;
+        // 派活即解除「卡住等用户」：PM 已经接着往下做了。
+        self.clear_blocked();
     }
 
     /// 停止当前长任务并回到讨论态（新语义：没有暂停档，停止即回空闲）。
@@ -750,6 +758,8 @@ impl TaskState {
         }
         self.dev_step = None;
         self.chase_misses = 0;
+        // 换了一套新安排：之前的「卡住等用户」不再成立。
+        self.clear_blocked();
         self.plan = Some(PlanState {
             status: PlanStatus::Active,
             steps,
@@ -797,6 +807,7 @@ impl TaskState {
         self.chase_misses = 0;
         // 重排后换的是新方案，旧方案累计的打回次数不能压到新步骤头上。
         self.reject_count = 0;
+        self.clear_blocked();
         Ok(())
     }
 
@@ -855,8 +866,50 @@ impl TaskState {
             }
             plan.updated_at = now.clone();
         }
+        if status == StepStatus::Blocked {
+            // 任务级也记一份：清单步与无清单任务共用「在等用户」这一个判断。
+            self.blocked_note = Some(note.trim().to_string());
+            // 卡住是 PM 明确处理过，不是「叫了没派活」：两套催办计数一并清零。
+            self.signal_action_chase = 0;
+            self.chase_misses = 0;
+        }
         self.updated_at = now;
         Ok(())
+    }
+
+    /// PM 是否已宣告「卡住、需要用户做什么」。
+    ///
+    /// 任务级标记与清单当前步的 `Blocked` 任一成立即为真：框架据此停止一切催办
+    /// （信号通知轮、清单追问、目标追问），停在等用户，直到 PM 再次派活。
+    pub fn waiting_for_user(&self) -> bool {
+        if self
+            .blocked_note
+            .as_deref()
+            .is_some_and(|note| !note.trim().is_empty())
+        {
+            return true;
+        }
+        self.plan
+            .as_ref()
+            .filter(|plan| plan.is_active())
+            .and_then(|plan| plan.current())
+            .is_some_and(|step| step.status == StepStatus::Blocked)
+    }
+
+    /// 记下任务级卡点（`/control/blocked`；有清单时调用方同时标当前步）。
+    pub fn set_blocked(&mut self, note: impl Into<String>) {
+        let note = note.into();
+        self.blocked_note = Some(note.trim().to_string());
+        self.signal_action_chase = 0;
+        self.chase_misses = 0;
+        self.updated_at = timestamp();
+    }
+
+    /// 解除卡住：PM 真派活（或重排清单）时调用。
+    pub fn clear_blocked(&mut self) {
+        if self.blocked_note.take().is_some() {
+            self.updated_at = timestamp();
+        }
     }
 
     /// 用户手动结束清单：清单作废，不再推进（步骤记录保留在台账里）。
@@ -895,6 +948,8 @@ impl TaskState {
         item.dev_round = Some(dev_round);
         plan.updated_at = now.clone();
         self.dev_step = Some(step);
+        // 重新派这一歩：卡住标记随派单解除。
+        self.clear_blocked();
         self.updated_at = now;
         Ok(())
     }
@@ -940,6 +995,8 @@ impl TaskState {
         }
         self.dev_step = None;
         self.reject_count = 0;
+        // 这一步真做完了：之前的卡点不再成立。
+        self.clear_blocked();
         self.updated_at = now;
         Ok(completed)
     }
@@ -1842,5 +1899,58 @@ mod tests {
             state.plan.as_ref().unwrap().steps[0].status,
             StepStatus::Pending
         );
+    }
+
+    /// PM 宣告「卡住、需要用户做什么」后任务挂起等用户：两套催办计数清零，
+    /// 真派活（或重排清单、做完一步）后自动解除。
+    #[test]
+    fn blocked_marks_waiting_for_user_until_dispatch() {
+        // 无清单：只有任务级标记。
+        let mut state = TaskState::new("task-blocked", "卡住", 3);
+        assert!(!state.waiting_for_user());
+        state.signal_action_chase = 2;
+        state.chase_misses = 2;
+        state.set_blocked("没有安卓设备，需要用户接真机或授权装模拟器");
+        assert!(state.waiting_for_user());
+        assert_eq!(state.signal_action_chase, 0);
+        assert_eq!(state.chase_misses, 0);
+        // 真有活开跑：挂起解除。
+        state.begin_stage(StageStatus::DevRunning, "开发开始实现");
+        assert!(!state.waiting_for_user());
+
+        // 有清单：标当前步卡住同样算等用户；重新派这一歩即解除。
+        let mut planned = TaskState::new("task-blocked-plan", "卡住", 3);
+        planned.start_plan(vec![step("一"), step("二")]);
+        planned
+            .mark_step(1, StepStatus::Blocked, Vec::new(), "缺设备".to_string())
+            .unwrap();
+        assert!(planned.waiting_for_user());
+        planned.begin_step(1, 1).unwrap();
+        assert!(!planned.waiting_for_user());
+        assert_eq!(
+            planned.plan.as_ref().unwrap().steps[0].status,
+            StepStatus::Doing
+        );
+
+        // 空白说明不算卡住：note 必填由 mark_step 校验，这里再兜一层。
+        let mut blank = TaskState::new("task-blocked-blank", "卡住", 3);
+        blank.set_blocked("   ");
+        assert!(!blank.waiting_for_user());
+    }
+
+    /// 清单重排或当前步做完，也算「条件变了」：卡住标记随之解除。
+    #[test]
+    fn replan_and_step_completion_clear_blocked() {
+        let mut state = TaskState::new("task-blocked-replan", "卡住", 3);
+        state.start_plan(vec![step("一"), step("二")]);
+        state.set_blocked("等用户给账号");
+        state.replace_plan_tail(vec![step("重排后的第一步")]).unwrap();
+        assert!(!state.waiting_for_user());
+
+        state.set_blocked("等用户给账号");
+        state
+            .complete_current_step(vec!["report/REVIEW-1.md".to_string()], "检查通过", 1)
+            .unwrap();
+        assert!(!state.waiting_for_user());
     }
 }

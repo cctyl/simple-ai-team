@@ -16,6 +16,8 @@
 curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/steps/{{STEP_ID}} -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"status":"blocked","note":"缺少真机安装包，需要用户提供"}'
 ```
 
+标完任务挂起等用户：框架会通知用户、不再催你派活，也不会判停滞；用户给出条件后照常派活即自动解除。（没有执行清单的任务用 `POST {{BASE}}/blocked`，body 同为 `{"note":"..."}`。）
+
 ## 清单要改
 
 重新提交**未完成的部分**（已完成的步骤由框架自动保留，编号接着往后排）：

@@ -720,4 +720,26 @@ mod tests {
         assert!(!remind.contains("REVIEW"));
         assert!(!remind.contains("REPORT"));
     }
+
+    /// 「卡住就标 blocked 停下等用户」必须出现在每一条会催 PM 调接口的通知里。
+    ///
+    /// 之前只有清单追问模板提到 blocked，检查 FAIL / 信号通知没给这个出口，
+    /// PM 只能按提示词「做不下去就在聊天里说明」回文字，被框架当成停摆。
+    #[test]
+    fn notice_templates_offer_blocked_exit() {
+        for (name, template) in [
+            ("pm_review_fail", PM_REVIEW_FAIL),
+            ("pm_signal_action_remind", PM_SIGNAL_ACTION_REMIND),
+            ("pm_signal_blocked", PM_SIGNAL_BLOCKED),
+            ("pm_test_fail", PM_TEST_FAIL),
+            ("pm_goal_check", PM_GOAL_CHECK),
+            ("pm_plan_check", PM_PLAN_CHECK),
+            ("control_rule", CONTROL_RULE),
+        ] {
+            assert!(
+                template.contains("/blocked"),
+                "{name} 没给「卡住就标 blocked 停下等用户」的出口"
+            );
+        }
+    }
 }

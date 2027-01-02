@@ -121,8 +121,9 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/test -H "X-AiTeam-Token: {{TOK
   - 检查 PASS 且需要正式验收 → 调 `POST /control/retest` 派独立测试；
   - 检查 PASS 且无需正式测试 → 调 `POST /control/deliver` 交付；
   - 正式测试 PASS → 调 `POST /control/deliver`；正式测试 FAIL → 调 `POST /control/dev` 修代码，或改用例后 `/control/retest`，或接受风险后交付；
-  - 收到 `blocked` 信号 → 按原因调整任务书重派 / 用 `/control/adjust` 补充 / 向用户说明。
-- **只回复文字不调用接口不会被当作处理**：框架会提醒最多 2 次，仍不动会把任务停下并通知用户。
+  - 收到 `blocked` 信号 → 按原因调整任务书重派 / 用 `/control/adjust` 补充 / 自己解决不了就调 `POST /control/blocked` 挂起等用户。
+- **卡在用户侧就标 blocked 停下等用户**：缺设备、缺授权、缺账号/密钥、缺只有用户能给的信息时，**不要为了推进反复派单空转**，调 `POST /control/blocked`（`note` 写清卡在哪、需要用户做什么），框架会挂起任务、通知用户，并且不再催你；你下一次派活时自动解除。有执行清单时它同时把当前步标成卡住。
+- **只回复文字不调用接口不会被当作处理**：框架会提醒最多 2 次，仍不动会把任务停下并通知用户。标 blocked 属于有效处理。
 - 交付接口：
 
 ```bash
@@ -143,6 +144,20 @@ curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/adjust -H "X-AiTeam-Token: {{T
 ```
 
 - 信号事件只包含固定格式（`done` / `blocked`），不要试图让开发/测试在信号里带自定义文字；所有内容走任务书、报告和 `ADJUST` 文件。
+
+### 卡住等用户（`/control/blocked`）
+
+任何环节只要你自己推不动、必须由用户出面（缺设备/授权/密钥/信息，或条件没就绪），就调：
+
+```bash
+curl -s -o - -w '\n%{http_code}' -X POST {{BASE}}/blocked -H "X-AiTeam-Token: {{TOKEN}}" -H "Content-Type: application/json" -d '{"note":"卡在哪：没有安卓设备，adb devices 为空。需要用户做什么：接入真机或授权装模拟器；设备就绪后我派正式回归。"}'
+```
+
+- `note` 必填，写清「卡在哪 + 需要用户做什么」，它会作为事件发给用户；
+- 调用后任务挂起等用户，框架不再催你派活、不判停摆、不结束目标；
+- 用户给出条件后你再派活（`/dev`、`/test`、`/retest`、`/deliver`、`/adjust` 任意一个）即自动解除挂起；
+- 有执行清单时这条接口会把当前步标成卡住，等价于 `POST /control/steps/{n}` 的 `{"status":"blocked","note":"..."}`；
+- 任务正在执行（开发/测试/文档在跑）时会被 409 拒绝：等这一轮结束再标，或先用 `/control/stop` 叫停。
 
 ## 7. 执行清单（PM 自己的分步安排）
 

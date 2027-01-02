@@ -75,6 +75,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 - **完成宣告**：开发/测试每轮结束前必须发信号（规则在 `brief_dev.md` / `brief_test.md` 的「信号接口」一节）。`done` 到达先写聊天事件并暂存 `state.json` 的 `devSignal`/`testSignal`，等该角色 turn 真正结束后由 `role_turn_finished` 统一处理：校验本轮报告文件（开发 `report/REPORT-<n>.md` ≥50 字节；测试报告存在且有 `CHECK`）→ 通过则通知 PM（开发触发 `review_only` 单轮检查；测试通知 PM 决策），不通过则回角色提醒补报告；`blocked` 通知 PM 并自动附该角色会话记录最后 20 条动作摘要。
 - **框架只做校验与通知，不代劳推进**：检查由 `pm_review.md` 出 `REVIEW-<n>.md` 与 `CHECK`；检查完成后框架给 PM 发固定通知（`pm_review_fail.md` / `pm_review_pass_next_step.md` / `pm_review_pass_test.md` / `pm_review_pass_deliver.md`），PM 必须自己调接口：FAIL 调 `/control/dev` 打回（goal 写修复任务书）、PASS 有清单下一步调 `/control/dev`、需正式验收调 `/control/retest`、否则调 `/control/deliver`。正式测试完成由信号通知 PM（`pm_test_pass.md` / `pm_test_fail.md`），PASS 调 `/control/deliver`，FAIL 由 PM 决定修代码/改用例/接受风险。**只有信号会驱动下一步；框架不会因为文件齐了自动推进**。
 - **PM 停摆兜底**：PM 收到信号/检查/测试通知后整轮没调用任何控制接口时，框架再提醒最多 2 次（`pm_signal_action_remind.md`，计数 `signalActionChase`），仍无动作就写 `last_error` 停下并发 `takeover` 通知。
+- **卡住挂起（PM 标 blocked 即停下等用户）**：任何环节 PM 判断卡在用户侧（缺设备/授权/密钥/信息）时调 `POST /control/blocked`，body `{"note":"卡在哪 + 需要用户做什么"}`（必填，≤2000 字；任务执行中 409）；有执行清单时同时把当前步标成 `blocked`，等价于 `POST /control/steps/{n}` 的 `{"status":"blocked"}`。落 `state.json.blockedNote` + 聊天事件 + 时间线 + 一条 `takeover` 手机通知，并清零 `signalActionChase` / `chaseMisses`；**挂起期间框架不再催办**（信号通知轮不再发通知与 `pm_signal_action_remind`、`maybe_advance` / `spawn_advance_check` / `after_advance_check` 全部跳过），不写 `last_error`、不判停摆、不结束目标。PM 下一次派活（`/dev`、`/plan`、`/prototype`、`/test`、`/retest`、`/deliver`、`/adjust`）或重排清单、做完一步即自动解除（`begin_stage` / `begin_step` / `replace_plan_tail` / `complete_current_step` 清 `blockedNote`；`merge_external_fields_from_disk` 以磁盘为准，不让 Runner 收尾把标记写回）。`GET /api/tasks/{id}` 下发 `blockedNote` / `waitingForUser`。
 - **防遗忘检查（只催不代劳）**：开发/测试轮次**正常结束**（`end_turn`；手动停止/取消或出错不触发）时若本轮没有信号：L1 直接给该角色发 `round_end_remind.md` 催补信号；下一轮仍无信号则 L2 通知 PM（`pm_signal_level2.md` + 动作摘要）；再不行 L3 停下并发 `takeover` 通知。`state.json` 记 `devWatchdogLevel` / `testWatchdogLevel` 与 `devSignalConsumed` / `testSignalConsumed`（防止信号接口与轮次收尾并发重复处理）。直接角色窗口的手动轮同样检查（`task-27-20261225-124539` 的手动轮断链由此闭环）。
 - **交付接口** `POST /control/deliver`：PM 主动交付；前置 = 最近检查 PASS、清单没有后续未完成步骤、有合规 `TESTS.md` 时最近一次正式测试 PASS；正式测试 FAIL 时须在请求体显式带 `{"accept_test_risk":true}` 由 PM 确认接受风险才能交付，并留事件；由 `deliver_approved()` 标完成最后一步、写 `DELIVERY.md` / `docs/CHANGELOG.md` 并让 PM 汇报，然后走目标追问（若开启目标）。
 - **中途调整** `POST /control/adjust`：body `{"target":"dev"|"test","content":"..."}`；内容先落盘 `assign/ADJUST-<n>.md`，再排队注入角色会话（`role_adjust.md`，不打断当前 turn；一直等当前轮次释放任务锁，不再 30 秒超时丢弃）。
@@ -90,7 +91,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 
 **一步 = 一次能独立验收的派单。** PM 派单时带 `step`（省略则框架自动绑当前步），`/control/dev` 校验编号必须等于当前步（对不上 409，没有清单却带 step 400）；任务书头部由框架写入「第 n 步 / 共 m 步 + 验收」，**开发只拿到这一步**——不给需求文档路径、不给后续步骤，需要背景由 PM 重述。所以 `dev_implement.md` / `dev_fix.md` 里不出现 `REQUIREMENT` / `ACCEPTANCE` / `HANDOFF`（回归测试 `dev_prompts_do_not_reference_requirement_docs`）。
 
-完成由框架标记：`review_only` 在检查 PASS 时调 `finish_current_step()` 把当前步标 `done`（无测试要求或不是最后一步；最后一步有测试时等正式测试 PASS 后由 `/control/deliver` 的 `deliver_approved()` 标完成），证据是 `REVIEW-n.md`（有测试再加 `TEST-n.md`），**PM 不再手工打勾**（`/control/steps/{n}` 只接受 `blocked`）。清单还有下一步时框架发 `pm_review_pass_next_step.md` 通知 PM 自己调 `/control/dev` 派下一步；**清单没走完不交付**，最后一步完成且 PM 调 `/control/deliver` 才写 `DELIVERY.md`。用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。追问链有人看着：追问回合结束后 PM **既没派活也没推进步骤**时，框架再催一次（最多 2 次，计数在 `state.json` 的 `chaseMisses`，成功派活/标完成/提交新清单都会清零）；还催不动就写 `last_error` 停下、留一条事件并发 `takeover` 通知，绝不让链条像什么都没发生一样断掉（实测断掉后任务静默 40 分钟）。判断「有人在跑」按任务句柄（`is_executing`）而不是只看台账状态：开发从「已受理」到真正落地要等 PM 串行门与压缩，这段窗口里不能再催出一次重复派单。
+完成由框架标记：`review_only` 在检查 PASS 时调 `finish_current_step()` 把当前步标 `done`（无测试要求或不是最后一步；最后一步有测试时等正式测试 PASS 后由 `/control/deliver` 的 `deliver_approved()` 标完成），证据是 `REVIEW-n.md`（有测试再加 `TEST-n.md`），**PM 不再手工打勾**（`/control/steps/{n}` 只接受 `blocked`）。清单还有下一步时框架发 `pm_review_pass_next_step.md` 通知 PM 自己调 `/control/dev` 派下一步；**清单没走完不交付**，最后一步完成且 PM 调 `/control/deliver` 才写 `DELIVERY.md`。用户可调 `POST /api/tasks/{id}/plan/stop` 手动结束，交付摘要注明剩余步数。追问链有人看着：追问回合结束后 PM **既没派活也没推进步骤**时，框架再催一次（最多 2 次，计数在 `state.json` 的 `chaseMisses`，成功派活/标完成/提交新清单都会清零）；还催不动就写 `last_error` 停下、留一条事件并发 `takeover` 通知，绝不让链条像什么都没发生一样断掉（实测断掉后任务静默 40 分钟）。判断「有人在跑」按任务句柄（`is_executing`）而不是只看台账状态：开发从「已受理」到真正落地要等 PM 串行门与压缩，这段窗口里不能再催出一次重复派单。当前步被 PM 标成 `blocked`（或任务级 `blockedNote` 非空）时清单追问整体跳过，任务挂起等用户（见「角色信号与 PM 决策」里的「卡住挂起」）。
 
 停止开发只暂停清单：`pause_step()` 把「进行中」的那一步退回「待做」，清单不结束；PM 的聊天提示词里带当前步、验收与上一步证据，也能调 `GET /control/steps/current` 重新接上（换了 PM 会话或模型同样有效）。
 
@@ -130,7 +131,7 @@ Rust 1.85+（edition 2024）、Node.js 18.20+；`pi` 与 `codebuddy` 两个 CLI 
 ### 任务通知（手机端）
 
 进入终态或触发打回反思时往 `<配置目录>/data/notifications.jsonl` 追加一条通知（`notify.rs`）：
-交付 `done`、被停止 `stopped`、出错 `error`、打回上限触发反思 `reflection`、追问链断裂需要接管 `takeover`。手机端
+交付 `done`、被停止 `stopped`、出错 `error`、打回上限触发反思 `reflection`、追问链断裂需要接管 `takeover`、PM 标卡住挂起等用户 `takeover`。手机端
 `GET /api/notifications?since=<seq>` 增量拉取；文件只保留最近 500 条，够「离线期间
 错过的事件下次上线一次补发」用——手机 App 不在后台常驻，不做实时推送。不带 `since`
 只返回当前最大序号，客户端首次用它初始化水位，避免补弹历史。
