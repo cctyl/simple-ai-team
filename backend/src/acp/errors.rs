@@ -3,43 +3,14 @@
 //! ACP 只统一了 JSON-RPC 错误信封（`code` / `message` / `data`）与少量协议级错误码
 //! （`-32000` 认证、`-32002` 资源不存在、`-32800` 已取消），额度、限流、余额这类
 //! 模型/服务商错误没有标准码，只能按各 Agent 自己返回的结构与文案识别。
-//! 这里把「协议码」与「各 Agent 适配规则」分层：接入新 Agent / 新模型时只补规则表。
+//! 这里把「协议码」与「各 Agent 适配规则」分层：Agent 自己的规则登记在
+//! `acp/dialect.rs` 的方言里（`AcpDialect::error_rules`），通用规则在这里统一兜底。
 
 use crate::acp::client::RpcError;
+use crate::acp::dialect::{self, FieldRule};
 use crate::agent::AgentErrorKind;
 use crate::config::CliKind;
 use serde_json::Value;
-
-/// `error.data` 的结构化字段规则：字段路径 + 候选取值（忽略大小写，数字按十进制字符串比较）。
-type FieldRule = (&'static [&'static str], &'static [&'static str]);
-
-/// 单个 Agent（CLI）的错误适配规则：新增 Agent 时在这里登记它自己的错误特征。
-pub struct ErrorAdapter {
-    pub cli: CliKind,
-    /// 该 Agent 特有的额度/配额耗尽结构化字段。
-    pub quota_fields: &'static [FieldRule],
-    /// 该 Agent 特有的额度/配额耗尽消息关键词（忽略大小写）。
-    pub quota_keywords: &'static [&'static str],
-}
-
-const ADAPTERS: &[ErrorAdapter] = &[
-    ErrorAdapter {
-        cli: CliKind::Codebuddy,
-        // codebuddy 的额度耗尽：data.category = "quota"，data.code = 6004。
-        quota_fields: &[(&["category"], &["quota"]), (&["code"], &["6004"])],
-        quota_keywords: &[],
-    },
-    ErrorAdapter {
-        cli: CliKind::Pi,
-        quota_fields: &[],
-        quota_keywords: &[],
-    },
-    ErrorAdapter {
-        cli: CliKind::Opencode,
-        quota_fields: &[],
-        quota_keywords: &[],
-    },
-];
 
 /// 各家模型/服务商最常见的额度耗尽字段（OpenAI 风格 `error.type` / `error.code` 等），所有 CLI 共用。
 const COMMON_QUOTA_FIELDS: &[FieldRule] = &[
@@ -120,12 +91,11 @@ pub fn classify(cli: CliKind, err: &RpcError) -> Option<AgentErrorKind> {
 }
 
 fn is_quota_exhausted(cli: CliKind, err: &RpcError) -> bool {
-    if let Some(adapter) = ADAPTERS.iter().find(|adapter| adapter.cli == cli) {
-        if matches_field_rules(err.data.as_ref(), adapter.quota_fields)
-            || message_contains(&err.message, adapter.quota_keywords)
-        {
-            return true;
-        }
+    let rules = dialect::for_cli(cli).error_rules();
+    if matches_field_rules(err.data.as_ref(), rules.quota_fields)
+        || message_contains(&err.message, rules.quota_keywords)
+    {
+        return true;
     }
     if matches_field_rules(err.data.as_ref(), COMMON_QUOTA_FIELDS) {
         return true;
@@ -269,17 +239,6 @@ mod tests {
             classify(CliKind::Pi, &err),
             Some(AgentErrorKind::AuthRequired)
         );
-    }
-
-    #[test]
-    fn every_cli_has_an_adapter_entry() {
-        for cli in [CliKind::Pi, CliKind::Codebuddy, CliKind::Opencode] {
-            assert!(
-                ADAPTERS.iter().any(|adapter| adapter.cli == cli),
-                "{} 缺少错误适配规则，新增 CLI 时请补进 ADAPTERS",
-                cli.as_str()
-            );
-        }
     }
 
     #[test]

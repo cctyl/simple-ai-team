@@ -1760,9 +1760,13 @@ const slashOpen = computed(() => {
 })
 const slashMatches = computed(() => {
   const query = draft.value.slice(1).toLowerCase()
-  return slashCommands.value
-    .filter((cmd) => cmd.name.toLowerCase().includes(query))
-    .slice(0, 8)
+  const matches = slashCommands.value.filter((cmd) =>
+    cmd.name.toLowerCase().includes(query),
+  )
+  // 前缀命中排在仅包含子串的命令前面（输入 /compact 时不被 /autocompact 压住）。
+  const prefix = matches.filter((cmd) => cmd.name.toLowerCase().startsWith(query))
+  const rest = matches.filter((cmd) => !cmd.name.toLowerCase().startsWith(query))
+  return [...prefix, ...rest].slice(0, 8)
 })
 
 /* ---------- 角色会话级配置 / 模式 ---------- */
@@ -1803,7 +1807,11 @@ function onKeydown(event: KeyboardEvent) {
     }
     if (event.key === 'Tab' || (event.key === 'Enter' && draft.value.length > 1)) {
       event.preventDefault()
-      const picked = slashMatches.value[slashIndex.value] ?? slashMatches.value[0]
+      // 输入已完整命中某条命令（如 /compact）时直接选它，不能被前面包含同样子串的
+      // 其它命令（如 /autocompact）截胡。
+      const typed = draft.value.trim().slice(1).toLowerCase()
+      const exact = slashMatches.value.find((cmd) => cmd.name.toLowerCase() === typed)
+      const picked = exact ?? slashMatches.value[slashIndex.value] ?? slashMatches.value[0]
       if (picked) pickSlashCommand(picked)
       return
     }
@@ -2469,6 +2477,7 @@ function onKeydown(event: KeyboardEvent) {
           @mousedown.prevent="pickSlashCommand(cmd)"
         >
           <span class="slash-name">/{{ cmd.name }}</span>
+          <em v-if="cmd.kind === 'skill'" class="slash-kind">技能</em>
           <span class="slash-desc">{{ cmd.description }}</span>
           <em v-if="cmd.input?.hint">{{ cmd.input.hint }}</em>
         </button>

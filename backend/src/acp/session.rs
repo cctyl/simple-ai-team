@@ -10,6 +10,7 @@
 use super::client::{
     Connection, ConnectionHandle, INTERNAL_CLOSED, INTERNAL_TIMEOUT, Incoming, RpcError,
 };
+use super::dialect::{self, DialectConfigMemory};
 use super::errors;
 use crate::agent::command::{self, ResolvedCommand};
 use crate::agent::{AgentErrorKind, AgentKind, AgentRunResult, ContextUsage};
@@ -161,6 +162,8 @@ struct Live {
     /// 是否已经收到过 available_commands_update（或等价响应）：区分「agent 没宣告命令」与「还没探测过」。
     commands_known: bool,
     config_options: Vec<Value>,
+    /// 方言跨调用保留的配置记忆（如收窄前的思考等级原始选项），不写进 configOptions。
+    dialect_memory: DialectConfigMemory,
     modes: Vec<Value>,
     current_mode: Option<String>,
     usage: Option<Value>,
@@ -430,19 +433,34 @@ impl SessionManager {
         state: &TaskState,
         kind: AgentKind,
     ) -> Option<PersistedSessionMeta> {
-        if let Some(meta) = read_session_meta(&ws.root, kind) {
+        let cli = resolved_role_cli(loaded, state, kind);
+        if let Some(mut meta) = read_session_meta(&ws.root, kind) {
+            // 旧 meta 没有记录所属 CLI：按当前绑定归一化并回写（命令过滤、思考等级收窄）；
+            // 已记录的是另一个 CLI：旧能力全部失效，清空后按新 CLI 重新探测。
+            let cli_switched = meta.cli.is_some_and(|old| old != cli);
+            if meta.cli != Some(cli) {
+                if cli_switched {
+                    reset_meta_for_cli_switch(&mut meta, cli);
+                } else {
+                    normalize_meta_for_cli(cli, &mut meta);
+                }
+                meta.updated_at = timestamp();
+                write_session_meta(&ws.root, kind, &meta);
+            }
             if meta.commands_known || !meta.commands.is_empty() {
                 return Some(meta);
             }
             // 旧任务或旧版探测可能只落了 configOptions/modes 而没有落原生命令
             // （meta 里的 commands 为空且未标记 known）。先看当前 live 会话是否已经收到，
             // 没有就补一次能力探测，避免后端重启后斜杠命令面板一直为空。
-            if let Some(snapshot) = self.snapshot(&ws.task_id, kind)
+            if !cli_switched
+                && let Some(snapshot) = self.snapshot(&ws.task_id, kind)
                 && !snapshot.commands.is_empty()
             {
                 let mut upgraded = meta;
                 upgraded.commands = snapshot.commands;
                 upgraded.commands_known = true;
+                normalize_meta_for_cli(cli, &mut upgraded);
                 upgraded.updated_at = timestamp();
                 write_session_meta(&ws.root, kind, &upgraded);
                 return Some(upgraded);
@@ -459,9 +477,18 @@ impl SessionManager {
                     .clone()
             };
             let _guard = lock.lock().await;
-            if let Some(latest) = read_session_meta(&ws.root, kind)
+            if let Some(mut latest) = read_session_meta(&ws.root, kind)
                 && (latest.commands_known || !latest.commands.is_empty())
             {
+                if latest.cli != Some(cli) {
+                    if latest.cli.is_some() {
+                        reset_meta_for_cli_switch(&mut latest, cli);
+                    } else {
+                        normalize_meta_for_cli(cli, &mut latest);
+                    }
+                    latest.updated_at = timestamp();
+                    write_session_meta(&ws.root, kind, &latest);
+                }
                 return Some(latest);
             }
             let mut upgraded = read_session_meta(&ws.root, kind).unwrap_or(meta);
@@ -487,6 +514,7 @@ impl SessionManager {
                     if upgraded.thinking_level.is_none() {
                         upgraded.thinking_level = fresh.thinking_level;
                     }
+                    normalize_meta_for_cli(cli, &mut upgraded);
                     upgraded.updated_at = timestamp();
                     write_session_meta(&ws.root, kind, &upgraded);
                     Some(upgraded)
@@ -510,6 +538,7 @@ impl SessionManager {
         state: &TaskState,
         kind: AgentKind,
     ) -> Option<PersistedSessionMeta> {
+        let cli = resolved_role_cli(loaded, state, kind);
         if let Some(snapshot) = self.snapshot(&ws.task_id, kind)
             && (!snapshot.config_options.is_empty() || !snapshot.modes.is_empty())
         {
@@ -524,6 +553,7 @@ impl SessionManager {
                 capabilities: snapshot.capabilities,
                 ..Default::default()
             };
+            normalize_meta_for_cli(cli, &mut meta);
             meta.thinking_level = extract_thinking_level(
                 &meta.config_options,
                 &meta.modes,
@@ -545,7 +575,16 @@ impl SessionManager {
                 .clone()
         };
         let _guard = lock.lock().await;
-        if let Some(meta) = read_session_meta(&ws.root, kind) {
+        if let Some(mut meta) = read_session_meta(&ws.root, kind) {
+            if meta.cli != Some(cli) {
+                if meta.cli.is_some() {
+                    reset_meta_for_cli_switch(&mut meta, cli);
+                } else {
+                    normalize_meta_for_cli(cli, &mut meta);
+                }
+                meta.updated_at = timestamp();
+                write_session_meta(&ws.root, kind, &meta);
+            }
             return Some(meta);
         }
         match probe_session_capabilities(loaded, ws, state, kind).await {
@@ -972,6 +1011,17 @@ fn state_model(state: &TaskState, kind: AgentKind) -> Option<String> {
     }
 }
 
+/// 按当前绑定（任务状态里的会话级覆盖 + 设置库）解析某角色实际使用的 CLI。
+fn resolved_role_cli(loaded: &LoadedConfig, state: &TaskState, kind: AgentKind) -> CliKind {
+    session_agent_cfg(
+        loaded,
+        state_cli(state, kind),
+        state_model(state, kind).as_ref(),
+        role_for(kind),
+    )
+    .cli_kind(default_cli(kind))
+}
+
 fn state_session(state: &TaskState, kind: AgentKind) -> Option<String> {
     match kind {
         AgentKind::Pm => Some(state.pm_session_id.clone()),
@@ -1012,6 +1062,13 @@ pub fn read_usage(task_dir: &Path, kind: AgentKind) -> Option<Value> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedSessionMeta {
+    /// 这份 meta 所属的 CLI：读取时按方言归一化命令与配置项；旧 meta 没有该字段时为 None，
+    /// 由知道 CLI 的入口（能力探测 / live 落盘）补上并重写。
+    #[serde(default)]
+    pub cli: Option<CliKind>,
+    /// 方言跨调用保留的配置记忆（如收窄前的思考等级原始选项）；不写进 configOptions。
+    #[serde(default, skip_serializing_if = "DialectConfigMemory::is_empty")]
+    pub dialect_memory: DialectConfigMemory,
     #[serde(default)]
     pub config_options: Vec<Value>,
     #[serde(default)]
@@ -1164,10 +1221,45 @@ fn recover_meta_from_logs(task_dir: &Path, kind: AgentKind) -> Option<PersistedS
     Some(meta)
 }
 
+/// 用方言归一化落盘 meta（命令过滤/技能标记、configOptions 收窄），并记录所属 CLI。
+fn normalize_meta_for_cli(cli: CliKind, meta: &mut PersistedSessionMeta) {
+    meta.commands = dialect::normalize_commands(cli, std::mem::take(&mut meta.commands));
+    dialect::adjust_config_options(cli, &mut meta.config_options, &mut meta.dialect_memory);
+    meta.cli = Some(cli);
+}
+
+/// 切换 CLI 后旧 CLI 的会话能力（命令、配置项、模式、思考等级）全部失效：
+/// 清空后由下一次能力探测按新 CLI 重新填充，避免旧方言字段残留。
+fn reset_meta_for_cli_switch(meta: &mut PersistedSessionMeta, cli: CliKind) {
+    meta.cli = Some(cli);
+    meta.config_options.clear();
+    meta.modes.clear();
+    meta.current_mode = None;
+    meta.commands.clear();
+    meta.commands_known = false;
+    meta.agent_info = None;
+    meta.capabilities = None;
+    meta.thinking_level = None;
+    meta.dialect_memory = DialectConfigMemory::default();
+    meta.pending = None;
+}
+
+/// 按方言处理 live 会话的 configOptions；`fresh` 表示选项来自 Agent 的完整下发，
+/// 先清空配置记忆，让方言按新选项重新记录原始集合（如收窄前的思考等级选项）。
+fn adjust_live_config_options(live: &mut Live, fresh: bool) {
+    if fresh {
+        dialect::reset_config_memory(&mut live.dialect_memory);
+    }
+    dialect::adjust_config_options(live.cli, &mut live.config_options, &mut live.dialect_memory);
+}
+
 pub fn read_session_meta(task_dir: &Path, kind: AgentKind) -> Option<PersistedSessionMeta> {
     let path = meta_path(task_dir, kind);
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&text) {
+        if let Ok(mut meta) = serde_json::from_str::<PersistedSessionMeta>(&text) {
+            if let Some(cli) = meta.cli {
+                normalize_meta_for_cli(cli, &mut meta);
+            }
             return Some(meta);
         }
     }
@@ -1297,6 +1389,7 @@ fn persist_live_meta(live: &Live) {
     let mut meta = read_session_meta(&live.task_dir, live.role).unwrap_or_default();
     if !live.config_options.is_empty() || !live.modes.is_empty() {
         meta.config_options = live.config_options.clone();
+        meta.dialect_memory = live.dialect_memory.clone();
         meta.modes = live.modes.clone();
         meta.current_mode = live.current_mode.clone();
     }
@@ -1312,6 +1405,8 @@ fn persist_live_meta(live: &Live) {
     }
     // live 连接上还是旧值：若用户本轮途中改过选择项，重新盖回 meta，避免被这里写回旧值。
     reapply_pending_selection(&mut meta);
+    // 落盘前按当前 CLI 方言归一化：记录所属 CLI，并让命令过滤 / 思考等级收窄跟随当前模型。
+    normalize_meta_for_cli(live.cli, &mut meta);
     if let Some(level) = extract_thinking_level(
         &meta.config_options,
         &meta.modes,
@@ -1389,6 +1484,9 @@ fn update_meta_selection(
     if !changed {
         return Err(anyhow!("没有可保存的配置变更"));
     }
+    if let Some(cli) = meta.cli {
+        normalize_meta_for_cli(cli, meta);
+    }
     meta.updated_at = timestamp();
     Ok(json!({
         "configOptions": meta.config_options,
@@ -1397,23 +1495,18 @@ fn update_meta_selection(
     }))
 }
 
-/// 免询问权限模式下，各 CLI 的权限模式候选（名字不统一，按 id 忽略大小写匹配）：
-/// - codebuddy：`bypassPermissions`（`fullAccess` 兜底）；
-/// - opencode：`build`（全工具默认 agent；`plan` 是只读，不能用）；
-/// - pi：本身没有权限模式（其 `modes` 是思考等级，由 `is_thinking_modes` 排除），默认免询问。
-const BYPASS_MODE_IDS: [&str; 4] = ["bypasspermissions", "bypass", "fullaccess", "build"];
-
-/// 从 agent 返回的 modes 里挑出免询问权限模式的 id；pi 的思考等级列表返回 None。
-fn pick_bypass_mode(modes: &[Value]) -> Option<String> {
+/// 从 agent 返回的 modes 里挑出免询问权限模式的候选 id（按方言优先级）；pi 的思考等级列表返回空。
+/// 各 CLI 的候选与优先级由 `dialect` 决定（如 CodeBuddy 优先 `fullAccess`，opencode 用 `build`）。
+fn bypass_mode_candidates(cli: CliKind, modes: &[Value]) -> Vec<String> {
     if modes.is_empty() || is_thinking_modes(modes) {
-        return None;
+        return Vec::new();
     }
-    BYPASS_MODE_IDS.iter().find_map(|want| {
-        modes.iter().find_map(|mode| {
-            let id = mode.get("id").and_then(Value::as_str)?;
-            id.eq_ignore_ascii_case(want).then(|| id.to_string())
-        })
-    })
+    dialect::bypass_mode_candidates(cli, modes)
+}
+
+/// 首选免询问权限模式 id（候选第一个）；pi 的思考等级列表返回 None。
+fn pick_bypass_mode(cli: CliKind, modes: &[Value]) -> Option<String> {
+    bypass_mode_candidates(cli, modes).into_iter().next()
 }
 
 /// 权限模式由框架固定为免询问（bypass），不向用户暴露，也不接受手动切换；
@@ -1443,7 +1536,7 @@ fn guard_permission_mode(
     Ok(())
 }
 
-/// 启动/恢复会话后统一切换到免询问权限模式：失败只记录，不阻断本轮。
+/// 启动/恢复会话后统一切换到免询问权限模式：按方言候选顺序依次尝试，失败记录并回退下一个。
 async fn apply_bypass_mode(
     live: &mut Live,
     shared: &Arc<Mutex<Shared>>,
@@ -1451,14 +1544,14 @@ async fn apply_bypass_mode(
     task_id: &str,
     role: AgentKind,
 ) {
-    let Some(target) = pick_bypass_mode(&live.modes) else {
-        return;
-    };
-    if live.current_mode.as_deref() == Some(target.as_str()) {
-        return;
-    }
-    if let Err(err) = apply_mode(live, &target, shared, events, task_id, role).await {
-        eprintln!("[ACP] 切换到免询问权限模式 {target} 失败：{err:#}");
+    for target in bypass_mode_candidates(live.cli, &live.modes) {
+        if live.current_mode.as_deref() == Some(target.as_str()) {
+            return;
+        }
+        match apply_mode(live, &target, shared, events, task_id, role).await {
+            Ok(_) => return,
+            Err(err) => eprintln!("[ACP] 切换到免询问权限模式 {target} 失败：{err:#}"),
+        }
     }
 }
 
@@ -1981,6 +2074,7 @@ impl Live {
             commands: Vec::new(),
             commands_known: false,
             config_options: Vec::new(),
+            dialect_memory: DialectConfigMemory::default(),
             modes: Vec::new(),
             current_mode: None,
             usage: None,
@@ -2356,7 +2450,7 @@ fn apply_session_response(live: &mut Live, res: &Value) {
     // ACP 规范里命令走 available_commands_update 通知；个别适配器会直接放进 session/new
     // 的响应，兼容读取，避免只依赖通知。
     if let Some(commands) = session_available_commands(res) {
-        live.commands = commands;
+        live.commands = dialect::normalize_commands(live.cli, commands);
         live.commands_known = true;
     }
     let mut options = res
@@ -2375,6 +2469,8 @@ fn apply_session_response(live: &mut Live, res: &Value) {
         }
     }
     if has_config_options || synthesized {
+        dialect::reset_config_memory(&mut live.dialect_memory);
+        dialect::adjust_config_options(live.cli, &mut options, &mut live.dialect_memory);
         live.config_options = options;
     }
     if native_model {
@@ -2652,6 +2748,8 @@ pub async fn probe_session_capabilities(
                 }
             }
         }
+        let mut dialect_memory = DialectConfigMemory::default();
+        dialect::adjust_config_options(cli, &mut options, &mut dialect_memory);
         let mut modes = Vec::new();
         let mut current_mode = None;
         if let Some(block) = res.get("modes") {
@@ -2662,16 +2760,19 @@ pub async fn probe_session_capabilities(
                 current_mode = Some(current.to_string());
             }
         }
-        let mut commands = session_available_commands(&res).unwrap_or_default();
+        let mut commands =
+            dialect::normalize_commands(cli, session_available_commands(&res).unwrap_or_default());
         if commands.is_empty() {
             // pi-acp 等适配器在 session/new 响应之后才异步发 available_commands_update。
             if let Some(found) =
                 wait_available_commands(&mut incoming, Duration::from_secs(2)).await
             {
-                commands = found;
+                commands = dialect::normalize_commands(cli, found);
             }
         }
         let mut meta = PersistedSessionMeta {
+            cli: Some(cli),
+            dialect_memory,
             config_options: options,
             modes,
             current_mode,
@@ -2865,18 +2966,10 @@ fn resolve_acp_command(
     let resolved = command::resolve(&cfg, cli)?;
     let mut args = Vec::new();
     if !explicit {
-        match cli {
-            CliKind::Codebuddy => {
-                if !passthrough.iter().any(|a| a == "--acp") {
-                    args.push("--acp".to_string());
-                }
+        for arg in dialect::for_cli(cli).preset_args() {
+            if !passthrough.iter().any(|a| a == arg) {
+                args.push((*arg).to_string());
             }
-            CliKind::Opencode => {
-                if !passthrough.iter().any(|a| a == "acp") {
-                    args.push("acp".to_string());
-                }
-            }
-            CliKind::Pi => {}
         }
     }
     args.extend(passthrough);
@@ -2984,6 +3077,8 @@ async fn apply_config_option(
         {
             opt["currentValue"] = json!(model_id);
         }
+        // 模型变了，按新模型的 effortOptions 重算思考等级菜单（从记住的原始选项集合）。
+        adjust_live_config_options(live, false);
         sync_thinking_views(live);
         persist_live_meta(live);
         clear_pending_selection(shared, &live.task_dir, live.role);
@@ -3009,14 +3104,19 @@ async fn apply_config_option(
     for note in notes {
         handle_incoming_quiet(live, note);
     }
-    if let Some(options) = res.get("configOptions").and_then(Value::as_array) {
-        live.config_options = options.clone();
-    } else if let Some(option) = live
-        .config_options
-        .iter_mut()
-        .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
-    {
-        option["currentValue"] = value.clone();
+    if let Some(options) = res.get("configOptions").and_then(Value::as_array).cloned() {
+        live.config_options = options;
+        adjust_live_config_options(live, true);
+    } else {
+        if let Some(option) = live
+            .config_options
+            .iter_mut()
+            .find(|opt| opt.get("id").and_then(Value::as_str) == Some(config_id))
+        {
+            option["currentValue"] = value.clone();
+        }
+        // 响应没带 configOptions 时也要重算（如切换了模型但只有 currentValue 变化）。
+        adjust_live_config_options(live, false);
     }
     sync_thinking_views(live);
     persist_live_meta(live);
@@ -3466,14 +3566,6 @@ async fn run_prompt_raw(
     let (final_text, _thought_text) =
         flush_turn_buffers(&live.task_dir, &mut ctx, events, task_id, role);
 
-    // 压缩把会话里的规则也压掉了：规则挂到下一条 prompt 一起重发（不再单独发一轮）。
-    if ctx.compaction_seen && !live.brief_is_system && !live.last_brief.trim().is_empty() {
-        live.pending_brief = Some(live.last_brief.clone());
-    }
-    if let Some(tool_calls) = None::<Vec<Value>> {
-        let _ = tool_calls;
-    }
-
     let stop_reason = turn_result
         .as_ref()
         .ok()
@@ -3482,6 +3574,21 @@ async fn run_prompt_raw(
         .to_string();
     let cancelled = stop_reason == "cancelled" || cancel_fired;
     let rpc_error = turn_result.as_ref().err();
+    // 有的 agent（如 codebuddy）执行 `/compact` 只回一段文本摘要，不发 ACP
+    // `compaction_update`：框架自己发出的 `/compact` 轮次成功结束时按压缩记账，
+    // 保证下一轮补发角色规则、用量与事件与其它 CLI 一致。
+    if is_compact_command(prompt) && rpc_error.is_none() && !cancelled {
+        ctx.compaction_seen = true;
+        ctx.usage.compacted = true;
+    }
+
+    // 压缩把会话里的规则也压掉了：规则挂到下一条 prompt 一起重发（不再单独发一轮）。
+    if ctx.compaction_seen && !live.brief_is_system && !live.last_brief.trim().is_empty() {
+        live.pending_brief = Some(live.last_brief.clone());
+    }
+    if let Some(tool_calls) = None::<Vec<Value>> {
+        let _ = tool_calls;
+    }
     let mut error = rpc_error.map(RpcError::describe);
     // 协议码 + 各 Agent 适配规则归一化：额度耗尽/认证失效要能被调度层识别，
     // 不能只当作普通字符串错误处理。
@@ -3667,6 +3774,8 @@ fn handle_update(
             // turn_end 才写，时间线上就排到所有工具之后（时序颠倒）。
             flush_pending_thought(&task_dir, ctx, events, task_id, role);
             flush_pending_agent(&task_dir, ctx, events, task_id, role);
+            let normalized = dialect::normalize_tool_update(live.cli, update);
+            let update = normalized.as_ref().unwrap_or(update);
             let tool_call_id = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -3690,7 +3799,7 @@ fn handle_update(
             if !tool_call_id.is_empty() && !title.is_empty() {
                 ctx.tool_titles.insert(tool_call_id.clone(), title.clone());
             }
-            let entry = json!({
+            let mut entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
                 "type": "tool_call",
@@ -3703,10 +3812,15 @@ fn handle_update(
                 "rawOutput": update.get("rawOutput").cloned(),
                 "locations": update.get("locations").cloned(),
             });
+            if let Some(tool_name) = dialect::tool_name(live.cli, update) {
+                entry["toolName"] = json!(tool_name);
+            }
             append_record(&task_dir, role, &entry);
             emit(events, task_id, role, "entry", entry);
         }
         "tool_call_update" => {
+            let normalized = dialect::normalize_tool_update(live.cli, update);
+            let update = normalized.as_ref().unwrap_or(update);
             let tool_call_id = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -3723,7 +3837,7 @@ fn handle_update(
                 .map(str::to_string)
                 .or_else(|| ctx.tool_titles.get(&tool_call_id).cloned())
                 .unwrap_or_default();
-            let entry = json!({
+            let mut entry = json!({
                 "at": timestamp(),
                 "role": role.id(),
                 "type": "tool_call_update",
@@ -3735,6 +3849,9 @@ fn handle_update(
                 "rawOutput": update.get("rawOutput").cloned(),
                 "locations": update.get("locations").cloned(),
             });
+            if let Some(tool_name) = dialect::tool_name(live.cli, update) {
+                entry["toolName"] = json!(tool_name);
+            }
             append_record(&task_dir, role, &entry);
             emit(events, task_id, role, "entry", entry);
         }
@@ -3752,12 +3869,15 @@ fn handle_update(
             emit(events, task_id, role, "entry", entry);
         }
         "available_commands_update" => {
-            live.commands = update
-                .get("availableCommands")
-                .or_else(|| update.get("available_commands"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            live.commands = dialect::normalize_commands(
+                live.cli,
+                update
+                    .get("availableCommands")
+                    .or_else(|| update.get("available_commands"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             live.commands_known = true;
             if let Ok(mut guard) = shared.lock() {
                 guard.snapshot.commands = live.commands.clone();
@@ -3791,13 +3911,14 @@ fn handle_update(
             }
         }
         "config_option_update" => {
-            let options = update
+            let mut options = update
                 .get("configOptions")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
             if !options.is_empty() {
-                live.config_options = options.clone();
+                live.config_options = options;
+                adjust_live_config_options(live, true);
                 sync_thinking_views(live);
                 if let Ok(mut guard) = shared.lock() {
                     guard.snapshot.config_options = live.config_options.clone();
@@ -3806,7 +3927,10 @@ fn handle_update(
                 }
                 persist_live_meta(live);
             }
-            emit(events, task_id, role, "config", update.clone());
+            // 发给前端的 configOptions 用方言处理后的版本，避免界面拿原始选项覆盖快照。
+            let mut payload = update.clone();
+            payload["configOptions"] = json!(live.config_options);
+            emit(events, task_id, role, "config", payload);
         }
         "usage_update" => {
             live.usage = Some(update.clone());
@@ -3884,18 +4008,26 @@ fn handle_incoming_quiet(live: &mut Live, incoming: Incoming) {
         .unwrap_or("")
     {
         "available_commands_update" => {
-            live.commands = update
-                .get("availableCommands")
-                .or_else(|| update.get("available_commands"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            live.commands = dialect::normalize_commands(
+                live.cli,
+                update
+                    .get("availableCommands")
+                    .or_else(|| update.get("available_commands"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             live.commands_known = true;
             persist_live_meta(live);
         }
         "config_option_update" => {
-            if let Some(options) = update.get("configOptions").and_then(Value::as_array) {
-                live.config_options = options.clone();
+            if let Some(options) = update
+                .get("configOptions")
+                .and_then(Value::as_array)
+                .cloned()
+            {
+                live.config_options = options;
+                adjust_live_config_options(live, true);
                 sync_thinking_views(live);
                 persist_live_meta(live);
             }
@@ -4055,6 +4187,14 @@ fn pi_auto_compaction_notice(text: &str) -> bool {
 /// 结果本身保留在回复里；同时标记本轮发生过压缩。
 fn pi_manual_compaction_result(text: &str) -> bool {
     text.trim_start().starts_with("Compaction completed.")
+}
+
+/// 本轮 prompt 是否是框架或用户发出的原生 `/compact` 命令。
+fn is_compact_command(prompt: &str) -> bool {
+    let Some(rest) = prompt.trim_start().strip_prefix("/compact") else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
 fn compaction_text(update: &Value) -> String {
@@ -4301,6 +4441,10 @@ mod tests {
         ));
         assert!(!pi_manual_compaction_result("Context nearing limit"));
         assert!(!pi_manual_compaction_result("普通回复"));
+        assert!(is_compact_command("/compact"));
+        assert!(is_compact_command("/compact 保留接口约定"));
+        assert!(!is_compact_command("/compaction"));
+        assert!(!is_compact_command("请帮我 /compact"));
     }
 
     #[test]
@@ -4393,6 +4537,32 @@ mod tests {
         assert!(!truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn switching_cli_clears_previous_cli_meta_capabilities() {
+        let mut meta = PersistedSessionMeta {
+            cli: Some(CliKind::Codebuddy),
+            config_options: vec![json!({"id": "model", "category": "model", "currentValue": "m"})],
+            modes: vec![json!({"id": "fullAccess"})],
+            current_mode: Some("fullAccess".to_string()),
+            commands: vec![json!({"name": "skill:review", "kind": "skill"})],
+            commands_known: true,
+            thinking_level: Some("high".to_string()),
+            dialect_memory: DialectConfigMemory {
+                thought_level_original: Some(vec![json!({"value": "high"})]),
+            },
+            ..Default::default()
+        };
+        reset_meta_for_cli_switch(&mut meta, CliKind::Pi);
+        assert_eq!(meta.cli, Some(CliKind::Pi));
+        assert!(meta.commands.is_empty());
+        assert!(!meta.commands_known);
+        assert!(meta.config_options.is_empty());
+        assert!(meta.modes.is_empty());
+        assert!(meta.current_mode.is_none());
+        assert!(meta.thinking_level.is_none());
+        assert!(meta.dialect_memory.is_empty());
+    }
+
     #[test]
     fn pending_selection_is_queued_while_busy_and_survives_live_persist() {
         let dir = std::env::temp_dir().join(format!(
@@ -4506,21 +4676,34 @@ mod tests {
             json!({"id": "bypassPermissions", "name": "Bypass Permissions"}),
         ];
         assert_eq!(
-            pick_bypass_mode(&codebuddy).as_deref(),
+            pick_bypass_mode(CliKind::Codebuddy, &codebuddy).as_deref(),
             Some("bypassPermissions")
+        );
+        // CodeBuddy 同时提供 fullAccess 时优先选它（Bypass Permissions 遇到危险命令仍会询问）。
+        let codebuddy_full = vec![
+            json!({"id": "plan", "name": "Plan"}),
+            json!({"id": "bypassPermissions", "name": "Bypass Permissions"}),
+            json!({"id": "fullAccess", "name": "Full Access"}),
+        ];
+        assert_eq!(
+            pick_bypass_mode(CliKind::Codebuddy, &codebuddy_full).as_deref(),
+            Some("fullAccess")
         );
         let opencode = vec![
             json!({"id": "build", "name": "Build"}),
             json!({"id": "plan", "name": "Plan"}),
         ];
-        assert_eq!(pick_bypass_mode(&opencode).as_deref(), Some("build"));
+        assert_eq!(
+            pick_bypass_mode(CliKind::Opencode, &opencode).as_deref(),
+            Some("build")
+        );
         // pi 的 modes 是思考等级，不是权限模式，不参与 bypass 切换。
         let pi = vec![
             json!({"id": "low", "name": "Thinking: low"}),
             json!({"id": "high", "name": "Thinking: high"}),
         ];
-        assert_eq!(pick_bypass_mode(&pi), None);
-        assert_eq!(pick_bypass_mode(&[]), None);
+        assert_eq!(pick_bypass_mode(CliKind::Pi, &pi), None);
+        assert_eq!(pick_bypass_mode(CliKind::Pi, &[]), None);
     }
 
     #[test]

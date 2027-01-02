@@ -234,6 +234,8 @@ export type RoleKey = 'pm' | 'dev' | 'test'
 export interface SlashCommand {
   name: string
   description: string
+  /** 命令类别：`skill` 表示该命令是 Agent 技能而非内置命令（由后端方言适配标注）。 */
+  kind?: string
   input?: { hint?: string } | null
 }
 

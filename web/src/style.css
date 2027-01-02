@@ -6390,6 +6390,15 @@ body.panel-resizing {
   color: var(--faint);
   flex: 0 0 auto;
 }
+.slash-item .slash-kind {
+  padding: 1px 6px;
+  border: 1px solid #c7d7ff;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1.5;
+}
 
 .agent-row.clickable {
   cursor: pointer;

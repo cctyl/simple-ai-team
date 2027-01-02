@@ -2091,6 +2091,9 @@ async fn update_task_agents(
     let mut dev_model: Option<String> = None;
     let mut test_cli: Option<CliKind> = None;
     let mut test_model: Option<String> = None;
+    let mut pm_cli_changed = false;
+    let mut dev_cli_changed = false;
+    let mut test_cli_changed = false;
 
     if let Some(patch) = &req.pm {
         let current = state
@@ -2108,6 +2111,7 @@ async fn update_task_agents(
                     ));
                 }
                 pm_cli = Some(cli);
+                pm_cli_changed = true;
             }
         }
         if let Some(model) = patch.model.as_deref() {
@@ -2133,6 +2137,7 @@ async fn update_task_agents(
                     ));
                 }
                 dev_cli = Some(cli);
+                dev_cli_changed = true;
             }
         }
         if let Some(model) = patch.model.as_deref() {
@@ -2158,6 +2163,7 @@ async fn update_task_agents(
                     ));
                 }
                 test_cli = Some(cli);
+                test_cli_changed = true;
             }
         }
         if let Some(model) = patch.model.as_deref() {
@@ -2182,11 +2188,15 @@ async fn update_task_agents(
         )));
     }
 
+    let mut cli_switched: Vec<AgentKind> = Vec::new();
     let updated = TaskState::patch_agents(&ws.state_path(), |disk| {
         // 换 CLI 会连带重置会话 ID 与模型标识，必须先于「写模型」执行。
         if let Some(cli) = pm_cli {
             if disk.pm_cli != Some(cli) {
                 disk.reset_pm_session(cli);
+            }
+            if pm_cli_changed {
+                cli_switched.push(AgentKind::Pm);
             }
         }
         if let Some(model) = &pm_model {
@@ -2196,6 +2206,11 @@ async fn update_task_agents(
             if disk.dev_cli != Some(cli) {
                 disk.reset_dev_session(cli);
             }
+            if dev_cli_changed {
+                cli_switched.push(AgentKind::Dev);
+                // reset_dev_session 同时重置了测试角色的 CLI 绑定，测试 live 会话也要重开。
+                cli_switched.push(AgentKind::Test);
+            }
         }
         if let Some(model) = &dev_model {
             disk.dev_model = Some(model.clone());
@@ -2204,12 +2219,21 @@ async fn update_task_agents(
             if disk.test_cli != Some(cli) {
                 disk.reset_test_session(cli);
             }
+            if test_cli_changed {
+                cli_switched.push(AgentKind::Test);
+            }
         }
         if let Some(model) = &test_model {
             disk.test_model = Some(model.clone());
         }
     })
     .map_err(ApiError::internal)?;
+
+    // 换 CLI 后旧 agent 进程与快照（旧命令、旧权限模式、旧配置项）立即失效，
+    // 轮换 live 会话，避免新会话建立前接口仍返回旧 CLI 的能力。
+    for kind in cli_switched {
+        let _ = SessionManager::global().rotate(&id, kind).await;
+    }
 
     Ok(Json(task_dto(
         &updated,
@@ -3100,6 +3124,13 @@ async fn role_session_config(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = role_kind(&role)?;
     let ws = open_ws(&app, &id)?;
+    // 旧任务的 meta 可能还没记录所属 CLI：改配置/模式前先按当前绑定归一化并回写，
+    // 避免在会话尚未连接时把未过滤的命令或未收窄的选项写回快照。
+    if let Ok(state) = load_state(&ws) {
+        let _ = SessionManager::global()
+            .ensure_persisted_meta(&app.cfg(), &ws, &state, kind)
+            .await;
+    }
     if let Some(mode_id) = req.mode_id {
         let res = SessionManager::global()
             .set_mode(&id, kind, &ws.root, &mode_id)

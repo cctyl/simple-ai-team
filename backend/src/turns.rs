@@ -200,18 +200,20 @@ fn turn_summary(state: &str, start_at: &str, end_at: Option<&str>, step_count: u
     }
 }
 
-fn tool_action_name(kind: &str) -> &'static str {
+fn tool_action_name(kind: &str, tool_name: &str) -> String {
     match kind {
-        "execute" => "执行命令",
-        "read" => "读取文件",
-        "write" => "写入文件",
-        "edit" => "编辑文件",
-        _ => "调用工具",
+        "execute" => "执行命令".to_string(),
+        "read" => "读取文件".to_string(),
+        "write" => "写入文件".to_string(),
+        "edit" => "编辑文件".to_string(),
+        // 方言给出了真实工具名但不在常见分类里：直接显示工具名，比笼统的「调用工具」有用。
+        _ if !tool_name.trim().is_empty() => format!("调用 {}", tool_name.trim()),
+        _ => "调用工具".to_string(),
     }
 }
 
-fn tool_step_text(summary: &str, kind: &str, status: &str) -> String {
-    let head = tool_action_name(kind);
+fn tool_step_text(summary: &str, kind: &str, status: &str, tool_name: &str) -> String {
+    let head = tool_action_name(kind, tool_name);
     let title = if summary.is_empty() {
         String::new()
     } else {
@@ -224,6 +226,17 @@ fn tool_step_text(summary: &str, kind: &str, status: &str) -> String {
         _ => "",
     };
     format!("{head}{title}{tail}")
+}
+
+/// 方言给出的真实工具名（`toolName`，如 CodeBuddy 的 `Bash`/`Edit`）到统一步骤分类的映射。
+fn kind_of_tool_name(tool_name: &str) -> Option<&'static str> {
+    match tool_name.trim().to_ascii_lowercase().as_str() {
+        "bash" | "execute" | "shell" | "terminal" => Some("execute"),
+        "read" | "readfile" => Some("read"),
+        "write" | "writefile" => Some("write"),
+        "edit" | "multiedit" | "editfile" => Some("edit"),
+        _ => None,
+    }
 }
 
 /// content 字段（文本块数组）收拢成纯文本：工具详情里优先用它，terminal 输出除外。
@@ -294,6 +307,8 @@ struct ToolMeta {
     status: String,
     path: String,
     command: String,
+    /// 方言从扩展字段取出的真实工具名（如 `Bash`、`Edit`）；title 只是调用输入时用来判断动作类型。
+    tool_name: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +364,7 @@ impl TurnBuild {
                             &tool_summary_of(&agg.meta),
                             &agg.meta.kind,
                             &agg.meta.status,
+                            &agg.meta.tool_name,
                         ),
                         detail: None,
                         offsets: agg.offsets.clone(),
@@ -620,6 +636,10 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                 if !kind.is_empty() {
                     agg.meta.kind = kind;
                 }
+                let tool_name = field_str(value, "toolName");
+                if !tool_name.trim().is_empty() {
+                    agg.meta.tool_name = tool_name.trim().to_string();
+                }
                 let status = field_str(value, "status");
                 if !status.is_empty() {
                     agg.meta.status = status;
@@ -637,7 +657,9 @@ pub fn build_role_feed(input: &FeedInput) -> RoleFeed {
                     }
                 }
                 if agg.meta.kind.is_empty() {
-                    if agg.meta.title == "bash" {
+                    if let Some(kind) = kind_of_tool_name(&agg.meta.tool_name) {
+                        agg.meta.kind = kind.into();
+                    } else if agg.meta.title == "bash" {
                         agg.meta.kind = "execute".into();
                     } else if agg.meta.title == "read" {
                         agg.meta.kind = "read".into();
@@ -1049,8 +1071,45 @@ fn merge_events_into_turns(feed: &mut RoleFeed, input: &FeedInput) {
 /// 单份详情的上限：点开弹层才传一次，64KB 足够排查绝大多数现场。
 pub const STEP_DETAIL_LIMIT: usize = 64 * 1024;
 
-/// 工具详情：rawInput/rawOutput 逐条累积去重，content（terminal 除外）优先。
+/// 归一化后的 shell 结果（`{stdout, stderr?, exitCode}`）渲染成可读文本；
+/// 其他形态返回 None（仍走 content / raw 通用逻辑）。
+fn structured_shell_detail(raw: &Value) -> Option<String> {
+    let obj = raw.as_object()?;
+    let exit_code = obj.get("exitCode")?.as_i64()?;
+    let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+    if !obj.contains_key("stdout") && !obj.contains_key("stderr") {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !stdout.is_empty() {
+        lines.push(stdout.to_string());
+    }
+    if !stderr.is_empty() {
+        lines.push(stderr.to_string());
+    }
+    lines.push(format!("Exit Code: {exit_code}"));
+    Some(lines.join("\n"))
+}
+
+/// 工具详情：结构化 shell 输出优先；否则 rawInput/rawOutput 逐条累积去重，
+/// content（terminal 除外）优先。
 fn tool_detail_text(entries: &[Value]) -> String {
+    let mut shell_parts: Vec<String> = Vec::new();
+    let mut shell_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for value in entries {
+        let Some(raw) = value.get("rawOutput") else {
+            continue;
+        };
+        if let Some(text) = structured_shell_detail(raw)
+            && shell_seen.insert(text.clone())
+        {
+            shell_parts.push(text);
+        }
+    }
+    if !shell_parts.is_empty() {
+        return shell_parts.join("\n");
+    }
     let mut parts: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for value in entries {
@@ -1451,6 +1510,43 @@ mod tests {
     }
 
     #[test]
+    fn tool_name_from_dialect_marks_action_when_title_is_call_input() {
+        let entries = vec![
+            entry(
+                10,
+                json!({"type": "user", "at": at_time("10:01:00"), "source": "user", "stage": "", "text": "跑一下"}),
+            ),
+            entry(
+                20,
+                json!({"type": "tool_call", "at": at_time("10:01:05"), "toolCallId": "call-1", "title": "`ls -la`", "toolName": "Bash", "rawInput": {"command": "ls -la"}}),
+            ),
+            entry(
+                30,
+                json!({"type": "tool_call_update", "at": at_time("10:01:06"), "toolCallId": "call-1", "status": "completed"}),
+            ),
+            entry(
+                40,
+                json!({"type": "tool_call", "at": at_time("10:01:10"), "toolCallId": "call-2", "title": "抓取网页", "toolName": "WebFetch"}),
+            ),
+            entry(
+                50,
+                json!({"type": "tool_call_update", "at": at_time("10:01:11"), "toolCallId": "call-2", "status": "completed"}),
+            ),
+            entry(
+                60,
+                json!({"type": "turn_end", "at": at_time("10:01:12"), "stopReason": "end_turn"}),
+            ),
+        ];
+        let feed = feed_of("dev", &entries);
+        let turn = &feed.turns[0];
+        assert_eq!(turn.steps.len(), 2);
+        // title 是调用输入时，用方言给出的 toolName 判断动作类型。
+        assert_eq!(turn.steps[0].text, "执行命令 · `ls -la`");
+        // 未知工具直接显示工具名，比笼统的「调用工具」有用。
+        assert_eq!(turn.steps[1].text, "调用 WebFetch · 抓取网页");
+    }
+
+    #[test]
     fn framework_prompt_starts_turn_with_command_step() {
         let entries = vec![
             entry(
@@ -1828,6 +1924,25 @@ mod tests {
         ];
         let detail = step_detail_text(&entries);
         assert!(detail.contains("文件内容在这里"));
+    }
+
+    #[test]
+    fn step_detail_shows_structured_shell_output_over_tool_description() {
+        let entries = vec![
+            json!({"type": "tool_call", "toolCallId": "c1", "title": "`exit 3`", "rawInput": {"command": "exit 3"}}),
+            json!({
+                "type": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "failed",
+                "rawOutput": {"stdout": "部分输出", "stderr": "boom", "exitCode": 3},
+                "content": [{"type": "content", "content": {"type": "text", "text": "Runs a shell command"}}]
+            }),
+        ];
+        let detail = step_detail_text(&entries);
+        assert!(detail.contains("部分输出"));
+        assert!(detail.contains("boom"));
+        assert!(detail.contains("Exit Code: 3"));
+        assert!(!detail.contains("Runs a shell command"));
     }
 
     #[test]
